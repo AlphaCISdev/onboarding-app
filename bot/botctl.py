@@ -29,6 +29,27 @@ STATUSES = ['todo', 'in_progress', 'needs_input', 'done', 'skipped']
 QSTATES = ['queued', 'running', 'completed', 'failed']
 BOT_TAGS = ('BOT', 'BOT+CLIENT')
 LIVE_CATALOG = 'https://alphacisdev.github.io/onboarding-app/catalog.json'
+# Schema column names (same as SCHEMA in app.js). SharePoint may store a column under a different internal name or
+# casing, so at startup each one is resolved to its real internal name (Graph columnDefinition.name); ALTS are fallbacks.
+SCHEMA = {
+    'instances': ['OnbInstanceId', 'Track', 'AteraCustomerId', 'Notes', 'Archived', 'CreatedByName', 'CreatedAtIso', 'UpdatedByName', 'UpdatedAtIso'],
+    'steps': ['OnbInstanceId', 'StepId', 'Sort', 'Section', 'StepGroup', 'Tag', 'Auto', 'ApprovalRequired', 'Approved', 'ApprovedBy', 'Status', 'StatusBy',
+              'StatusAtIso', 'BotQueue', 'BotResult', 'Notes', 'IsCustom', 'Detail', 'UpdatedByName', 'UpdatedAtIso'],
+    'events': ['OnbInstanceId', 'StepId', 'Who', 'TsIso'],
+}
+ALTS = {'OnbInstanceId': ['OnbKey']}
+
+
+def match_col(cols, n):
+    lc = n.lower(); w = [c for c in cols if not c.get('readOnly')]
+    for c in cols:
+        if c.get('name') == n and not c.get('readOnly'): return c
+    for pred in (lambda c: (c.get('name') or '').lower() == lc,
+                 lambda c: not c.get('hidden') and (c.get('displayName') or '').lower() == lc,
+                 lambda c: (c.get('displayName') or '').lower() == lc):
+        for c in w:
+            if pred(c): return c
+    return None
 
 
 def env(k):
@@ -45,7 +66,7 @@ class Graph:
         self.tenant, self.cid, self.secret, self.site = env('ONB_TENANT_ID'), env('ONB_CLIENT_ID'), env('ONB_CLIENT_SECRET'), env('ONB_SITE_ID')
         names = (os.environ.get('ONB_LISTS') or 'OnboardingInstances,OnboardingSteps,OnboardingEvents').split(',')
         self.names = dict(zip(('instances', 'steps', 'events'), [n.strip() for n in names]))
-        self.s = requests.Session(); self.tok = None; self.exp = 0; self.lists = {}
+        self.s = requests.Session(); self.tok = None; self.exp = 0; self.lists = {}; self.cols = {}
 
     def token(self):
         if self.tok and time.time() < self.exp - 120: return self.tok
@@ -80,17 +101,39 @@ class Graph:
                 if l['displayName'] == n or l.get('name') == n: self.lists[k] = l['id']
         missing = [self.names[k] for k in self.names if k not in self.lists]
         if missing: raise RuntimeError('missing lists: ' + ', '.join(missing) + ' (an admin clicks Admin > Create lists in the web app)')
+        bad = []
+        for k, lid in self.lists.items():
+            cols = self.all(f'/sites/{self.site}/lists/{lid}/columns?$select=id,name,displayName,hidden,readOnly,indexed')
+            self.cols[k] = {}
+            for n in SCHEMA[k]:
+                c = next((x for x in (match_col(cols, m) for m in [n] + ALTS.get(n, [])) if x), None)
+                if c: self.cols[k][n] = c['name']
+                else: bad.append(f'{self.names[k]}.{n}')
+        if bad: raise RuntimeError('missing columns: ' + ', '.join(bad) + ' (an admin clicks Admin > Create lists in the web app)')
         return self.lists
+
+    def col(self, kind, n): self.resolve(); return self.cols.get(kind, {}).get(n, n)
+
+    def tf(self, kind, fields):   # schema names -> real internal names
+        return {self.col(kind, k): v for k, v in fields.items()}
+
+    def ff(self, kind, flt):      # rewrite fields/<schema name> in a $filter
+        return re.sub(r'fields/([A-Za-z_][A-Za-z0-9_]*)', lambda m: 'fields/' + self.col(kind, m.group(1)), flt)
+
+    def back(self, kind, fields):  # real internal names -> schema names
+        rev = {v: k for k, v in self.cols.get(kind, {}).items() if v != k}
+        return {rev.get(k, k): v for k, v in fields.items()}
 
     def lp(self, kind): return f'/sites/{self.site}/lists/{self.resolve()[kind]}'
 
     def items(self, kind, flt=None):
+        if flt: flt = self.ff(kind, flt)
         q = '?$expand=fields&$top=999' + (f'&$filter={requests.utils.quote(flt)}' if flt else '')
-        return [dict(i['fields'], _id=i['id'], _etag=i.get('eTag') or i['fields'].get('@odata.etag')) for i in self.all(self.lp(kind) + '/items' + q)]
+        return [dict(self.back(kind, i['fields']), _id=i['id'], _etag=i.get('eTag') or i['fields'].get('@odata.etag')) for i in self.all(self.lp(kind) + '/items' + q)]
 
-    def create(self, kind, fields): return self.req('POST', self.lp(kind) + '/items', {'fields': fields})
+    def create(self, kind, fields): return self.req('POST', self.lp(kind) + '/items', {'fields': self.tf(kind, fields)})
 
-    def update(self, kind, item, fields): return self.req('PATCH', self.lp(kind) + f"/items/{item['_id']}/fields", fields, etag=item['_etag'])
+    def update(self, kind, item, fields): return self.req('PATCH', self.lp(kind) + f"/items/{item['_id']}/fields", self.tf(kind, fields), etag=item['_etag'])
 
 
 class Conflict(Exception): pass
@@ -231,7 +274,7 @@ def main():
             reqs.append(f)
         for i in range(0, len(reqs), 20):
             body = {'requests': [{'id': str(k + 1), 'method': 'POST', 'url': g.lp('steps') + '/items', 'headers': {'Content-Type': 'application/json'},
-                                  'body': {'fields': f}} for k, f in enumerate(reqs[i:i + 20])]}
+                                  'body': {'fields': g.tf('steps', f)}} for k, f in enumerate(reqs[i:i + 20])]}
             bad = [r for r in g.req('POST', '/$batch', body).get('responses', []) if r.get('status', 500) >= 300]
             if bad: raise SystemExit(f'{len(bad)} step(s) failed: {json.dumps(bad[0])[:400]}')
         event(g, iid, '', f'created instance ({A.track})')
