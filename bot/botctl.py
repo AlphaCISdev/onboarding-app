@@ -107,22 +107,22 @@ def catalog():
 
 
 def instance(g, iid):
-    r = g.items('instances', f'fields/InstanceId eq {q(iid)}')
+    r = g.items('instances', f'fields/OnbInstanceId eq {q(iid)}')
     if not r: raise SystemExit(f'no instance {iid}')
     return r[0]
 
 
-def steps_of(g, iid): return sorted(g.items('steps', f'fields/InstanceId eq {q(iid)}'), key=lambda s: (s.get('Sort') or 0, s.get('StepId') or ''))
+def steps_of(g, iid): return sorted(g.items('steps', f'fields/OnbInstanceId eq {q(iid)}'), key=lambda s: (s.get('Sort') or 0, s.get('StepId') or ''))
 
 
 def step(g, iid, sid):
-    r = g.items('steps', f'fields/InstanceId eq {q(iid)} and fields/StepId eq {q(sid)}')
+    r = g.items('steps', f'fields/OnbInstanceId eq {q(iid)} and fields/StepId eq {q(sid)}')
     if not r: raise SystemExit(f'no step {sid} in {iid}')
     return r[0]
 
 
 def event(g, iid, sid, what):
-    g.create('events', {'Title': what[:250], 'InstanceId': iid, 'StepId': sid or '', 'Who': WHO, 'TsIso': now()})
+    g.create('events', {'Title': what[:250], 'OnbInstanceId': iid, 'StepId': sid or '', 'Who': WHO, 'TsIso': now()})
 
 
 def with_retry(fn, tries=3):
@@ -170,25 +170,25 @@ def main():
     elif A.cmd == 'list-queue':
         cat = catalog(); sts = ['queued', 'running'] if A.all else ['queued']
         flt = ' or '.join(f'fields/BotQueue eq {q(x)}' for x in sts)
-        insts = {i['InstanceId']: i for i in g.items('instances')}
+        insts = {i['OnbInstanceId']: i for i in g.items('instances')}
         out = []
         for s in g.items('steps', flt):
-            i = insts.get(s.get('InstanceId'))
+            i = insts.get(s.get('OnbInstanceId'))
             if not i or i.get('Archived'): continue
             d = detail(cat, i.get('Track'), s)
-            out.append(dict(slim(s), instance=i['InstanceId'], instance_name=i.get('Title'), track=i.get('Track'), atera_customer_id=i.get('AteraCustomerId'),
+            out.append(dict(slim(s), instance=i['OnbInstanceId'], instance_name=i.get('Title'), track=i.get('Track'), atera_customer_id=i.get('AteraCustomerId'),
                             instance_notes=i.get('Notes'), method=d.get('method', []), inputs=d.get('inputs', []), done=d.get('done', ''), human=d.get('human', '')))
         out.sort(key=lambda x: (x['instance'], x.get('UpdatedAtIso') or ''))
     elif A.cmd == 'list-instances':
         st = g.items('steps'); out = []
         for i in g.items('instances'):
             if i.get('Archived') and not A.archived: continue
-            mine = [s for s in st if s.get('InstanceId') == i['InstanceId']]
-            out.append({'id': i['InstanceId'], 'name': i.get('Title'), 'track': i.get('Track'), 'atera_customer_id': i.get('AteraCustomerId'),
+            mine = [s for s in st if s.get('OnbInstanceId') == i['OnbInstanceId']]
+            out.append({'id': i['OnbInstanceId'], 'name': i.get('Title'), 'track': i.get('Track'), 'atera_customer_id': i.get('AteraCustomerId'),
                         'archived': bool(i.get('Archived')), 'progress': progress(mine), 'queued': sum(1 for s in mine if s.get('BotQueue') == 'queued')})
     elif A.cmd == 'show':
         i = instance(g, A.instance); st = steps_of(g, A.instance)
-        out = {'id': i['InstanceId'], 'name': i.get('Title'), 'track': i.get('Track'), 'atera_customer_id': i.get('AteraCustomerId'), 'notes': i.get('Notes'),
+        out = {'id': i['OnbInstanceId'], 'name': i.get('Title'), 'track': i.get('Track'), 'atera_customer_id': i.get('AteraCustomerId'), 'notes': i.get('Notes'),
                'progress': progress(st), 'steps': [slim(s) for s in st]}
     elif A.cmd == 'set-status':
         if not (A.status or A.queue or A.result is not None or A.result_file): raise SystemExit('nothing to set')
@@ -219,12 +219,12 @@ def main():
         if not t: raise SystemExit('unknown track; choose ' + ', '.join(cat['tracks']))
         base = re.sub(r'[^a-z0-9]+', '-', A.name.lower()).strip('-')[:50] or 'onboarding'
         iid = base + '-' + ''.join(random.choice(string.ascii_lowercase + string.digits) for _ in range(5)); ts = now()
-        g.create('instances', {'Title': A.name[:200], 'InstanceId': iid, 'Track': A.track, 'AteraCustomerId': A.atera, 'Notes': '', 'Archived': False,
+        g.create('instances', {'Title': A.name[:200], 'OnbInstanceId': iid, 'Track': A.track, 'AteraCustomerId': A.atera, 'Notes': '', 'Archived': False,
                                'CreatedByName': WHO, 'CreatedAtIso': ts, 'UpdatedByName': WHO, 'UpdatedAtIso': ts})
         custom = A.track == 'custom'
         reqs = []
         for n, s in enumerate(t['steps']):
-            f = {'Title': s['title'], 'InstanceId': iid, 'StepId': s['id'], 'Sort': s.get('sort', n), 'Section': s['section'], 'StepGroup': s.get('group'),
+            f = {'Title': s['title'], 'OnbInstanceId': iid, 'StepId': s['id'], 'Sort': s.get('sort', n), 'Section': s['section'], 'StepGroup': s.get('group'),
                  'Tag': s['tag'], 'Auto': s.get('auto', ''), 'ApprovalRequired': bool(s.get('approval')), 'Approved': False, 'Status': 'todo', 'BotQueue': '',
                  'BotResult': '', 'Notes': '', 'IsCustom': custom,
                  'Detail': json.dumps({k: s.get(k) for k in ('guide', 'method', 'inputs', 'done', 'human')}) if custom else ''}
