@@ -25,12 +25,12 @@ class ConflictError extends Error {}
 // ---------- SharePoint list schema (column internal names) ----------
 const TEXT = {text: {}}, MULTI = {text: {allowMultipleLines: true, textType: 'plain', linesForEditing: 6}}, NUM = {number: {}}, BOOL = {boolean: {}};
 const SCHEMA = {
-  instances: [['OnbInstanceId', TEXT, true], ['Track', TEXT], ['AteraCustomerId', TEXT], ['Notes', MULTI], ['Archived', BOOL],
+  instances: [['OnbInstanceId', TEXT, true, ['OnbKey']], ['Track', TEXT], ['AteraCustomerId', TEXT], ['Notes', MULTI], ['Archived', BOOL],
     ['CreatedByName', TEXT], ['CreatedAtIso', TEXT], ['UpdatedByName', TEXT], ['UpdatedAtIso', TEXT]],
-  steps: [['OnbInstanceId', TEXT, true], ['StepId', TEXT], ['Sort', NUM], ['Section', TEXT], ['StepGroup', TEXT], ['Tag', TEXT], ['Auto', TEXT],
+  steps: [['OnbInstanceId', TEXT, true, ['OnbKey']], ['StepId', TEXT], ['Sort', NUM], ['Section', TEXT], ['StepGroup', TEXT], ['Tag', TEXT], ['Auto', TEXT],
     ['ApprovalRequired', BOOL], ['Approved', BOOL], ['ApprovedBy', TEXT], ['Status', TEXT], ['StatusBy', TEXT], ['StatusAtIso', TEXT],
     ['BotQueue', TEXT], ['BotResult', MULTI], ['Notes', MULTI], ['IsCustom', BOOL], ['Detail', MULTI], ['UpdatedByName', TEXT], ['UpdatedAtIso', TEXT]],
-  events: [['OnbInstanceId', TEXT, true], ['StepId', TEXT], ['Who', TEXT], ['TsIso', TEXT]]
+  events: [['OnbInstanceId', TEXT, true, ['OnbKey']], ['StepId', TEXT], ['Who', TEXT], ['TsIso', TEXT]]
 };
 // app object <-> SharePoint fields
 const MAP = {
@@ -41,17 +41,31 @@ const MAP = {
     botQueue: 'BotQueue', botResult: 'BotResult', notes: 'Notes', custom: 'IsCustom', detail: 'Detail', updatedBy: 'UpdatedByName', updatedAt: 'UpdatedAtIso'},
   events: {what: 'Title', instanceId: 'OnbInstanceId', stepId: 'StepId', who: 'Who', ts: 'TsIso'}
 };
+;
+// Runtime map: schema column name -> the column's REAL internal name on SharePoint (Graph columnDefinition.name).
+// SharePoint may store a column under a different internal name/casing than the one we asked for, and listItem
+// fields are keyed (case-sensitively) by that internal name, so every read/write/filter goes through fld().
+const COLS = {instances: {}, steps: {}, events: {}};
+const fld = (kind, n) => (COLS[kind] && COLS[kind][n]) || n;
+// Find the column for schema name n: exact internal name, then case-insensitive internal name, then display name.
+function matchCol(cols, n) {
+  const lc = String(n).toLowerCase(), w = cols.filter(c => !c.readOnly);
+  return cols.find(c => c.name === n && !c.readOnly) || w.find(c => String(c.name || '').toLowerCase() === lc)
+    || w.find(c => !c.hidden && String(c.displayName || '').toLowerCase() === lc) || w.find(c => String(c.displayName || '').toLowerCase() === lc) || null;
+}
+function matchAny(cols, names) { for (const n of names) { const c = matchCol(cols, n); if (c) return c; } return null; }
+const colDesc = c => `${c.name} / "${c.displayName}"` + (c.hidden ? ' [hidden]' : '') + (c.readOnly ? ' [readOnly]' : '') + (c.indexed ? ' [indexed]' : '');
 function toFields(kind, obj) {
   const m = MAP[kind], f = {};
   for (const [k, v] of Object.entries(obj)) {
     if (!(k in m)) continue;
-    f[m[k]] = k === 'detail' ? (v ? JSON.stringify(v) : '') : (v === undefined ? null : v);
+    f[fld(kind, m[k])] = k === 'detail' ? (v ? JSON.stringify(v) : '') : (v === undefined ? null : v);
   }
   return f;
 }
 function fromItem(kind, item) {
   const m = MAP[kind], f = item.fields || {}, o = {itemId: item.id, etag: item.eTag || f['@odata.etag']};
-  for (const [k, col] of Object.entries(m)) o[k] = f[col] ?? null;
+  for (const [k, col] of Object.entries(m)) o[k] = f[fld(kind, col)] ?? null;
   if (kind === 'steps') {
     try { o.detail = o.detail ? JSON.parse(o.detail) : null; } catch { o.detail = null; }
     o.status = STATUSES.includes(o.status) ? o.status : 'todo';
@@ -63,7 +77,7 @@ function fromItem(kind, item) {
 
 // ---------- Graph store ----------
 class GraphStore {
-  constructor(auth) { this.auth = auth; this.siteId = null; this.listIds = {}; }
+  constructor(auth) { this.auth = auth; this.siteId = null; this.listIds = {}; this.missingCols = []; }
   async req(method, path, body, extra = {}) {
     const token = await this.auth.token(extra.scopes || CFG.scopes);
     const headers = {Authorization: 'Bearer ' + token, Accept: 'application/json', Prefer: 'HonorNonIndexedQueriesWarningMayFailRandomly'};
@@ -93,7 +107,25 @@ class GraphStore {
       const l = lists.find(x => x.displayName === CFG.lists[k] || x.name === CFG.lists[k]);
       if (l) this.listIds[k] = l.id;
     }
-    return Object.keys(CFG.lists).filter(k => !this.listIds[k]);   // missing
+    const missing = Object.keys(CFG.lists).filter(k => !this.listIds[k]);
+    if (!missing.length) await this.resolveColumns();
+    return missing;   // missing lists; unresolved columns are in this.missingCols
+  }
+  async columns(listId) {   // include hidden/readOnly so nothing is invisible to us
+    return this.all(`/sites/${this.siteId}/lists/${listId}/columns?$select=id,name,displayName,hidden,readOnly,indexed`);
+  }
+  async resolveColumns() {
+    this.missingCols = [];
+    for (const k of Object.keys(SCHEMA)) {
+      if (!this.listIds[k]) continue;
+      const cols = await this.columns(this.listIds[k]);
+      COLS[k] = {};
+      for (const [n, , , alts] of SCHEMA[k]) {
+        const c = matchAny(cols, [n].concat(alts || []));
+        if (c) COLS[k][n] = c.name; else this.missingCols.push(`${CFG.lists[k]}.${n}`);
+      }
+    }
+    return this.missingCols;
   }
   lp(kind) { return `/sites/${this.siteId}/lists/${this.listIds[kind]}`; }
   async items(kind, filter) {
@@ -102,7 +134,7 @@ class GraphStore {
   }
   async load(curInstanceId) {
     const [instances, steps] = await Promise.all([this.items('instances'), this.items('steps')]);
-    const events = curInstanceId ? await this.items('events', `fields/OnbInstanceId eq '${curInstanceId.replace(/'/g, "''")}'`) : [];
+    const events = curInstanceId ? await this.items('events', `fields/${fld('events', 'OnbInstanceId')} eq '${curInstanceId.replace(/'/g, "''")}'`) : [];
     return {instances, steps, events};
   }
   async create(kind, obj) {
@@ -127,6 +159,7 @@ class GraphStore {
     const sid = await this.site();
     const adm = CFG.adminScopes.concat(CFG.scopes);
     const lists = await this.all(`/sites/${sid}/lists?$select=id,displayName,name`);
+    const problems = [];
     for (const k of Object.keys(SCHEMA)) {
       const name = CFG.lists[k];
       let l = lists.find(x => x.displayName === name || x.name === name);
@@ -135,23 +168,45 @@ class GraphStore {
         l = await this.req('POST', `/sites/${sid}/lists`, {displayName: name, list: {template: 'genericList'}}, {scopes: adm});
         log(`  created list ${name}`);
       }
-      const cols = await this.req('GET', `/sites/${sid}/lists/${l.id}/columns?$select=name,displayName,indexed`, null, {scopes: adm});
-      log(`  ${name} columns: ` + (cols.value || []).filter(c => /instance/i.test(c.name + c.displayName)).map(c => c.name + '/' + c.displayName).join(', '));
-      const have = new Set((cols.value || []).map(c => c.name));
-      const missing = SCHEMA[k].filter(([n]) => !have.has(n));
-      for (const [n, def, idx] of missing) {
-        try {
-          await this.req('POST', `/sites/${sid}/lists/${l.id}/columns`, Object.assign({name: n, displayName: n}, def), {scopes: adm});
-        } catch (e) {
-          if (!idx) throw e;
-          log(`  ${name}: indexed create failed for ${n}, retrying without index`);
-          await this.req('POST', `/sites/${sid}/lists/${l.id}/columns`, Object.assign({name: n}, def), {scopes: adm});
+      let cols = await this.columns(l.id);
+      const want = new Set(SCHEMA[k].flatMap(([n, , , alts]) => [n].concat(alts || [])).map(x => x.toLowerCase()));
+      const shown = cols.filter(c => !c.hidden || want.has(String(c.name).toLowerCase()) || want.has(String(c.displayName).toLowerCase()));
+      log(`${name}: columns on SharePoint (internal name / display name):\n    ` + shown.map(colDesc).join('\n    '));
+      let added = 0;
+      for (const [n, def, idx, alts] of SCHEMA[k]) {
+        const names = [n].concat(alts || []);
+        let c = matchAny(cols, names);
+        if (c) {
+          if (c.name !== n) log(`  ${n} -> using existing column ${colDesc(c)}`);
+        } else {
+          for (const cand of names) {
+            let r = null;
+            try {   // create WITHOUT indexed; indexing is a separate, optional PATCH below
+              r = await this.req('POST', `/sites/${sid}/lists/${l.id}/columns`, Object.assign({name: cand, displayName: cand}, def), {scopes: adm});
+              added++;
+              log(`  added column ${cand} -> SharePoint returned ` + (r ? colDesc(r) : '(no body)'));
+            } catch (e) { log(`  could not add column ${cand}: ${e.message}`); continue; }
+            cols = await this.columns(l.id);
+            c = matchCol(cols, cand) || (r && r.id ? cols.find(x => x.id === r.id && !x.readOnly) : null) || null;
+            if (c) { if (c.name !== n) log(`  ${n} -> mapped to ${colDesc(c)}`); break; }
+            log(`  ${cand} was created but is not visible as a writable column; trying another name`);
+          }
         }
-        log(`  ${name}: added column ${n}`);
+        if (!c) { problems.push(`${name}.${n}`); continue; }
+        if (idx && !c.indexed && c.id) {
+          try { await this.req('PATCH', `/sites/${sid}/lists/${l.id}/columns/${c.id}`, {indexed: true}, {scopes: adm}); log(`  indexed ${c.name}`); }
+          catch (e) { log(`  (optional) could not index ${c.name}: ${e.message}`); }
+        }
       }
-      log(`List ${name} OK` + (missing.length ? ` (${missing.length} column(s) added)` : ' (already complete)'));
+      log(`List ${name} OK` + (added ? ` (${added} column(s) added)` : ' (already complete)'));
     }
     await this.resolveLists();
+    for (const k of Object.keys(COLS)) {
+      const diff = Object.entries(COLS[k]).filter(([a, b]) => a !== b);
+      if (diff.length) log(`${CFG.lists[k]} column mapping: ` + diff.map(([a, b]) => `${a} -> ${b}`).join(', '));
+    }
+    const bad = problems.concat(this.missingCols.filter(x => !problems.includes(x)));
+    if (bad.length) throw new Error('These columns could not be created or found: ' + bad.join(', '));
   }
 }
 
@@ -452,6 +507,12 @@ async function boot() {
   S.store = new GraphStore(Auth);
   try {
     const missing = await S.store.resolveLists();
+    if (!missing.length && S.store.missingCols.length) {
+      $('#adminbtn').classList.remove('hide'); $('#adminbtn').onclick = () => $('#admin').classList.toggle('hide');
+      screen(`<h2>SharePoint columns missing</h2><p>Not found: <b>${S.store.missingCols.map(esc).join(', ')}</b>.</p>
+        <p>A site owner should click <b>Admin → Create lists</b> (top right). It adds the missing columns.</p>`);
+      $('#admin').classList.remove('hide'); return;
+    }
     if (missing.length) {
       $('#adminbtn').classList.remove('hide'); $('#adminbtn').onclick = () => $('#admin').classList.toggle('hide');
       screen(`<h2>SharePoint lists not found</h2><p>Missing on the site: <b>${missing.map(k => esc(CFG.lists[k])).join(', ')}</b>.</p>
