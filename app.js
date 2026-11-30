@@ -82,7 +82,7 @@ class GraphStore {
     return out;
   }
   async site() {
-    if (!this.siteId) this.siteId = (await this.req('GET', `/sites/${CFG.siteHostname}:${CFG.sitePath}?$select=id,displayName,webUrl`)).id;
+    if (!this.siteId) this.siteId = (await this.req('GET', (!CFG.sitePath || CFG.sitePath === '/') ? `/sites/${CFG.siteHostname}?$select=id,displayName,webUrl` : `/sites/${CFG.siteHostname}:${CFG.sitePath}?$select=id,displayName,webUrl`)).id;
     return this.siteId;
   }
   async resolveLists() {
