@@ -25,21 +25,21 @@ class ConflictError extends Error {}
 // ---------- SharePoint list schema (column internal names) ----------
 const TEXT = {text: {}}, MULTI = {text: {allowMultipleLines: true, textType: 'plain', linesForEditing: 6}}, NUM = {number: {}}, BOOL = {boolean: {}};
 const SCHEMA = {
-  instances: [['InstanceId', TEXT, true], ['Track', TEXT], ['AteraCustomerId', TEXT], ['Notes', MULTI], ['Archived', BOOL],
+  instances: [['OnbInstanceId', TEXT, true], ['Track', TEXT], ['AteraCustomerId', TEXT], ['Notes', MULTI], ['Archived', BOOL],
     ['CreatedByName', TEXT], ['CreatedAtIso', TEXT], ['UpdatedByName', TEXT], ['UpdatedAtIso', TEXT]],
-  steps: [['InstanceId', TEXT, true], ['StepId', TEXT], ['Sort', NUM], ['Section', TEXT], ['StepGroup', TEXT], ['Tag', TEXT], ['Auto', TEXT],
+  steps: [['OnbInstanceId', TEXT, true], ['StepId', TEXT], ['Sort', NUM], ['Section', TEXT], ['StepGroup', TEXT], ['Tag', TEXT], ['Auto', TEXT],
     ['ApprovalRequired', BOOL], ['Approved', BOOL], ['ApprovedBy', TEXT], ['Status', TEXT], ['StatusBy', TEXT], ['StatusAtIso', TEXT],
     ['BotQueue', TEXT], ['BotResult', MULTI], ['Notes', MULTI], ['IsCustom', BOOL], ['Detail', MULTI], ['UpdatedByName', TEXT], ['UpdatedAtIso', TEXT]],
-  events: [['InstanceId', TEXT, true], ['StepId', TEXT], ['Who', TEXT], ['TsIso', TEXT]]
+  events: [['OnbInstanceId', TEXT, true], ['StepId', TEXT], ['Who', TEXT], ['TsIso', TEXT]]
 };
 // app object <-> SharePoint fields
 const MAP = {
-  instances: {name: 'Title', id: 'InstanceId', track: 'Track', atera: 'AteraCustomerId', notes: 'Notes', archived: 'Archived',
+  instances: {name: 'Title', id: 'OnbInstanceId', track: 'Track', atera: 'AteraCustomerId', notes: 'Notes', archived: 'Archived',
     createdBy: 'CreatedByName', createdAt: 'CreatedAtIso', updatedBy: 'UpdatedByName', updatedAt: 'UpdatedAtIso'},
-  steps: {title: 'Title', instanceId: 'InstanceId', id: 'StepId', sort: 'Sort', section: 'Section', group: 'StepGroup', tag: 'Tag', auto: 'Auto',
+  steps: {title: 'Title', instanceId: 'OnbInstanceId', id: 'StepId', sort: 'Sort', section: 'Section', group: 'StepGroup', tag: 'Tag', auto: 'Auto',
     approvalRequired: 'ApprovalRequired', approved: 'Approved', approvedBy: 'ApprovedBy', status: 'Status', statusBy: 'StatusBy', statusAt: 'StatusAtIso',
     botQueue: 'BotQueue', botResult: 'BotResult', notes: 'Notes', custom: 'IsCustom', detail: 'Detail', updatedBy: 'UpdatedByName', updatedAt: 'UpdatedAtIso'},
-  events: {what: 'Title', instanceId: 'InstanceId', stepId: 'StepId', who: 'Who', ts: 'TsIso'}
+  events: {what: 'Title', instanceId: 'OnbInstanceId', stepId: 'StepId', who: 'Who', ts: 'TsIso'}
 };
 function toFields(kind, obj) {
   const m = MAP[kind], f = {};
@@ -102,7 +102,7 @@ class GraphStore {
   }
   async load(curInstanceId) {
     const [instances, steps] = await Promise.all([this.items('instances'), this.items('steps')]);
-    const events = curInstanceId ? await this.items('events', `fields/InstanceId eq '${curInstanceId.replace(/'/g, "''")}'`) : [];
+    const events = curInstanceId ? await this.items('events', `fields/OnbInstanceId eq '${curInstanceId.replace(/'/g, "''")}'`) : [];
     return {instances, steps, events};
   }
   async create(kind, obj) {
@@ -135,12 +135,13 @@ class GraphStore {
         l = await this.req('POST', `/sites/${sid}/lists`, {displayName: name, list: {template: 'genericList'}}, {scopes: adm});
         log(`  created list ${name}`);
       }
-      const cols = await this.req('GET', `/sites/${sid}/lists/${l.id}/columns?$select=name,indexed`, null, {scopes: adm});
+      const cols = await this.req('GET', `/sites/${sid}/lists/${l.id}/columns?$select=name,displayName,indexed`, null, {scopes: adm});
+      log(`  ${name} columns: ` + (cols.value || []).filter(c => /instance/i.test(c.name + c.displayName)).map(c => c.name + '/' + c.displayName).join(', '));
       const have = new Set((cols.value || []).map(c => c.name));
       const missing = SCHEMA[k].filter(([n]) => !have.has(n));
       for (const [n, def, idx] of missing) {
         try {
-          await this.req('POST', `/sites/${sid}/lists/${l.id}/columns`, Object.assign({name: n, indexed: !!idx}, def), {scopes: adm});
+          await this.req('POST', `/sites/${sid}/lists/${l.id}/columns`, Object.assign({name: n, displayName: n}, def), {scopes: adm});
         } catch (e) {
           if (!idx) throw e;
           log(`  ${name}: indexed create failed for ${n}, retrying without index`);
