@@ -132,16 +132,20 @@ class GraphStore {
       let l = lists.find(x => x.displayName === name || x.name === name);
       if (!l) {
         log(`Creating list ${name}…`);
-        l = await this.req('POST', `/sites/${sid}/lists`, {displayName: name, list: {template: 'genericList'},
-          columns: SCHEMA[k].map(([n, def, idx]) => Object.assign({name: n, indexed: !!idx}, def))}, {scopes: adm});
-        log(`  created with ${SCHEMA[k].length} columns`);
-        continue;
+        l = await this.req('POST', `/sites/${sid}/lists`, {displayName: name, list: {template: 'genericList'}}, {scopes: adm});
+        log(`  created list ${name}`);
       }
       const cols = await this.req('GET', `/sites/${sid}/lists/${l.id}/columns?$select=name,indexed`, null, {scopes: adm});
       const have = new Set((cols.value || []).map(c => c.name));
       const missing = SCHEMA[k].filter(([n]) => !have.has(n));
       for (const [n, def, idx] of missing) {
-        await this.req('POST', `/sites/${sid}/lists/${l.id}/columns`, Object.assign({name: n, indexed: !!idx}, def), {scopes: adm});
+        try {
+          await this.req('POST', `/sites/${sid}/lists/${l.id}/columns`, Object.assign({name: n, indexed: !!idx}, def), {scopes: adm});
+        } catch (e) {
+          if (!idx) throw e;
+          log(`  ${name}: indexed create failed for ${n}, retrying without index`);
+          await this.req('POST', `/sites/${sid}/lists/${l.id}/columns`, Object.assign({name: n}, def), {scopes: adm});
+        }
         log(`  ${name}: added column ${n}`);
       }
       log(`List ${name} OK` + (missing.length ? ` (${missing.length} column(s) added)` : ' (already complete)'));
