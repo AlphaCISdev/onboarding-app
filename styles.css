@@ -70,3 +70,5 @@ code{background:#f3f4f6;padding:1px 4px;border-radius:4px}
 .addnote{display:flex;flex-direction:column;gap:6px;margin-top:8px;align-items:flex-start}
 .addnote textarea{min-height:44px}
 .addnote button{align-self:flex-start}
+
+.noteitem .notewho{font-weight:700;font-size:14px;color:var(--ink)}

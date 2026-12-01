@@ -302,9 +302,9 @@ function parseNotes(raw) {
 function notesHtml(notes, attrs) {
   const entries = parseNotes(notes);
   const list = entries.length
-    ? `<div class="notelist">${entries.map(e => `<div class="noteitem"><div class="meta">${e.who ? `<b>${esc(e.who)}</b> · ${esc(fmt(e.ts) || e.ts)}` : 'Older note (no author recorded)'}</div><div class="notetext">${esc(e.text)}</div></div>`).join('')}</div>`
+    ? `<div class="notelist">${entries.map(e => `<div class="noteitem"><div class="notewho">${e.who ? esc(e.who) : 'Unknown author'}</div><div class="meta">${e.ts ? esc(fmt(e.ts) || e.ts) : ''}</div><div class="notetext">${esc(e.text)}</div></div>`).join('')}</div>`
     : '<p class="note">No notes yet.</p>';
-  return `${list}<div class="addnote"><textarea ${attrs} placeholder="Add a note" rows="2"></textarea><button type="button" class="small">Add note</button></div>`;
+  return `${list}<div class="addnote"><textarea ${attrs} placeholder="Write a note, then click Add note. Your signed-in name is saved on it." rows="2"></textarea><button type="button" class="small">Add note</button></div>`;
 }
 function appendNote(existing, text) {
   const t = String(text || '').trim();
