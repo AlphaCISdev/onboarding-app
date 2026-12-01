@@ -268,6 +268,64 @@ function showApp() { $('#screen').classList.add('hide'); $('#app').classList.rem
 function banner(t, err) { const b = $('#banner'); if (!t) { b.classList.add('hide'); return; } b.textContent = t; b.className = err ? 'err' : ''; }
 function setSync(t) { $('#sync').textContent = t; }
 
+
+const NOTE_HEAD = /\[(\d{4}-\d{2}-\d{2}T[^\]]*?Z) ([^\]]+)\] ?/g;
+function parseNotes(raw) {
+  const s = String(raw || '');
+  if (!s.trim()) return [];
+  const ms = [...s.matchAll(NOTE_HEAD)];
+  if (!ms.length) return [{who: '', ts: '', text: s.replace(/\s+$/, '')}];
+  const out = [];
+  if (ms[0].index > 0) {
+    const lead = s.slice(0, ms[0].index).trim();
+    if (lead) out.push({who: '', ts: '', text: lead});
+  }
+  ms.forEach((m, i) => {
+    const start = m.index + m[0].length;
+    const end = i + 1 < ms.length ? ms[i + 1].index : s.length;
+    let text = s.slice(start, end).replace(/\s+$/, '');
+    // App-appended notes use millisecond timestamps and may be multi-line. Older bot/textarea
+    // notes used second-precision stamps; a blank line after those is treated as a separate
+    // unattributed note so text typed into the old shared box is not shown under that author.
+    if (!/\.\d{3}Z$/.test(m[1])) {
+      const parts = text.split(/\n\n+/);
+      text = parts.shift();
+      out.push({ts: m[1], who: m[2].trim(), text});
+      const rest = parts.join('\n\n').trim();
+      if (rest) out.push({who: '', ts: '', text: rest});
+      return;
+    }
+    out.push({ts: m[1], who: m[2].trim(), text});
+  });
+  return out;
+}
+function notesHtml(notes, attrs) {
+  const entries = parseNotes(notes);
+  const list = entries.length
+    ? `<div class="notelist">${entries.map(e => `<div class="noteitem"><div class="meta">${e.who ? `<b>${esc(e.who)}</b> · ${esc(fmt(e.ts) || e.ts)}` : 'Older note (no author recorded)'}</div><div class="notetext">${esc(e.text)}</div></div>`).join('')}</div>`
+    : '<p class="note">No notes yet.</p>';
+  return `${list}<div class="addnote"><textarea ${attrs} placeholder="Add a note" rows="2"></textarea><button type="button" class="small">Add note</button></div>`;
+}
+function appendNote(existing, text) {
+  const t = String(text || '').trim();
+  if (!t) return null;
+  const line = `[${nowIso()} ${S.who}] ${t}`;
+  const cur = String(existing || '').replace(/\s+$/, '');
+  return cur ? cur + '\n\n' + line : line;
+}
+async function addNoteFrom(el) {
+  const box = el.closest('.addnote');
+  const ta = box && box.querySelector('textarea');
+  if (!ta) return;
+  const existing = ta.dataset.inst ? (curInst() || {}).notes : (findStep(ta.dataset.key) || {}).notes;
+  const next = appendNote(existing, ta.value);
+  if (!next) return;
+  delete ta.dataset.dirty;
+  ta.value = '';
+  if (ta.dataset.inst) await patchInst({notes: next}, 'notes updated');
+  else await patchStep(ta.dataset.key, {notes: next}, 'notes updated');
+}
+
 function catStep(track, id) { const t = S.catalog.tracks[track]; return t ? t.steps.find(s => s.id === id) : null; }
 function stepView(inst, s) {   // merge shared state with the static guide content
   const c = (s.custom ? s.detail : catStep(inst.track, s.id)) || s.detail || {};
@@ -334,7 +392,7 @@ function renderInst() {
     ${bar(P.percent, true)}<div class="flex"><b>${P.complete} of ${P.total} steps complete (${P.percent}%)</b><span class="meta">done + skipped</span></div>
     <div class="chips">${chips}</div>
     ${T && T.desc ? `<p class="note">${esc(T.desc)}</p>` : ''}
-    <details><summary class="note">Onboarding notes</summary><textarea data-inst="notes" placeholder="Shared notes for this onboarding">${esc(I.notes || '')}</textarea></details></div>`;
+    <details><summary class="note">Onboarding notes</summary>${notesHtml(I.notes || '', 'data-inst="notes"')}</details></div>`;
   for (const sec of secs) {
     const sp = progress(sec.steps), nq = queueable(sec.steps);
     h += `<div class="card sec"><div class="sechead"><h2>${esc(sec.name)}</h2><span class="meta">${sp.complete}/${sp.total}</span>
@@ -374,7 +432,7 @@ function stepHtml(s) {
       ${s.template_note ? `<details><summary class="note">Original template note</summary><pre class="res">${esc(s.template_note)}</pre></details>` : ''}
       ${s.approvalRequired ? `<h4>Approval</h4><label><input type="checkbox" data-appr="${esc(k)}" ${s.approved ? 'checked' : ''}> I approve the bot to make this change / send this</label>` : ''}
       ${s.bot || s.botResult ? `<h4>Bot result</h4><pre class="res">${esc(s.botResult || '—')}</pre>` : ''}
-      <h4>Notes</h4><textarea data-key="${esc(k)}" placeholder="Notes (shared with everyone)">${esc(s.notes || '')}</textarea>
+      <h4>Notes</h4>${notesHtml(s.notes || '', `data-key="${esc(k)}"`)}
     </div></div>`;
 }
 
@@ -420,11 +478,11 @@ function wire() {
     await queueSteps(list); setSync(`Queued ${list.length} step(s) for the bot`);
   }));
   $$('[data-arch]').forEach(e => e.onclick = () => act(() => patchInst({archived: !I.archived}, I.archived ? 'unarchived' : 'archived')));
-  $$('textarea[data-key],textarea[data-inst]').forEach(e => {
+  $$('.addnote textarea').forEach(e => {
     e.oninput = () => e.dataset.dirty = 1;
-    e.onblur = () => { if (!e.dataset.dirty) return; delete e.dataset.dirty;
-      act(() => e.dataset.inst ? patchInst({notes: e.value}, 'notes updated') : patchStep(e.dataset.key, {notes: e.value}, 'notes updated')); };
+    e.onkeydown = ev => { if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') { ev.preventDefault(); act(() => addNoteFrom(e)); } };
   });
+  $$('.addnote button').forEach(b => b.onclick = () => act(() => addNoteFrom(b)));
   const f = $('#addf');
   if (f) f.onsubmit = ev => { ev.preventDefault(); const d = Object.fromEntries(new FormData(f));
     act(async () => {

@@ -63,3 +63,10 @@ pre.res{white-space:pre-wrap;background:#f9fafb;border:1px solid var(--line);pad
 #log div{font-size:12px;border-top:1px solid var(--line);padding:3px 0}
 code{background:#f3f4f6;padding:1px 4px;border-radius:4px}
 .hide{display:none!important}
+
+.notelist{display:flex;flex-direction:column;gap:8px;margin:6px 0}
+.noteitem{background:#f9fafb;border:1px solid var(--line);border-radius:8px;padding:8px}
+.noteitem .notetext{white-space:pre-wrap}
+.addnote{display:flex;flex-direction:column;gap:6px;margin-top:8px;align-items:flex-start}
+.addnote textarea{min-height:44px}
+.addnote button{align-self:flex-start}
