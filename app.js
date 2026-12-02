@@ -1,4 +1,4 @@
-/* Alpha CIS Onboarding - static SPA for GitHub Pages.
+/* Alpha CIS Onboarding - static SPA for GitHub Pages (v2 UI: customers list, phase cards, Team/Grokbot tags).
  * Sign-in: Microsoft 365 via MSAL (auth code + PKCE). Shared state: SharePoint lists via Microsoft Graph (delegated).
  * No localStorage for app state (MSAL keeps its own token cache). ?mock=1 = in-memory store for testing, no SharePoint.
  * Contains no secrets. */
@@ -10,8 +10,9 @@ const STATUSES = ['todo', 'in_progress', 'needs_input', 'done', 'skipped'];
 const QSTATES = ['queued', 'running', 'completed', 'failed'];
 const TAGS = ['BOT', 'BOT+CLIENT', 'CLIENT', 'MANUAL'];
 const BOT_TAGS = ['BOT', 'BOT+CLIENT'];
-const AUTO_TXT = {now: 'bot can do it now (drafts, files, research)', browser: 'bot in the box browser (Atera, signed in)',
-  token: 'bot via Atera API token (falls back to browser)', signin: 'bot after a one-time human sign-in on the box', human: 'needs a human; bot only prepares'};
+const AUTO_TXT = {api: 'Grokbot via the Atera API key: reads freely, writes only after approval', browser: 'Grokbot in the signed-in box browser (Atera, Cynet)',
+  signin: 'Grokbot in a vendor portal; needs a signed-in session on the box (one-time MFA by a person)', human: 'a person does this; Grokbot never queues it',
+  now: 'Grokbot on the box (research, files)', token: 'Grokbot via the Atera API key (falls back to the browser)'};
 
 const $ = s => document.querySelector(s);
 const $$ = s => Array.from(document.querySelectorAll(s));
@@ -257,7 +258,7 @@ const Auth = {
 };
 
 // ---------- app state ----------
-const S = {store: null, catalog: null, who: 'unknown', instances: [], steps: [], events: [], cur: null, open: new Set(), timer: null, busy: false};
+const S = {store: null, catalog: null, who: 'unknown', instances: [], steps: [], events: [], cur: null, tog: new Map(), showArch: false, legacy: null, timer: null, busy: false};
 
 function configured() {
   const bad = v => !v || /YOUR_/.test(v);
@@ -326,32 +327,89 @@ async function addNoteFrom(el) {
   else await patchStep(ta.dataset.key, {notes: next}, 'notes updated');
 }
 
+// ---------- catalog lookups (new catalog first, then the frozen legacy catalog for onboardings made from the old 39 steps) ----------
+const FIN = st => st === 'done' || st === 'skipped';
+const TAG_LABEL = {BOT: 'Grokbot', 'BOT+CLIENT': 'Grokbot', CLIENT: 'Client', MANUAL: 'Team'};
+const TAG_CLS = {BOT: 'owner-bot', 'BOT+CLIENT': 'owner-bot', CLIENT: 'owner-client', MANUAL: 'owner-team'};
+const TAG_OPT = {BOT: 'Grokbot', 'BOT+CLIENT': 'Grokbot + client', CLIENT: 'Client', MANUAL: 'Team'};
+const STATUS_LABEL = {todo: 'To do', in_progress: 'In progress', needs_input: 'Needs input', done: 'Done', skipped: 'N/A'};
+const STATE_PILL = {done: ['ok', 'Done'], na: ['', 'N/A'], failed: ['bad', 'Failed'], needs: ['warn', 'Needs input'], working: ['info', 'In progress'],
+  queued: ['queued', 'Queued for Grokbot'], blocked: ['', 'Waiting'], ready: ['warn', 'Ready']};
+const STATUS_PILL = {'Complete': 'ok', 'Needs attention': 'bad', 'In progress': 'info', 'Not started': ''};
+
 function catStep(track, id) { const t = S.catalog.tracks[track]; return t ? t.steps.find(s => s.id === id) : null; }
+function legStep(track, id) { const t = S.legacy && S.legacy.tracks && S.legacy.tracks[track]; return t ? t.steps.find(s => s.id === id) : null; }
+function defOf(inst, s) { return s.custom ? null : (catStep(inst.track, s.id) || legStep(inst.track, s.id)); }
+
 function stepView(inst, s) {   // merge shared state with the static guide content
-  const c = (s.custom ? s.detail : catStep(inst.track, s.id)) || s.detail || {};
-  return Object.assign({guide: [], method: [], inputs: [], done: '', human: '', template_note: ''}, c, s, {bot: BOT_TAGS.includes(s.tag)});
+  const d = defOf(inst, s);
+  const c = (s.custom ? s.detail : d) || s.detail || {};
+  const v = Object.assign({guide: [], method: [], inputs: [], done: '', human: '', template_note: '', depends: [], merged_from: [], email: null}, c, s);
+  if (d && (d.lock_tag || d.manual_only)) v.tag = d.tag;            // email steps are always Team, whatever an old row says
+  v.manualOnly = !!(d && d.manual_only);
+  v.manual = v.manualOnly || !BOT_TAGS.includes(v.tag);
+  v.bot = !v.manual;
+  v.withClient = !!(d && d.with_client) || v.tag === 'BOT+CLIENT';
+  v.gate = v.bot && !!(s.approvalRequired || (d && d.approval));      // the catalog adds gates the old rows never had
+  v.gateLabel = (d && d.gate_label) || 'I approve Grokbot to make this change. Allen\'s yes in chat is also required.';
+  v.def = d;
+  return v;
+}
+function depDone(inst, dep, rows) {
+  const r = rows.get(dep);
+  if (r) return FIN(r.status);
+  const d = catStep(inst.track, dep);               // a merged step that an old onboarding does not have: use the old steps it replaced
+  if (d && d.merged_from && d.merged_from.length) return d.merged_from.map(x => rows.get(x)).filter(Boolean).every(x => FIN(x.status));
+  return true;
+}
+function stateOf(inst, v, rows) {
+  const waiting = (v.depends || []).filter(dep => !depDone(inst, dep, rows));
+  let state;
+  if (v.status === 'done') state = 'done';
+  else if (v.status === 'skipped') state = 'na';
+  else if (v.botQueue === 'failed') state = 'failed';
+  else if (v.status === 'needs_input') state = 'needs';
+  else if (v.status === 'in_progress' || v.botQueue === 'running') state = 'working';
+  else if (v.botQueue === 'queued') state = 'queued';
+  else if (waiting.length) state = 'blocked';
+  else state = 'ready';
+  return {state, waiting};
+}
+const instSteps = id => S.steps.filter(s => s.instanceId === id).sort((a, b) => a.sort - b.sort || String(a.id).localeCompare(String(b.id)));
+const curInst = () => S.instances.find(i => i.id === S.cur);
+function buildSteps(I) {
+  const rows = instSteps(I.id), map = new Map(rows.map(s => [s.id, s]));
+  const out = rows.map(s => { const v = stepView(I, s); return Object.assign(v, stateOf(I, v, map)); });
+  const next = out.find(v => ['failed', 'needs', 'working', 'ready'].includes(v.state));
+  out.forEach(v => { v.defOpen = ['failed', 'needs', 'working'].includes(v.state) || (next && next.id === v.id); });
+  return out;
 }
 function progress(steps) {
   const c = {}; STATUSES.forEach(x => c[x] = 0); const q = {}; QSTATES.forEach(x => q[x] = 0);
   steps.forEach(s => { c[s.status] = (c[s.status] || 0) + 1; if (s.botQueue) q[s.botQueue] = (q[s.botQueue] || 0) + 1; });
-  const total = steps.length, complete = c.done + c.skipped;
-  return {total, complete, percent: total ? Math.round(100 * complete / total) : 0, c, q};
+  const total = steps.length, applicable = total - c.skipped, done = c.done;
+  return {total, applicable, done, na: c.skipped, percent: applicable ? Math.round(100 * done / applicable) : 0, c, q};
 }
-const instSteps = id => S.steps.filter(s => s.instanceId === id).sort((a, b) => a.sort - b.sort || String(a.id).localeCompare(String(b.id)));
-const curInst = () => S.instances.find(i => i.id === S.cur);
-const bar = (p, big) => `<div class="bar ${big ? 'big' : ''}"><i style="width:${p}%"></i></div>`;
+function custStatus(P, steps) {
+  if (P.applicable && P.done === P.applicable) return 'Complete';
+  if (steps.some(s => s.state === 'failed' || s.state === 'needs')) return 'Needs attention';
+  if (P.done > 0 || steps.some(s => s.state === 'working' || s.state === 'queued')) return 'In progress';
+  return 'Not started';
+}
+const nextStep = steps => steps.find(s => ['failed', 'needs', 'working', 'queued', 'ready'].includes(s.state));
+const bar = (p, big) => `<div class="bar ${big ? 'big' : ''} ${p === 100 ? 'complete' : ''}" role="progressbar" aria-valuenow="${p}" aria-valuemin="0" aria-valuemax="100"><i style="width:${p}%"></i></div>`;
+const ownerPills = v => `<span class="pill ${TAG_CLS[v.tag] || 'owner-team'}">${TAG_LABEL[v.tag] || 'Team'}</span>${v.withClient && v.tag !== 'CLIENT' ? ' <span class="pill owner-client">+ client</span>' : ''}`;
+const queueable = steps => steps.filter(s => s.bot && ['ready', 'failed'].includes(s.state));
 
+// ---------- data refresh ----------
+function routeId() { const h = decodeURIComponent(location.hash.slice(1)); return (h && h !== '/') ? h : null; }
 async function refresh(force) {
   if (S.busy && !force) return;
   try {
+    S.cur = routeId();
     const d = await S.store.load(S.cur);
     S.instances = d.instances; S.steps = d.steps; S.events = d.events;
-    if (!S.cur || !S.instances.some(i => i.id === S.cur)) {
-      const h = decodeURIComponent(location.hash.slice(1));
-      const vis = S.instances.filter(i => !i.archived);
-      S.cur = S.instances.some(i => i.id === h) ? h : (vis[0] && vis[0].id) || null;
-      if (S.cur && S.events.length === 0) S.events = (await S.store.load(S.cur)).events;
-    }
+    if (S.cur && !S.instances.some(i => i.id === S.cur)) S.cur = null;
     render();
     setSync((MOCK ? 'in-memory · ' : 'synced ') + new Date().toLocaleTimeString([], {hour: 'numeric', minute: '2-digit', second: '2-digit'}));
   } catch (e) {
@@ -359,81 +417,115 @@ async function refresh(force) {
     if (e.status === 403) banner('SharePoint said "access denied". Ask an admin to grant you access to the onboarding site.', true);
   }
 }
-
-function render() { renderList(); renderInst(); renderLog(); }
-function renderList() {
-  const showArch = $('#showArchived').checked;
-  const L = S.instances.filter(i => showArch || !i.archived).sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
-  $('#list').innerHTML = L.map(i => {
-    const P = progress(instSteps(i.id)), t = S.catalog.tracks[i.track];
-    return `<div class="inst ${i.id === S.cur ? 'sel' : ''}" data-id="${esc(i.id)}"><b>${esc(i.name)}${i.archived ? ' <span class="meta">(archived)</span>' : ''}</b>
-      <small>${esc(t ? t.title : i.track)} · ${P.complete}/${P.total} · ${P.percent}%</small>${bar(P.percent)}</div>`;
-  }).join('') || '<p class="note">No onboardings yet. Click “+ New”.</p>';
-  $$('.inst').forEach(e => e.onclick = () => { S.cur = e.dataset.id; location.hash = S.cur; S.open.clear(); S.events = []; render(); refresh(true); });
-}
-function renderLog() {
-  $('#log').innerHTML = S.events.slice().sort((a, b) => String(b.ts).localeCompare(String(a.ts))).slice(0, 40)
-    .map(e => `<div><b>${esc(e.who)}</b> ${esc(e.stepId || '')} ${esc(e.what)}<br><span class="meta">${fmt(e.ts)}</span></div>`).join('') || '<p class="note">No activity yet.</p>';
-}
-function renderInst() {
+function render() {
   const a = document.activeElement;
   if (a && a.tagName === 'TEXTAREA' && a.dataset.dirty) return;   // don't clobber typing
+  if (S.cur) renderCustomer(); else renderHome();
+}
+
+// ---------- customers list ----------
+function renderHome() {
+  const L = S.instances.filter(i => S.showArch || !i.archived).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  const info = L.map(i => { const st = buildSteps(i), P = progress(st); return {i, st, P, status: custStatus(P, st), next: nextStep(st)}; });
+  const counts = info.reduce((m, x) => ((m[x.status] = (m[x.status] || 0) + 1), m), {});
+  const queued = info.reduce((n, x) => n + x.st.filter(s => s.state === 'queued').length, 0);
+  $('#view').innerHTML = `<div class="row spread"><div><h1>Customers</h1>
+    <div class="muted small">${info.length} onboarding${info.length === 1 ? '' : 's'} · ${queued} step${queued === 1 ? '' : 's'} queued for Grokbot${Object.entries(counts).map(([k, v]) => ` · ${v} ${k.toLowerCase()}`).join('')} · <a href="#/" data-archtoggle>${S.showArch ? 'hide archived' : 'show archived'}</a></div></div>
+    <button class="primary" id="newbtn">+ Add a customer</button></div>
+    <div class="card" style="margin-top:16px;padding:6px 10px">${info.length ? `<table><thead><tr><th>Customer</th><th>Status</th><th style="width:30%">Progress</th><th class="hide-sm">Next step</th></tr></thead><tbody>${info.map(({i, P, status, next}) => {
+      const T = S.catalog.tracks[i.track];
+      return `<tr class="click" data-open="${esc(i.id)}"><td><strong>${esc(i.name)}</strong>${i.archived ? ' <span class="meta">(archived)</span>' : ''}<div class="muted small">${esc(T ? T.title : i.track)}${i.atera ? ' · Atera ' + esc(i.atera) : ''}</div></td>
+        <td><span class="pill ${STATUS_PILL[status] || ''}">${status}</span></td>
+        <td><div class="row">${bar(P.percent)}<span class="small muted">${P.percent}%</span></div></td>
+        <td class="hide-sm small">${next ? `${ownerPills(next)} ${esc(next.title)}` : '-'}</td></tr>`;
+    }).join('')}</tbody></table>` : '<div class="empty muted">No customers yet. Click “Add a customer” to start.</div>'}</div>
+    <p class="note legend">Owner tags: <span class="pill owner-team">Team</span> a person does it (all client emails are sent by hand) · <span class="pill owner-bot">Grokbot</span> the bot does it, after any approval gate · <span class="pill owner-client">+ client</span> the client has to act too.</p>`;
+  wire();
+}
+
+// ---------- customer page ----------
+function renderCustomer() {
   const I = curInst();
-  if (!I) { $('#view').innerHTML = '<div class="card">Create an onboarding to start.</div>'; return; }
-  const steps = instSteps(I.id).map(s => stepView(I, s)), P = progress(steps), T = S.catalog.tracks[I.track];
+  if (!I) { $('#view').innerHTML = '<div class="card">Customer not found. <a href="#/">Back to all customers</a></div>'; return; }
+  const steps = buildSteps(I), P = progress(steps), T = S.catalog.tracks[I.track], status = custStatus(P, steps), nq = queueable(steps).length;
   const secs = []; steps.forEach(s => { let x = secs.find(z => z.name === s.section); if (!x) secs.push(x = {name: s.section, steps: []}); x.steps.push(s); });
-  const queueable = st => st.filter(s => s.bot && !['queued', 'running'].includes(s.botQueue) && !['done', 'skipped'].includes(s.status)).length;
-  const chips = STATUSES.filter(x => P.c[x]).map(x => `<span class="st s-${x}">${x.replace('_', ' ')}: ${P.c[x]}</span>`).join('')
-    + QSTATES.filter(x => P.q[x]).map(x => `<span class="st q-${x}">bot ${x}: ${P.q[x]}</span>`).join('');
-  let h = `<div class="card"><div class="flex between"><div><h2 style="margin:0">${esc(I.name)}</h2>
-    <div class="meta">${esc(T ? T.title : I.track)}${I.atera ? ' · Atera customer ' + esc(I.atera) : ''} · created by ${esc(I.createdBy || '')} ${fmt(I.createdAt)} · last change ${esc(I.updatedBy || '')} ${fmt(I.updatedAt)}</div></div>
-    <div class="flex"><button class="bot" data-q="all" ${queueable(steps) ? '' : 'disabled'}>Queue all bot steps (${queueable(steps)})</button>
+  const chips = STATUSES.filter(x => P.c[x]).map(x => `<span class="pill ${x === 'done' ? 'ok' : x === 'needs_input' ? 'warn' : x === 'in_progress' ? 'info' : ''}">${STATUS_LABEL[x]}: ${P.c[x]}</span>`).join('')
+    + QSTATES.filter(x => P.q[x] && x !== 'completed').map(x => `<span class="pill ${x === 'failed' ? 'bad' : 'queued'}">Grokbot ${x}: ${P.q[x]}</span>`).join('');
+  let h = `<div class="card"><div class="row spread"><div><a href="#/" class="small">← All customers</a><h1>${esc(I.name)}</h1>
+    <div class="muted small">${esc(T ? T.title : I.track)}${I.atera ? ' · Atera customer ' + esc(I.atera) : ''} · created by ${esc(I.createdBy || '')} ${fmt(I.createdAt)} · last change ${esc(I.updatedBy || '')} ${fmt(I.updatedAt)}</div></div>
+    <div class="row"><span class="pill ${STATUS_PILL[status] || ''}">${status}</span>
+    <button class="bot" data-q="all" ${nq ? '' : 'disabled'}>Queue all ready Grokbot steps (${nq})</button>
     <button data-arch="1">${I.archived ? 'Unarchive' : 'Archive'}</button></div></div>
-    ${bar(P.percent, true)}<div class="flex"><b>${P.complete} of ${P.total} steps complete (${P.percent}%)</b><span class="meta">done + skipped</span></div>
+    <div class="row" style="margin-top:14px">${bar(P.percent, true)}<strong>${P.percent}%</strong><span class="muted small">${P.done} of ${P.applicable} steps${P.na ? ` (${P.na} N/A)` : ''}</span></div>
     <div class="chips">${chips}</div>
-    ${T && T.desc ? `<p class="note">${esc(T.desc)}</p>` : ''}
-    <details><summary class="note">Onboarding notes</summary>${notesHtml(I.notes || '', 'data-inst="notes"')}</details></div>`;
+    ${T && T.desc ? `<p class="note" style="margin-bottom:0">${esc(T.desc)}</p>` : ''}
+    <details style="margin-top:8px"><summary class="note">Onboarding notes</summary>${notesHtml(I.notes || '', 'data-inst="notes"')}</details></div>`;
   for (const sec of secs) {
-    const sp = progress(sec.steps), nq = queueable(sec.steps);
-    h += `<div class="card sec"><div class="sechead"><h2>${esc(sec.name)}</h2><span class="meta">${sp.complete}/${sp.total}</span>
-      <button class="bot small" data-q="sec" data-sec="${esc(sec.name)}" ${nq ? '' : 'disabled'}>Queue section for bot (${nq})</button></div>${bar(sp.percent)}`;
+    const sp = progress(sec.steps), q = queueable(sec.steps).length, note = T && T.section_notes && T.section_notes[sec.name];
+    h += `<div class="card sec"><div class="row spread"><h2 style="margin:0">${esc(sec.name)} <span class="muted small">${sp.done}/${sp.applicable}</span></h2>
+      ${sec.steps.some(s => s.bot) ? `<button class="bot small" data-q="sec" data-sec="${esc(sec.name)}" ${q ? '' : 'disabled'}>Queue section for Grokbot (${q})</button>` : ''}</div>
+      <div style="margin-top:8px">${bar(sp.percent)}</div>${note ? `<p class="note phase-note">${esc(note)}</p>` : ''}`;
     let g = null;
-    for (const s of sec.steps) { if (s.group !== g) { g = s.group; if (g) h += `<div class="grp">${esc(g)}</div>`; } h += stepHtml(s); }
+    for (const s of sec.steps) { if (s.group !== g) { g = s.group; if (g) h += `<div class="grp">${esc(g)}</div>`; } h += stepHtml(I, s); }
     h += '</div>';
   }
-  h += `<div class="card sec"><b>Add a step</b> <span class="note">(custom steps work in any onboarding)</span>
+  h += `<div class="card"><b>Add a step</b> <span class="note">(custom steps work in any onboarding)</span>
     <form id="addf" class="flex" style="margin-top:6px">
     <input name="title" placeholder="Step title / instruction" required maxlength="250" style="flex:2;min-width:220px">
     <input name="section" placeholder="Section" value="Custom" maxlength="120" style="width:140px">
-    <select name="tag">${TAGS.map(t => `<option>${t}</option>`).join('')}</select>
+    <select name="tag">${TAGS.map(t => `<option value="${t}">${TAG_OPT[t]}</option>`).join('')}</select>
     <textarea name="guide" placeholder="Click-by-click guide, one step per line (optional)" style="flex-basis:100%"></textarea>
-    <button class="pri">Add step</button></form></div>`;
+    <button class="primary">Add step</button></form></div>
+    <div class="card"><h2>Activity</h2><div id="log" class="log">${S.events.slice().sort((a, b) => String(b.ts).localeCompare(String(a.ts))).slice(0, 40)
+      .map(e => `<div><b>${esc(e.who)}</b> ${esc(e.stepId || '')} ${esc(e.what)}<br><span class="meta">${fmt(e.ts)}</span></div>`).join('') || '<p class="note">No activity yet.</p>'}</div></div>`;
   $('#view').innerHTML = h; wire();
 }
-function stepHtml(s) {
-  const k = s.id, open = S.open.has(k), tc = 't-' + s.tag.replace('+', '');
+function emailParts(I, v) {
+  const rep = t => String(t || '').replace(/\[(CLIENT|EMPLOYEE) NAME\]/g, I.name);
+  return {subject: rep(v.email.subject), body: rep(v.email.body), note: v.email.note || ''};
+}
+function stepHtml(I, v) {
+  const k = v.id, [pc, pt] = STATE_PILL[v.state], closed = v.state === 'done' || v.state === 'na';
+  const open = S.tog.has(k) ? S.tog.get(k) : !!v.defOpen;
   const L = (t, a) => a && a.length ? `<h4>${t}</h4><ol>${a.map(x => `<li>${esc(x)}</li>`).join('')}</ol>` : '';
-  const closed = s.status === 'done' || s.status === 'skipped';
-  return `<div class="step" data-step="${esc(k)}"><div class="row">
-    <input type="checkbox" data-chk="${esc(k)}" ${s.status === 'done' ? 'checked' : ''} title="Mark done" style="margin-top:3px">
-    <span class="tag ${tc}">${esc(s.tag)}</span>
-    <span class="t ${s.status === 'done' ? 'done' : s.status === 'skipped' ? 'skipped' : ''}" data-tog="${esc(k)}">${esc(s.title)} <span class="meta">${esc(k)}</span></span>
-    <select class="stsel st s-${s.status}" data-stat="${esc(k)}">${STATUSES.map(x => `<option value="${x}" ${x === s.status ? 'selected' : ''}>${x.replace('_', ' ')}</option>`).join('')}</select>
-    ${s.botQueue ? `<span class="st q-${esc(s.botQueue)}">bot ${esc(s.botQueue)}</span>` : ''}
-    ${s.bot ? `<button class="bot small" data-q="one" data-step="${esc(k)}" ${['queued', 'running'].includes(s.botQueue) || closed ? 'disabled' : ''}>Queue for bot</button>` : ''}
-    ${s.botQueue === 'queued' ? `<button class="small" data-unq="${esc(k)}">Unqueue</button>` : ''}</div>
-    <div class="meta" style="margin-left:30px">${s.updatedBy ? `Last change: ${esc(s.updatedBy)} · ${fmt(s.updatedAt)}` : 'No changes yet'}${s.statusBy ? ` · status by ${esc(s.statusBy)} ${fmt(s.statusAt)}` : ''}${s.approvalRequired ? (s.approved ? ` · Approved by ${esc(s.approvedBy)}` : ' · needs approval before the bot commits') : ''}</div>
-    <div class="det ${open ? 'open' : ''}">
-      ${L('Click-by-click guide', s.guide)}
-      ${s.bot ? L('What the bot does' + (s.auto ? ` <span class="meta">(${esc(AUTO_TXT[s.auto] || s.auto)})</span>` : ''), s.method) : ''}
-      ${s.inputs && s.inputs.length ? `<h4>Inputs</h4><div>${s.inputs.map(esc).join(' · ')}</div>` : ''}
-      ${s.done ? `<h4>Done when</h4><div>${esc(s.done)}</div>` : ''}
-      ${s.human ? `<h4>Human / client input</h4><div>${esc(s.human)}</div>` : ''}
-      ${s.template_note ? `<details><summary class="note">Original template note</summary><pre class="res">${esc(s.template_note)}</pre></details>` : ''}
-      ${s.approvalRequired ? `<h4>Approval</h4><label><input type="checkbox" data-appr="${esc(k)}" ${s.approved ? 'checked' : ''}> I approve the bot to make this change / send this</label>` : ''}
-      ${s.bot || s.botResult ? `<h4>Bot result</h4><pre class="res">${esc(s.botResult || '—')}</pre>` : ''}
-      <h4>Notes</h4>${notesHtml(s.notes || '', `data-key="${esc(k)}"`)}
-    </div></div>`;
+  let email = '';
+  if (v.email) {
+    const e = emailParts(I, v);
+    email = `<h4>Draft text (you send it; the app and Grokbot never send)</h4><div class="emailbox">
+      ${e.note ? `<div class="small warn-line">${esc(e.note)}</div>` : ''}
+      <div class="small"><b>Subject:</b> ${esc(e.subject)}</div>
+      <textarea readonly rows="14">${esc(e.body)}</textarea>
+      <div class="actions"><button data-copy="${esc(k)}">Copy text</button><button class="primary" data-mail="${esc(k)}">Open in mail app</button></div></div>`;
+  }
+  const gate = v.gate ? (closed
+    ? (v.approved ? `<div class="meta" style="margin-top:4px">Approved by ${esc(v.approvedBy || '')}</div>` : '')
+    : `<div class="gate"><label><input type="checkbox" data-appr="${esc(k)}" ${v.approved ? 'checked' : ''}><span><b>Approval gate.</b> ${esc(v.gateLabel)}</span></label>
+      <div class="small ${v.approved ? 'gate-ok' : 'muted'}">${v.approved ? `Ticked by ${esc(v.approvedBy || '')}. Grokbot still needs Allen's yes in chat for this exact change.` : 'Grokbot prepares the change and stops (needs input) until this is ticked and Allen says yes in chat.'}</div></div>`) : '';
+  const staleQ = v.manual && v.botQueue === 'queued' ? `<div class="small warn-line" style="color:var(--warn)">An old queue request is still on this step. Grokbot skips it (this one is manual). Click Unqueue.</div>` : '';
+  return `<div class="step ${v.manual ? 'manual' : 'bot'} ${v.state === 'blocked' ? 'blocked' : ''}" data-step="${esc(k)}">
+    <div class="step-head">
+      ${v.manual ? `<input type="checkbox" data-chk="${esc(k)}" ${v.status === 'done' ? 'checked' : ''} title="Mark done">` : ''}
+      ${ownerPills(v)}
+      <span class="step-title ${v.status === 'done' ? 'done' : v.status === 'skipped' ? 'skipped' : ''}" data-tog="${esc(k)}">${esc(v.title)} <span class="meta">${esc(k)}</span></span>
+      <span class="pill ${pc}">${pt}</span>
+      ${v.bot ? `<button class="bot small" data-q="one" data-step="${esc(k)}" ${['ready', 'failed', 'needs'].includes(v.state) ? '' : 'disabled'}>Queue for Grokbot</button>` : ''}
+      ${v.botQueue === 'queued' ? `<button class="small" data-unq="${esc(k)}">Unqueue</button>` : ''}</div>
+    ${v.state === 'blocked' ? `<div class="meta waiting">Waiting on: ${v.waiting.map(w => esc((catStep(I.track, w) || legStep(I.track, w) || {title: w}).title)).join(', ')}</div>` : ''}
+    ${staleQ}${gate}
+    <div class="meta" style="margin-top:4px">${v.updatedBy ? `Last change: ${esc(v.updatedBy)} · ${fmt(v.updatedAt)}` : 'No changes yet'}${v.statusBy ? ` · status by ${esc(v.statusBy)} ${fmt(v.statusAt)}` : ''}</div>
+    <details class="sd" data-k="${esc(k)}" data-def="${v.defOpen ? 1 : 0}" ${open ? 'open' : ''}><summary>Instructions and update</summary><div class="det">
+      ${L(v.manual ? 'What to do' : 'Click-by-click guide (if a person has to do it)', v.guide)}
+      ${email}
+      ${v.bot ? L('What Grokbot does' + (v.auto && AUTO_TXT[v.auto] ? ` (${AUTO_TXT[v.auto]})` : ''), v.method) : ''}
+      ${v.inputs && v.inputs.length ? `<h4>Inputs</h4><div>${v.inputs.map(esc).join(' · ')}</div>` : ''}
+      ${v.done ? `<h4>Done when</h4><div>${esc(v.done)}</div>` : ''}
+      ${v.human ? `<h4>${v.manual ? 'Who does what' : 'Human / client input'}</h4><div>${esc(v.human)}</div>` : ''}
+      ${v.merged_from && v.merged_from.length ? `<div class="meta" style="margin-top:8px">Replaces the old steps ${v.merged_from.map(esc).join(', ')}.</div>` : ''}
+      ${v.template_note ? `<details><summary class="note">Original template note</summary><pre class="res">${esc(v.template_note)}</pre></details>` : ''}
+      <h4>Status</h4><select class="stsel" data-stat="${esc(k)}">${STATUSES.map(x => `<option value="${x}" ${x === v.status ? 'selected' : ''}>${STATUS_LABEL[x]}</option>`).join('')}</select>
+      ${v.bot || v.botResult ? `<h4>Grokbot result</h4><pre class="res">${esc(v.botResult || '—')}</pre>` : ''}
+      <h4>Notes</h4>${notesHtml(v.notes || '', `data-key="${esc(k)}"`)}
+    </div></details></div>`;
 }
 
 // ---------- mutations ----------
@@ -455,28 +547,57 @@ async function patchStep(k, patch, what) {
   await S.store.update('steps', s, Object.assign({}, patch, {updatedBy: S.who, updatedAt: nowIso()}));
   await logEvent(S.cur, k, what);
 }
-const setStatus = (k, st) => act(() => patchStep(k, {status: st, statusBy: S.who, statusAt: nowIso()}, 'status → ' + st));
+const setStatus = (k, st) => act(async () => {
+  const I = curInst(), s = findStep(k), v = s && stepView(I, s);
+  if (v && st === 'done' && v.gate && !s.approved) throw new Error('Tick the approval gate first (and get Allen\'s yes in chat) before marking this done.');
+  await patchStep(k, {status: st, statusBy: S.who, statusAt: nowIso()}, 'status → ' + st);
+});
 async function queueSteps(list) {
-  for (const s of list) await patchStep(s.id, {botQueue: 'queued'}, 'queued for bot');
+  const I = curInst();
+  for (const s of list) {
+    const row = findStep(s.id); if (!row) continue;
+    if (stepView(I, row).manual) continue;           // manual steps (all client emails) can never be queued for Grokbot
+    await patchStep(s.id, {botQueue: 'queued'}, 'queued for Grokbot');
+  }
 }
 async function patchInst(patch, what) {
   const I = curInst();
   await S.store.update('instances', I, Object.assign({}, patch, {updatedBy: S.who, updatedAt: nowIso()}));
   await logEvent(I.id, '', what);
 }
+async function copyText(t) {
+  try { await navigator.clipboard.writeText(t); }
+  catch { const ta = document.createElement('textarea'); ta.value = t; document.body.append(ta); ta.select(); try { document.execCommand('copy'); } catch {} ta.remove(); }
+}
 function wire() {
   const I = curInst();
-  $$('[data-tog]').forEach(e => e.onclick = () => { const k = e.dataset.tog; S.open.has(k) ? S.open.delete(k) : S.open.add(k); e.closest('.step').querySelector('.det').classList.toggle('open'); });
+  $$('[data-open]').forEach(e => e.onclick = () => { S.tog.clear(); location.hash = e.dataset.open; });
+  $$('[data-archtoggle]').forEach(e => e.onclick = ev => { ev.preventDefault(); S.showArch = !S.showArch; render(); });
+  const nb = $('#newbtn'); if (nb) nb.onclick = () => $('#addDialog').showModal();
+  if (!I) return;
+  $$('[data-tog]').forEach(e => e.onclick = () => { const d = e.closest('.step').querySelector('details.sd'); d.open = !d.open; });
+  $$('details.sd').forEach(d => d.ontoggle = () => { const def = d.dataset.def === '1'; if (d.open === def) S.tog.delete(d.dataset.k); else S.tog.set(d.dataset.k, d.open); });
   $$('[data-chk]').forEach(e => e.onchange = () => setStatus(e.dataset.chk, e.checked ? 'done' : 'todo'));
   $$('[data-stat]').forEach(e => e.onchange = () => setStatus(e.dataset.stat, e.value));
-  $$('[data-appr]').forEach(e => e.onchange = () => act(() => patchStep(e.dataset.appr, {approved: e.checked, approvedBy: e.checked ? S.who : ''}, e.checked ? 'approved' : 'approval removed')));
-  $$('[data-unq]').forEach(e => e.onclick = () => act(() => patchStep(e.dataset.unq, {botQueue: ''}, 'removed from bot queue')));
+  $$('[data-appr]').forEach(e => e.onchange = () => act(() => patchStep(e.dataset.appr, {approved: e.checked, approvedBy: e.checked ? S.who : ''}, e.checked ? 'approval ticked' : 'approval removed')));
+  $$('[data-unq]').forEach(e => e.onclick = () => act(() => patchStep(e.dataset.unq, {botQueue: ''}, 'removed from Grokbot queue')));
   $$('[data-q]').forEach(e => e.onclick = () => act(async () => {
-    let list = instSteps(I.id).map(s => stepView(I, s)).filter(s => s.bot && !['queued', 'running'].includes(s.botQueue) && !['done', 'skipped'].includes(s.status));
-    if (e.dataset.q === 'one') list = list.filter(s => s.id === e.dataset.step);
+    let list = queueable(buildSteps(I));
+    if (e.dataset.q === 'one') list = buildSteps(I).filter(s => s.id === e.dataset.step && s.bot && ['ready', 'failed', 'needs'].includes(s.state));
     if (e.dataset.q === 'sec') list = list.filter(s => s.section === e.dataset.sec);
-    await queueSteps(list); setSync(`Queued ${list.length} step(s) for the bot`);
+    await queueSteps(list); setSync(`Queued ${list.length} step(s) for Grokbot`);
   }));
+  $$('[data-copy]').forEach(e => e.onclick = async () => {
+    const v = buildSteps(I).find(s => s.id === e.dataset.copy); if (!v || !v.email) return;
+    const p = emailParts(I, v); await copyText(`Subject: ${p.subject}\n\n${p.body}`); e.textContent = 'Copied'; setTimeout(() => { e.textContent = 'Copy text'; }, 1500);
+  });
+  $$('[data-mail]').forEach(e => e.onclick = async () => {
+    const v = buildSteps(I).find(s => s.id === e.dataset.mail); if (!v || !v.email) return;
+    const p = emailParts(I, v), url = `mailto:?subject=${encodeURIComponent(p.subject)}&body=${encodeURIComponent(p.body)}`;
+    if (url.length < 1800) { location.href = url; return; }
+    await copyText(p.body); location.href = `mailto:?subject=${encodeURIComponent(p.subject)}`;
+    banner('The email is long, so the body was copied to your clipboard. Paste it into the new message. The app never sends email.');
+  });
   $$('[data-arch]').forEach(e => e.onclick = () => act(() => patchInst({archived: !I.archived}, I.archived ? 'unarchived' : 'archived')));
   $$('.addnote textarea').forEach(e => {
     e.oninput = () => e.dataset.dirty = 1;
@@ -522,11 +643,10 @@ function notConfigured() {
 async function startApp() {
   showApp();
   $('#trackSel').innerHTML = Object.entries(S.catalog.tracks).map(([k, v]) => `<option value="${k}">${esc(v.title)} (${v.steps.length} steps)</option>`).join('');
-  $('#newbtn').onclick = () => $('#newf').classList.toggle('hide');
-  $('#showArchived').onchange = () => renderList();
+  $('#addCancel').onclick = () => $('#addDialog').close();
   $('#newf').onsubmit = ev => { ev.preventDefault(); const d = Object.fromEntries(new FormData(ev.target)); $('#createbtn').disabled = true;
-    act(async () => { const id = await createInstance(d.name.trim(), d.track, (d.atera || '').trim()); S.cur = id; location.hash = id; S.events = [];
-      ev.target.reset(); ev.target.classList.add('hide'); }).finally(() => $('#createbtn').disabled = false); };
+    act(async () => { const id = await createInstance(d.name.trim(), d.track, (d.atera || '').trim()); S.tog.clear(); S.cur = id; location.hash = id; S.events = [];
+      ev.target.reset(); $('#addDialog').close(); }).finally(() => $('#createbtn').disabled = false); };
   $('#adminbtn').classList.remove('hide');
   $('#adminbtn').onclick = () => $('#admin').classList.toggle('hide');
   await refresh(true);
@@ -546,6 +666,7 @@ function wireAdmin() {
 async function boot() {
   try { S.catalog = await (await fetch('catalog.json', {cache: 'no-store'})).json(); }
   catch (e) { screen('<h2>Could not load catalog.json</h2><p>' + esc(e.message) + '</p>'); return; }
+  try { const r = await fetch('catalog-legacy.json', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
   wireAdmin();
   if (MOCK) {
     $('#mode').textContent = 'TEST MODE · in memory · nothing is saved'; $('#mode').classList.remove('hide');
@@ -582,5 +703,5 @@ async function boot() {
   }
   return startApp();
 }
-window.addEventListener('hashchange', () => { const h = decodeURIComponent(location.hash.slice(1)); if (h && h !== S.cur && S.instances.some(i => i.id === h)) { S.cur = h; S.events = []; refresh(true); } });
+window.addEventListener('hashchange', () => { if (S.store) { S.events = []; refresh(true); } });
 boot();

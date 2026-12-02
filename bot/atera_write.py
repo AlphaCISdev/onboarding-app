@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""atera_write - guarded Atera API writes for the onboarding bot: create/update customer and contact. NEVER deletes.
+
+DEFAULT IS A DRY RUN: it prints the exact request (method, URL, body) and the checks it ran, and sends nothing.
+A real write needs ALL of:
+  --execute                          explicitly leave dry-run
+  --approved-by NAME                 who said yes in chat for this exact change (recorded in the local audit log)
+  --instance ID --step STEP_ID       the onboarding step (nc-1.3 for customers, nc-1.3 or ne-2 for contacts) whose
+                                     'Approved' tick is set in the app; read from SharePoint through botctl (read-only here)
+  and the duplicate guard must pass (customer name/domain, contact e-mail), and the name must match the onboarding's customer.
+
+Fields: only non-sensitive ones exist. There is deliberately NO flag for address, city, state, ZIP, country, phone, fax, mobile,
+coordinates (hard rule: a human fills those in). Rank / contract / SLA / threshold profile are not Atera API fields: set them in the UI.
+Secrets: the Atera key is read from the environment/file by /workspace/onboarding/atera_check.py and is never printed or logged.
+
+Usage:
+  atera_write.py customer-create --name NAME [--domain D] [--business-number N] [--notes T] [--instance I --step S]
+  atera_write.py customer-update --customer-id N [--name NAME] [--domain D] [--business-number N] [--notes T] [--instance I --step S]
+  atera_write.py contact-create  (--customer-id N | --customer-name NAME) --email E [--firstname F] [--lastname L] [--job-title T] [--contact-person] [--instance I --step S]
+  atera_write.py contact-update  --contact-id N [--firstname F] [--lastname L] [--job-title T] [--contact-person true|false] [--instance I --step S]
+  Global flags go BEFORE the sub-command, e.g.  atera_write.py --instance ID --step nc-1.3 --execute --approved-by Allen customer-create --name ...
+  Default is a dry run. --no-lookup skips the read-only duplicate lookups (dry run only).
+Atera API (official docs): POST /customers, POST /customers/{id} (update), POST /contacts, POST /contacts/{id} (update).
+"""
+import argparse, datetime, importlib.util, json, os, pathlib, re, sys, urllib.error, urllib.request
+
+HERE = pathlib.Path(__file__).resolve().parent
+AUDIT = pathlib.Path(os.environ.get('ATERA_WRITE_AUDIT') or '/workspace/onboarding/state/atera-write-audit.jsonl')
+ALLOWED_STEPS = {'customer': ('nc-1.3',), 'contact': ('nc-1.3', 'ne-2')}
+WRITE_PATHS = (re.compile(r'^/customers$'), re.compile(r'^/customers/\d+$'), re.compile(r'^/contacts$'), re.compile(r'^/contacts/\d+$'))
+
+
+def _load(path, name):
+    spec = importlib.util.spec_from_file_location(name, path); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); return m
+
+
+def atera():   # read-only helper that owns the key handling
+    return _load('/workspace/onboarding/atera_check.py', 'atera_check')
+
+
+def base_url():
+    legacy = atera().token()[1]
+    return 'https://app.atera.com/api/v3' if legacy else 'https://api.atera.com/api/v3'
+
+
+def http(method, path, body=None):
+    """Only GET, or POST to the four whitelisted write paths. There is no DELETE/PUT anywhere in this tool."""
+    if method == 'GET': pass
+    elif method == 'POST' and any(p.match(path) for p in WRITE_PATHS): pass
+    else: raise SystemExit(f'refused: {method} {path} is not an allowed request')
+    t, legacy = atera().token()
+    h = {'Accept': 'application/json', 'Content-Type': 'application/json'}
+    h.update({'X-API-KEY': t} if legacy else {'Authorization': f'Bearer {t}'})
+    req = urllib.request.Request(base_url() + path, data=json.dumps(body).encode() if body is not None else None, headers=h, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            txt = r.read().decode() or 'null'; return r.status, json.loads(txt)
+    except urllib.error.HTTPError as e:
+        raise SystemExit(f'Atera API error {e.code} on {method} {path}: {e.read().decode()[:300]}')
+
+
+def get_paged(path):
+    out, page = [], 1
+    while True:
+        sep = '&' if '?' in path else '?'
+        _, d = http('GET', f'{path}{sep}page={page}&itemsInPage=50')
+        out += d.get('items', [])
+        if page >= d.get('totalPages', 1): return out
+        page += 1
+
+
+def norm(s):
+    s = re.sub(r'[^a-z0-9 ]+', ' ', (s or '').casefold())
+    s = re.sub(r'\b(inc|llc|ltd|llp|corp|corporation|co|company|pc|pllc|the)\b', ' ', s)
+    return ' '.join(s.split())
+
+
+def dup_customers(name, domain, customers):
+    n, d = norm(name), (domain or '').casefold().strip()
+    hits = []
+    for c in customers:
+        why = []
+        if n and norm(c.get('CustomerName')) == n: why.append('same name')
+        if d and (c.get('Domain') or '').casefold().strip() == d: why.append('same domain')
+        if why: hits.append({'CustomerID': c.get('CustomerID'), 'CustomerName': c.get('CustomerName'), 'Domain': c.get('Domain'), 'match': why})
+    return hits
+
+
+def approval_check(kind, instance, step_id, customer_name=None, customer_id=None):
+    """Read-only: the step's Approved tick in SharePoint (via botctl) and that this write belongs to that onboarding."""
+    res = {'checked': False, 'ok': False, 'problems': []}
+    if not (instance and step_id):
+        res['problems'].append('no --instance/--step given: approval cannot be verified'); return res
+    if step_id not in ALLOWED_STEPS[kind]:
+        res['problems'].append(f'step {step_id} cannot authorize a {kind} write (allowed: {", ".join(ALLOWED_STEPS[kind])})'); return res
+    try:
+        sys.path.insert(0, str(HERE)); import botctl
+        g = botctl.Graph(); i = botctl.instance(g, instance); s = botctl.step(g, instance, step_id)
+    except SystemExit as e:
+        res['problems'].append(f'could not read the onboarding from SharePoint: {e}'); return res
+    res['checked'] = True
+    res.update(instance_name=i.get('Title'), step=step_id, approved=bool(s.get('Approved')), approved_by_in_app=s.get('ApprovedBy') or '', status=s.get('Status'))
+    if not s.get('Approved'): res['problems'].append('approval is NOT ticked on this step in the app')
+    if s.get('Status') == 'done': res['problems'].append('step is already done')
+    if kind == 'customer' and customer_name is not None:
+        a, b = norm(i.get('Title')), norm(customer_name)
+        if not (a and b and (a == b or a in b or b in a)): res['problems'].append(f'customer name does not match the onboarding "{i.get("Title")}"')
+    if customer_id is not None and i.get('AteraCustomerId') and str(customer_id) != str(i.get('AteraCustomerId')):
+        res['problems'].append(f'customer id {customer_id} is not the onboarding\'s Atera customer ({i.get("AteraCustomerId")})')
+    res['ok'] = not res['problems']; return res
+
+
+def build(A):
+    """-> (kind, method, path, body, dup_check_fn)"""
+    def put(d, k, v):
+        if v not in (None, ''): d[k] = v
+    b = {}
+    if A.cmd == 'customer-create':
+        b['CustomerName'] = A.name.strip(); put(b, 'Domain', A.domain); put(b, 'BusinessNumber', A.business_number); put(b, 'Notes', A.notes)
+        return 'customer', 'POST', '/customers', b
+    if A.cmd == 'customer-update':
+        put(b, 'CustomerName', A.name); put(b, 'Domain', A.domain); put(b, 'BusinessNumber', A.business_number); put(b, 'Notes', A.notes)
+        if not b: raise SystemExit('nothing to update')
+        return 'customer', 'POST', f'/customers/{int(A.customer_id)}', b
+    if A.cmd == 'contact-create':
+        if not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', A.email or ''): raise SystemExit('a valid --email is required')
+        if not (A.customer_id or A.customer_name): raise SystemExit('--customer-id or --customer-name is required')
+        b['Email'] = A.email.strip()
+        if A.customer_id: b['CustomerID'] = int(A.customer_id)
+        else: b['CustomerName'] = A.customer_name.strip()
+        put(b, 'Firstname', A.firstname); put(b, 'Lastname', A.lastname); put(b, 'JobTitle', A.job_title)
+        if A.contact_person: b['IsContactPerson'] = True
+        return 'contact', 'POST', '/contacts', b
+    if A.cmd == 'contact-update':
+        put(b, 'Firstname', A.firstname); put(b, 'Lastname', A.lastname); put(b, 'JobTitle', A.job_title)
+        if A.contact_person is not None: b['IsContactPerson'] = A.contact_person == 'true'
+        if not b: raise SystemExit('nothing to update')
+        return 'contact', 'POST', f'/contacts/{int(A.contact_id)}', b
+    raise SystemExit('unknown command')
+
+
+def audit(rec):
+    try:
+        AUDIT.parent.mkdir(parents=True, exist_ok=True)
+        with AUDIT.open('a') as f: f.write(json.dumps(dict(rec, ts=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')), default=str) + '\n')
+    except OSError as e: print(f'warning: audit log not written: {e}', file=sys.stderr)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--execute', action='store_true', help='really send the request (default: dry run)')
+    ap.add_argument('--approved-by', help='who approved this exact change in chat (required with --execute)')
+    ap.add_argument('--instance'); ap.add_argument('--step')
+    ap.add_argument('--no-lookup', action='store_true', help='dry run only: skip the read-only duplicate lookups')
+    sp = ap.add_subparsers(dest='cmd', required=True)
+    a = sp.add_parser('customer-create'); a.add_argument('--name', required=True); a.add_argument('--domain'); a.add_argument('--business-number'); a.add_argument('--notes')
+    a = sp.add_parser('customer-update'); a.add_argument('--customer-id', required=True, type=int); a.add_argument('--name'); a.add_argument('--domain'); a.add_argument('--business-number'); a.add_argument('--notes')
+    a = sp.add_parser('contact-create'); a.add_argument('--customer-id', type=int); a.add_argument('--customer-name'); a.add_argument('--email', required=True)
+    a.add_argument('--firstname'); a.add_argument('--lastname'); a.add_argument('--job-title'); a.add_argument('--contact-person', action='store_true')
+    a = sp.add_parser('contact-update'); a.add_argument('--contact-id', required=True, type=int); a.add_argument('--firstname'); a.add_argument('--lastname'); a.add_argument('--job-title')
+    a.add_argument('--contact-person', choices=['true', 'false'])
+    A = ap.parse_args(argv)
+    kind, method, path, body = build(A)
+    out = {'mode': 'EXECUTE' if A.execute else 'DRY RUN (nothing sent)', 'request': {'method': method, 'url': base_url() + path, 'body': body}, 'checks': {}}
+    problems = []
+    if A.execute and not (A.approved_by or '').strip(): problems.append('--approved-by NAME is required with --execute')
+    if A.execute and A.no_lookup: problems.append('--no-lookup is dry-run only')
+    # duplicate guard (read-only GETs)
+    if not A.no_lookup:
+        if A.cmd == 'customer-create':
+            hits = dup_customers(body['CustomerName'], body.get('Domain'), get_paged('/customers'))
+            out['checks']['duplicate_customer'] = {'matches': hits, 'ok': not hits}
+            if hits: problems.append('duplicate guard: a customer with the same name/domain already exists (use customer-update on it instead)')
+        elif A.cmd == 'customer-update':
+            _, cur = http('GET', f'/customers/{A.customer_id}')
+            out['checks']['current'] = {k: cur.get(k) for k in ('CustomerID', 'CustomerName', 'Domain', 'BusinessNumber')}
+            out['checks']['diff'] = {k: {'from': cur.get(k), 'to': v} for k, v in body.items() if cur.get(k) != v}
+            if 'CustomerName' in body or 'Domain' in body:
+                others = [h for h in dup_customers(body.get('CustomerName', ''), body.get('Domain'), get_paged('/customers')) if h['CustomerID'] != A.customer_id]
+                out['checks']['duplicate_customer'] = {'matches': others, 'ok': not others}
+                if others: problems.append('duplicate guard: another customer already has that name/domain')
+        elif A.cmd == 'contact-create':
+            cid = A.customer_id
+            if not cid:
+                m = [c for c in get_paged('/customers') if norm(c.get('CustomerName')) == norm(A.customer_name)]
+                if len(m) != 1: problems.append(f'customer name "{A.customer_name}" matched {len(m)} customers; use --customer-id')
+                else: cid = m[0]['CustomerID']
+            em = body['Email'].casefold()
+            same = [{'EndUserID': c.get('EndUserID'), 'CustomerID': c.get('CustomerID'), 'Email': c.get('Email')} for c in get_paged('/contacts') if (c.get('Email') or '').casefold() == em]
+            here = [c for c in same if cid and c['CustomerID'] == cid]
+            out['checks']['duplicate_contact'] = {'same_customer': here, 'other_customers': [c for c in same if c not in here], 'ok': not here}
+            if here: problems.append('duplicate guard: that e-mail already exists as a contact on this customer')
+    # approval (read-only SharePoint check through botctl)
+    appr = approval_check(kind, A.instance, A.step, customer_name=body.get('CustomerName') if A.cmd == 'customer-create' else None,
+                          customer_id=A.customer_id if A.cmd == 'customer-update' else (A.customer_id if A.cmd == 'contact-create' else None))
+    out['checks']['approval'] = appr
+    if A.execute and not appr['ok']: problems += ['approval check failed: ' + p for p in appr['problems']]
+    out['problems'] = problems
+    if A.execute and problems:
+        out['result'] = 'REFUSED: nothing sent'; audit({'cmd': A.cmd, 'instance': A.instance, 'step': A.step, 'approved_by': A.approved_by, 'result': 'refused', 'problems': problems})
+        print(json.dumps(out, indent=1, default=str)); return 2
+    if not A.execute:
+        out['result'] = 'dry run only: nothing was sent' + ('' if not problems else ' (an --execute would currently be refused)')
+        if not appr['ok']: out['execute_would_be_refused_because'] = problems + appr['problems']
+        audit({'cmd': A.cmd, 'instance': A.instance, 'step': A.step, 'dry_run': True, 'problems': problems + appr['problems']})
+        print(json.dumps(out, indent=1, default=str)); return 0
+    status, resp = http(method, path, body)
+    out['result'] = {'http_status': status, 'response': resp}
+    audit({'cmd': A.cmd, 'instance': A.instance, 'step': A.step, 'approved_by': A.approved_by, 'method': method, 'path': path, 'body_keys': sorted(body), 'http_status': status})
+    if A.cmd == 'customer-create':   # the API returns only an ActionID: look the new id up (read-only)
+        new = [c for c in get_paged('/customers') if norm(c.get('CustomerName')) == norm(body['CustomerName'])]
+        out['new_customer'] = [{'CustomerID': c['CustomerID'], 'CustomerName': c['CustomerName']} for c in new]
+    out['next'] = f'record the result with: botctl.py set-status {A.instance} {A.step} --status ... (this tool does not write to SharePoint)'
+    print(json.dumps(out, indent=1, default=str)); return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,79 +1,165 @@
 {
- "version": 1,
+ "version": 2,
  "tracks": {
   "new-client": {
    "title": "New Client (MSP)",
-   "desc": "Alpha CIS New Client Onboarding template (6 sections; Untitled section is empty). Step 4 is the remote/bot Digital Onboarding Assessment (4.1-4.13).",
+   "desc": "New Client onboarding in 24 steps and 6 phases. Team sends the client emails by hand (Grokbot never emails); Grokbot does the system work after that, with approval gates where the hard rules require them. Replaces the 39-step template: old step ids are kept in merged_from, and catalog-legacy.json holds the old definitions for existing onboardings.",
+   "section_notes": {
+    "Client communication (manual: Team sends, Grokbot never emails)": "Team sends these emails by hand from their own mailbox. Grokbot never drafts, queues or sends email. Use Copy text or Open in mail app on each step.",
+    "Accounts & tenants": "Grokbot starts here, after the manual emails are ticked. Anything that creates or edits a customer waits for the approval tick plus Allen's yes in chat.",
+    "Billing setup": "Dual approval: the tick on the step plus Allen's yes in chat. Grokbot saves invoices as drafts and never sends them.",
+    "Deployment & assessment": "Agents are installed by the client or a tech. Grokbot confirms, inventories and documents. Cynet push and Network Discovery install need your confirmation first.",
+    "Migration of services": "Mostly vendor and client actions. Each can be marked N/A.",
+    "Report configuration": "Recipients need approval before the schedules are saved."
+   },
    "steps": [
     {
      "id": "nc-1.1",
-     "section": "Introduction & Data Gathering",
-     "group": null,
-     "title": "Send out welcome email w/ Information Request",
-     "tag": "BOT",
-     "auto": "now",
+     "title": "Send the welcome email with the information request (by hand)",
+     "tag": "MANUAL",
+     "auto": "human",
      "approval": false,
-     "method": [
-      "Read the client's primary contact (name + email only) from the instance notes or from Atera (read-only).",
-      "Build the welcome email from the generic \"Welcome to Your New Technology Partner\" text with today's dates, the portal link https://support.bestit.help and the information-request due date.",
-      "Create an email DRAFT with the user-Gmail-xai or user-Outlook-xai connector (create_draft). Never send; a human clicks Send.",
-      "Write the draft subject + mailbox into the bot result; set needs_input (\"draft ready, please review and Send\")."
-     ],
+     "manual_only": true,
+     "lock_tag": true,
+     "depends": [],
+     "merged_from": [],
+     "email": {
+      "subject": "Welcome to Your New Technology Partner!",
+      "note": "Before sending: add the information-request due date and check the recipient. Attach \"New-Client-Manual v1 - rebranded.pdf\" (the rebranded copy only).",
+      "body": "Hello Team!\nWe would like to extend a HUGE welcome from all of us!\nWe’re excited to start helping you get the most out of your Technology!\nThe first step to kick things off is the onboarding! This process involves assessing your current infrastructure, creating a network map, and getting our agent’s and security software on all the machines. Once the onboarding is complete, we will be able to provide effective support to everyone on your team.\n\nPrior to on boarding we will need some general information with access to your systems.\nWe are going to work with your previous IT provider to gather this information, so hopefully there won’t be a need for you to be the middleman. All we ask is that you make an introduction via email and we will take it from there! 😊\n\nWHAT IS THE BEST WAY TO GET SUPPORT?\nI am attaching a manual on how to use our support most effectively and what to expect. Please send this manual and this email to all employees you deem necessary that would be utilizing us for support 😊\n\nBut just as an overview here is how you get support:\n\nEmail\nThe fastest way to open a new Service Request is to shoot an email to support@bestit.help. This creates a Service Request immediately for us to get started on.\n\nMake sure the subject line is descriptive, (e.g. “Setup new user for Frank”) and put as many notes as possible in the body of the email to save us having to interrupt you to ask for more details.\n\nTelephone\nIf your request is urgent or you’d like to talk to us, simply give us a call on (470) 876-7744 and we’ll be able to grab all the details and enter a Service Request for you.\n\nBear in mind that while we’d love to be able to give immediate support over the phone, it’s not always possible.\n\nYour Client Portal\nYou can also visit your client portal at https://support.bestit.help/ to add a Service Request or add notes to an existing Service Request.\n\nYou will also see all your other open Service Requests with us here, (and if you’re the Primary IT Contact at your business, you can see everyone else’s on your team as well).\nIf you don’t have login details – just shoot us an email at support@bestit.help and an automatic process will be started for you to create an account to login into the portal.\n\nAfter Hours\nOur hours are from 8am – 5pm Monday -Friday. If you need emergency support outside of those hours just submit your ticket with URGENT in the heading or simply call us at: (470) 876-7744.\n\nPlease bear in mind extra charges may apply and our guaranteed response times don’t apply after hours.\n\nQUICK TIP: If you call our mobile phones or email us directly, it will most likely add an unnecessary delay as we don’t monitor these anywhere near as much as we do our main Service Request System.\n\nIf you’re ever unsure of the best way to do anything – just give us a call!\n\nThank you and welcome onboard, we look forward to a great partnership!"
+     },
+     "method": [],
      "inputs": [
       "primary contact name + email",
       "information-request due date"
      ],
-     "done": "Draft exists in the mailbox; a human has sent it and ticked the step.",
-     "human": "Review and click Send on the draft.",
+     "done": "A person sent the welcome email and ticked this step.",
+     "human": "Send it yourself. Grokbot never drafts or sends email.",
      "guide": [
-      "Open Gmail (or Outlook) > Drafts.",
-      "Open the draft titled \"Welcome to ...\" the bot created.",
-      "Check the recipient, dates and the support.bestit.help link.",
-      "Click Send.",
+      "Open Draft text below and click Copy text (or Open in mail app).",
+      "Add the information-request due date and check the recipient (the support address and phone are already filled in).",
+      "Check the recipient (the primary contact), then send it from your own mailbox.",
       "Come back here and tick the step."
      ],
-     "sort": 0,
-     "template_note": "Send out the following email with updated Links and dates\n\n----------------------------------------\n\nAttached is the Email itself\n\nAttachment: Welcome to AlphaCIS - Your New Technology Partner!  (6).msg"
+     "template_note": "Original template: send the welcome email with updated links and dates, with the client manual attached (use the rebranded PDF).",
+     "section": "Client communication (manual: Team sends, Grokbot never emails)",
+     "group": null,
+     "sort": 0
     },
     {
      "id": "nc-1.2",
-     "section": "Introduction & Data Gathering",
-     "group": null,
-     "title": "Send Out Introduction Email to the Outgoing IT Provider",
-     "tag": "BOT",
-     "auto": "now",
+     "title": "Send the introduction email to the outgoing IT provider (by hand)",
+     "tag": "MANUAL",
+     "auto": "human",
      "approval": false,
-     "method": [
-      "Draft from the \"Introduction Email to the Leaving IT Company\" text: introduce Alpha CIS, request the technical information document, admin credentials hand-over process and the client playbook.",
-      "Create an email DRAFT with the user-Gmail-xai or user-Outlook-xai connector (create_draft). Never send; a human clicks Send.",
-      "Result: draft subject + mailbox; status needs_input until a human sends it."
-     ],
+     "manual_only": true,
+     "lock_tag": true,
+     "depends": [],
+     "merged_from": [],
+     "email": {
+      "subject": "Transition of IT services for [CLIENT NAME]",
+      "note": "Send only after the client confirms they have told their outgoing provider. Replace [PROVIDER CONTACT], [CLIENT CONTACT] and [YOUR NAME]. Credentials must never be sent by plain email.",
+      "body": "Hello [PROVIDER CONTACT],\n\n[CLIENT NAME] has chosen us as their new IT provider, and [CLIENT CONTACT] has let you know about the transition. We would like the handover to be as smooth as possible for everyone.\n\nTo get started, please send us:\n- Your IT Information Document / technical information for the client\n- The client playbook and any network diagram you have\n- Admin access to servers, network equipment, firewall and Wi-Fi (please use a secure channel for credentials, not plain email)\n- Microsoft 365 / cloud admin access and license details\n- ISP, domain and DNS registrar details\n- Backup configuration and notes on any line-of-business applications\n- A list of vendors and support contracts for the client\n\nPlease reply to support@bestit.help with the documents or with a time to talk. We appreciate your help with a clean transition.\n\nThank you,\n[YOUR NAME]"
+     },
+     "method": [],
      "inputs": [
       "outgoing provider contact name + email"
      ],
-     "done": "Draft created; human sent it after confirming the client told the outgoing provider.",
-     "human": "Confirm client notified the provider; click Send.",
+     "done": "A person sent the introduction email (or marked this N/A if there is no outgoing provider).",
+     "human": "Confirm the client told the provider, then send it yourself.",
      "guide": [
       "Confirm with the client that they have notified the outgoing provider.",
-      "Open Gmail/Outlook > Drafts > \"Introduction ...\" draft.",
-      "Check recipient and wording.",
-      "Click Send, then tick the step."
+      "Click Copy text (or Open in mail app) and fill in the placeholders.",
+      "Send it from your own mailbox, then tick the step. Mark N/A if there is no outgoing provider."
      ],
-     "sort": 1,
-     "template_note": "Send out the attached email to the leaving IT provider with a request for technical information and playbook for the client.\n\nAttachment: Introduction Email to the Leaving IT Company.msg"
+     "template_note": "Send out the attached email to the leaving IT provider with a request for technical information and playbook for the client.\n\nAttachment: Introduction Email to the Leaving IT Company.msg",
+     "section": "Client communication (manual: Team sends, Grokbot never emails)",
+     "group": null,
+     "sort": 1
+    },
+    {
+     "id": "nc-4.access",
+     "title": "Send the access request and intake questionnaire (by hand); client grants access and returns it",
+     "tag": "MANUAL",
+     "auto": "human",
+     "approval": false,
+     "with_client": true,
+     "manual_only": true,
+     "lock_tag": true,
+     "depends": [],
+     "merged_from": [
+      "nc-4.9",
+      "nc-4.10"
+     ],
+     "email": {
+      "subject": "Access and information we need to get started",
+      "note": "Replace [CLIENT CONTACT], [CLIENT NAME] and [YOUR NAME]. Attach the intake questionnaire. Credentials must never be sent by plain email.",
+      "body": "Hello [CLIENT CONTACT],\n\nTo finish setting up support for [CLIENT NAME], we need two things from you.\n\n1. Admin access (please do not email passwords)\n- Microsoft 365: accept our admin / partner relationship invite, or add us as a Global Admin\n- Firewall and Wi-Fi: SonicWall / UniFi, or whichever you use\n- Backup, internet provider, VoIP phone system and domain registrar accounts\n\n2. The attached intake questionnaire\n- Business information, key applications, vendors, printers, phones and pain points\n- A copy of your latest internet and phone bills\n\nReply to support@bestit.help with the completed questionnaire, or ask us any questions. Thank you!\n\n[YOUR NAME]"
+     },
+     "method": [],
+     "inputs": [
+      "portals in scope (M365, firewall, backup, ISP, VoIP, domain registrar)",
+      "client contact"
+     ],
+     "done": "Request sent; admin access granted for each portal in scope; questionnaire returned. Credentials are never written to the app, notes or logs.",
+     "human": "Send the email by hand. Client accepts the admin invites and returns the questionnaire. If Grokbot should read a portal, sign in on the box once (MFA).",
+     "guide": [
+      "Click Copy text, attach the intake questionnaire, fill in the placeholders and send it yourself.",
+      "Client accepts the Microsoft 365 / GDAP and vendor invites.",
+      "Sign in on the box browser once for any portal Grokbot should read (MFA).",
+      "Tick this step when access is granted and the questionnaire is back. The documentation step summarizes the answers."
+     ],
+     "section": "Client communication (manual: Team sends, Grokbot never emails)",
+     "group": null,
+     "sort": 2
+    },
+    {
+     "id": "nc-2.1",
+     "section": "Accounts & tenants",
+     "group": null,
+     "title": "Create the customer in QuickBooks",
+     "tag": "BOT",
+     "auto": "signin",
+     "approval": true,
+     "method": [
+      "Search QuickBooks for the exact customer name first. If it exists, use it and say so in the result; never create a duplicate.",
+      "Computer-use at qbo.intuit.com (user signs in once on the box; no QuickBooks connector is installed). Approval-gated write.",
+      "Customers > New customer: display name, company, billing email, terms. The bot leaves address and phone fields for a human.",
+      "Then match the QuickBooks customer in Atera (part of nc-1.3)."
+     ],
+     "inputs": [
+      "billing contact name + email",
+      "terms"
+     ],
+     "done": "Customer exists in QuickBooks and is matched in Atera.",
+     "human": "Approve; sign in to QuickBooks on the box once; enter billing address/phone.",
+     "guide": [
+      "QuickBooks > Sales > Customers > New customer.",
+      "Enter name, company, billing email, terms, billing address.",
+      "Save."
+     ],
+     "template_note": "Create NEW Customer\n Input all information for primary billing",
+     "gate_label": "Billing dual approval: tick here and Allen's yes in chat before Grokbot creates the QuickBooks customer.",
+     "depends": [
+      "nc-1.1",
+      "nc-1.2"
+     ],
+     "merged_from": [],
+     "sort": 3
     },
     {
      "id": "nc-1.3",
-     "section": "Introduction & Data Gathering",
+     "section": "Accounts & tenants",
      "group": null,
-     "title": "Configure Customer In Atera (rank, contract, SLA, threshold profile, QuickBooks match, logo)",
+     "title": "Create or configure the customer in Atera (via the Atera API)",
      "tag": "BOT",
-     "auto": "browser",
+     "auto": "api",
      "approval": true,
      "method": [
-      "If the customer already exists (atera_customer_id set): read-only audit via python3 /workspace/onboarding/atera_check.py customer <atera_customer_id> or the Atera UI; report what is missing (rank, contract name, SLA, threshold profile, QuickBooks match, logo).",
-      "Creating or editing the Atera customer is approval-gated: only after the user ticks Approved on this step, the bot uses computer-use at app.atera.com > Customers > New customer and fills Page 1 name + rank, Page 2 contract name, Page 3 default SLA + threshold profile, Page 4 Skip & Create.",
-      "The bot never types addresses, ZIP codes or phone numbers: those fields are left for a tech.",
+      "Search first with the Atera API key (read-only helper: atera_check.py) for an exact or close name match. If the customer exists, record its ID on the onboarding and audit what is missing instead of creating.",
+      "Creating or editing is approval-gated: only when Approved is ticked on this step AND Allen has said yes in chat for this specific change. Then Grokbot uses the Atera API (customers endpoint) to create or edit the customer. Rank, contract name, SLA, threshold profile, QuickBooks match and logo are set through the API where an endpoint exists, otherwise in the signed-in Atera browser session.",
+      "Before approval Grokbot only prepares the exact change and sets needs_input (\"approve: <change>\").",
+      "Grokbot never types addresses, ZIP codes or phone numbers: a tech enters those.",
       "Record the Atera customer ID in the result."
      ],
      "inputs": [
@@ -93,14 +179,19 @@
       "Open the customer > match the QuickBooks customer > Save.",
       "Upload the client logo on the profile if available."
      ],
-     "sort": 2,
-     "template_note": "1. Create new Customer >\nPAGE 1: Input clients name, phone number and address\nSELECT RANK:\no GOLD - Customers paying over $1,000 / month with full MSP Unlimited Support\no SILVER - Customers paying less than $1,000/month with full MSP Unlimited Support\no NONE - Customers who are an MSP client or not, but those who get billed for every ticket\n\nPAGE 2: Change Contract Name to MSP [Monitoring Only] [Unlimited][Security + Unlimited]\n Take this information from the contract.\nPAGE 3: Select Default SLA & Default Profile for Threshold\nPAGE 4: Skip & Create\n\n1. Match QuickBooks to the client and click Save.\n2. Add Image of the client logo to their profile in Atera if possible\n\nCreate Device Install Link and paste it here: [URL]"
+     "template_note": "1. Create new Customer >\nPAGE 1: Input clients name, phone number and address\nSELECT RANK:\no GOLD - Customers paying over $1,000 / month with full MSP Unlimited Support\no SILVER - Customers paying less than $1,000/month with full MSP Unlimited Support\no NONE - Customers who are an MSP client or not, but those who get billed for every ticket\n\nPAGE 2: Change Contract Name to MSP [Monitoring Only] [Unlimited][Security + Unlimited]\n Take this information from the contract.\nPAGE 3: Select Default SLA & Default Profile for Threshold\nPAGE 4: Skip & Create\n\n1. Match QuickBooks to the client and click Save.\n2. Add Image of the client logo to their profile in Atera if possible\n\nCreate Device Install Link and paste it here: [URL]",
+     "gate_label": "Atera create/edit approval: tick here AND Allen's yes in chat for this exact change. Grokbot changes nothing in Atera until both.",
+     "depends": [
+      "nc-2.1"
+     ],
+     "merged_from": [],
+     "sort": 4
     },
     {
      "id": "nc-1.4",
-     "section": "Introduction & Data Gathering",
+     "section": "Accounts & tenants",
      "group": null,
-     "title": "Generate Device Install Link",
+     "title": "Generate the device install link",
      "tag": "BOT",
      "auto": "browser",
      "approval": false,
@@ -119,431 +210,115 @@
       "Copy the Windows/Mac install link.",
       "Paste it into this step's notes."
      ],
-     "sort": 3,
-     "template_note": "1. Create new Customer >\nPAGE 1: Input clients name, phone number and address\nSELECT RANK:\no GOLD - Customers paying over $1,000 / month with full MSP Unlimited Support\no SILVER - Customers paying less than $1,000/month with full MSP Unlimited Support\no NONE - Customers who are an MSP client or not, but those who get billed for every ticket\n\nPAGE 2: Change Contract Name to MSP [Monitoring Only] [Unlimited][Security + Unlimited]\n Take this information from the contract.\nPAGE 3: Select Default SLA & Default Profile for Threshold\nPAGE 4: Skip & Create\n\n1. Match QuickBooks to the client and click Save.\n2. Add Image of the client logo to their profile in Atera if possible\n\nCreate Device Install Link and paste it here: [URL]"
+     "template_note": "1. Create new Customer >\nPAGE 1: Input clients name, phone number and address\nSELECT RANK:\no GOLD - Customers paying over $1,000 / month with full MSP Unlimited Support\no SILVER - Customers paying less than $1,000/month with full MSP Unlimited Support\no NONE - Customers who are an MSP client or not, but those who get billed for every ticket\n\nPAGE 2: Change Contract Name to MSP [Monitoring Only] [Unlimited][Security + Unlimited]\n Take this information from the contract.\nPAGE 3: Select Default SLA & Default Profile for Threshold\nPAGE 4: Skip & Create\n\n1. Match QuickBooks to the client and click Save.\n2. Add Image of the client logo to their profile in Atera if possible\n\nCreate Device Install Link and paste it here: [URL]",
+     "depends": [
+      "nc-1.3"
+     ],
+     "merged_from": [],
+     "sort": 5
     },
     {
-     "id": "nc-4.1",
-     "section": "Introduction & Data Gathering",
-     "group": "[REMOTE / BOT] Digital Onboarding Assessment (replaces On-Site Checklist)",
-     "title": "Deploy Atera agents remotely (no USB)",
-     "tag": "BOT+CLIENT",
-     "auto": "now",
-     "approval": false,
-     "method": [
-      "Pick a deployment path: (a) office manager runs the install link on each PC, (b) outgoing provider pushes it via RMM/Intune/GPO, (c) a tech runs it on one PC and the bot deploys the rest from Atera.",
-      "Draft the client instructions email with the install link (from nc-1.4). Create an email DRAFT with the user-Gmail-xai or user-Outlook-xai connector (create_draft). Never send; a human clicks Send.",
-      "Progress is tracked by nc-4.2."
-     ],
-     "inputs": [
-      "install link (nc-1.4)",
-      "deployment path a/b/c"
-     ],
-     "done": "First agent checked in (seen in nc-4.2).",
-     "human": "Send the draft; client (or outgoing provider) runs the installer.",
-     "guide": [
-      "Open the bot's draft \"Install the Alpha CIS agent\" and click Send.",
-      "Client runs the link on each PC (Run > Next > Finish).",
-      "Queue nc-4.2 to confirm check-ins."
-     ],
-     "sort": 4,
-     "template_note": "Bot: generate the customer install link (Atera > Devices > Add device > customer) and paste it in task 3. Choose a deployment path: (a) the client's office manager runs the link on each PC, (b) push it through the outgoing provider's RMM, Intune or GPO, or (c) run it on one PC and deploy the rest from Atera. A human sends the link to the client. The bot never emails it."
-    },
-    {
-     "id": "nc-4.2",
-     "section": "Introduction & Data Gathering",
-     "group": "[REMOTE / BOT] Digital Onboarding Assessment (replaces On-Site Checklist)",
-     "title": "Confirm agents checked in and count endpoints",
-     "tag": "BOT",
-     "auto": "token",
-     "approval": false,
-     "method": [
-      "python3 /workspace/onboarding/atera_check.py customer <atera_customer_id> -> agent_count, online, OS breakdown, servers. Without a token: computer-use, Atera > Devices filtered by customer.",
-      "Compare with the expected device count in the step notes; result lists counts and changes since last run.",
-      "Set done only when >=1 agent is in and the count matches the expected count; otherwise needs_input."
-     ],
-     "inputs": [
-      "atera_customer_id",
-      "expected device count"
-     ],
-     "done": "Agent count equals expected count.",
-     "human": null,
-     "guide": [
-      "Atera > Devices > filter Customer.",
-      "Count online/offline; compare with the client's device list."
-     ],
-     "sort": 5,
-     "template_note": "Atera API GET /agents/customer/{id}: online/offline status, last seen, OS and machine name. This gives the total desktop/laptop/server count. Re-check on each routine run until the count matches what the client expects."
-    },
-    {
-     "id": "nc-4.3",
-     "section": "Introduction & Data Gathering",
-     "group": "[REMOTE / BOT] Digital Onboarding Assessment (replaces On-Site Checklist)",
-     "title": "Server and endpoint inventory",
-     "tag": "BOT",
-     "auto": "token",
-     "approval": false,
-     "method": [
-      "python3 /workspace/onboarding/atera_check.py customer <atera_customer_id> for machine, OS, vendor/serial, CPU, RAM, disk, domain, last user.",
-      "Roles (DC/FSMO, DHCP/DNS, Hyper-V), AV/EDR and patch level: computer-use in Atera > IT Automation, run a read-only PowerShell inventory script on the servers.",
-      "Write an inventory table (markdown) to the bot result and to /workspace/onboarding-app/data/files/<instance>/inventory.md."
-     ],
-     "inputs": [
-      "atera_customer_id"
-     ],
-     "done": "Inventory table recorded on this step.",
-     "human": null,
-     "guide": [
-      "Atera > Devices > customer > open each server.",
-      "Note OS, roles, disk, warranty.",
-      "Paste the table into notes."
-     ],
-     "sort": 6,
-     "template_note": "From agent data and an Atera IT Automation script: make/model/serial, OS version, CPU/RAM/disk, AD or Entra join, domain controllers and FSMO roles, DHCP/DNS server roles, Hyper-V/VMware hosts, AV/EDR present, and patch status."
-    },
-    {
-     "id": "nc-4.4",
-     "section": "Introduction & Data Gathering",
-     "group": "[REMOTE / BOT] Digital Onboarding Assessment (replaces On-Site Checklist)",
-     "title": "Network basics from an agent",
+     "id": "nc-3.1",
+     "section": "Accounts & tenants",
+     "group": null,
+     "title": "Create the Cynet site/group, using the exact Atera customer name",
      "tag": "BOT",
      "auto": "browser",
-     "approval": false,
+     "approval": true,
      "method": [
-      "Computer-use: Atera > IT Automation > run a read-only script on 1-2 online agents: ipconfig /all, route print, nslookup, public IP (Invoke-RestMethod ifconfig.me), tracert 8.8.8.8, speed test.",
-      "Parse the output; result = subnet, gateway, DNS, DHCP server, public IP / ISP, speed."
-     ],
-     "inputs": [
-      "1-2 online agents"
-     ],
-     "done": "Subnet, gateway, DNS, DHCP, public IP/ISP and speed recorded.",
-     "human": null,
-     "guide": [
-      "Atera > Devices > pick an online PC > Run script.",
-      "Paste the network script, run, read output."
-     ],
-     "sort": 7,
-     "template_note": "Script on one or two agents: ipconfig/route (subnet, gateway, DNS, DHCP server), public IP and ISP lookup, traceroute, and a speed test (upload/download). Static IP block and connection type still need confirmation from the ISP bill (4.10)."
-    },
-    {
-     "id": "nc-4.5",
-     "section": "Introduction & Data Gathering",
-     "group": "[REMOTE / BOT] Digital Onboarding Assessment (replaces On-Site Checklist)",
-     "title": "Atera Network Discovery scan",
-     "tag": "BOT",
-     "auto": "browser",
-     "approval": false,
-     "method": [
-      "Computer-use: Atera > Network Discovery > install/enable the discovery agent on an online Windows agent at the client and start a scan (configuring discovery on our own RMM is allowed; importing devices as Atera assets is approval-gated).",
-      "Export/read the results: switches, firewall, APs, printers, phones, NAS (vendor from MAC).",
-      "Result = device table; feeds nc-3.7 and nc-5.8."
-     ],
-     "inputs": [
-      "an online Windows agent"
-     ],
-     "done": "Discovery results captured on this step.",
-     "human": null,
-     "guide": [
-      "Atera > Network Discovery > + New discovery.",
-      "Pick the client + an online Windows agent > Start scan.",
-      "When done, export the device list and attach to notes."
-     ],
-     "sort": 8,
-     "template_note": "Run Network Discovery from an online agent: switches, firewall, APs, printers/copiers, MAC addresses, IPs, and vendor/model through SNMP where it's enabled. Import into Atera Assets. This feeds the network map task."
-    },
-    {
-     "id": "nc-4.6",
-     "section": "Introduction & Data Gathering",
-     "group": "[REMOTE / BOT] Digital Onboarding Assessment (replaces On-Site Checklist)",
-     "title": "Wi-Fi survey from laptops",
-     "tag": "BOT",
-     "auto": "browser",
-     "approval": false,
-     "method": [
-      "Computer-use: Atera > IT Automation > run `netsh wlan show interfaces` and `netsh wlan show networks mode=bssid` on laptop agents.",
-      "Result = SSIDs, auth type, guest SSID present, signal per laptop."
-     ],
-     "inputs": [
-      "laptop agents"
-     ],
-     "done": "Wi-Fi findings recorded.",
-     "human": null,
-     "guide": [
-      "Atera > pick a laptop > Run script > netsh wlan show interfaces."
-     ],
-     "sort": 9,
-     "template_note": "Script netsh wlan show networks/profiles: SSIDs, auth/encryption type, guest SSID, signal strength per laptop. Coverage walk is in 4.12."
-    },
-    {
-     "id": "nc-4.7",
-     "section": "Introduction & Data Gathering",
-     "group": "[REMOTE / BOT] Digital Onboarding Assessment (replaces On-Site Checklist)",
-     "title": "Storage, backup and applications",
-     "tag": "BOT",
-     "auto": "browser",
-     "approval": false,
-     "method": [
-      "Computer-use: Atera device > Software inventory, plus a read-only script for mapped drives (net use), shares (Get-SmbShare) and backup agents (Get-Service).",
-      "Combine with NAS found in nc-4.5."
-     ],
-     "inputs": [
-      "atera_customer_id"
-     ],
-     "done": "Backup products, LOB apps and shares recorded.",
-     "human": null,
-     "guide": [
-      "Atera > device > Software tab.",
-      "Note backup software and line-of-business apps."
-     ],
-     "sort": 10,
-     "template_note": "Installed-software inventory from agents: backup products and services, LOB apps, M365/Google apps, mapped drives/shares, NAS IPs from discovery. Backup schedule and retention come from the backup console (4.9)."
-    },
-    {
-     "id": "nc-4.8",
-     "section": "Introduction & Data Gathering",
-     "group": "[REMOTE / BOT] Digital Onboarding Assessment (replaces On-Site Checklist)",
-     "title": "Security quick checks",
-     "tag": "BOT",
-     "auto": "token",
-     "approval": false,
-     "method": [
-      "EOL OS / old hardware from the API helper data.",
-      "Computer-use: Atera Patch management view + a read-only script for RDP exposure, local admins, BitLocker status, AV/EDR present.",
-      "Result = flag list (critical / high / info)."
-     ],
-     "inputs": [
-      "atera_customer_id"
-     ],
-     "done": "Security flags recorded.",
-     "human": null,
-     "guide": [
-      "Atera > Patch management > filter customer.",
-      "Run the security check script on each device."
-     ],
-     "sort": 11,
-     "template_note": "From agents: RDP exposed, local admin accounts, BitLocker, missing patches, EOL OS, no AV/EDR, old hardware (age/warranty). Flag these as Immediate Concerns."
-    },
-    {
-     "id": "nc-4.9",
-     "section": "Introduction & Data Gathering",
-     "group": "[REMOTE / BOT] Digital Onboarding Assessment (replaces On-Site Checklist)",
-     "title": "Admin access to cloud and vendor portals",
-     "tag": "BOT+CLIENT",
-     "auto": "signin",
-     "approval": false,
-     "method": [
-      "Draft the access-request email (M365 GDAP / global admin, firewall, backup, ISP, VOIP, domain registrar). Create an email DRAFT with the user-Gmail-xai or user-Outlook-xai connector (create_draft). Never send; a human clicks Send.",
-      "After access is granted and the user has signed in once on the box, computer-use reads each portal: firewall model/firmware, MFA status, license counts.",
-      "Credentials are never written to the app, notes or logs."
-     ],
-     "inputs": [
-      "portals in scope"
-     ],
-     "done": "Access granted for each portal and findings recorded.",
-     "human": "Client/outgoing provider grants admin access; you sign in on the box (MFA).",
-     "guide": [
-      "Send the bot's access-request draft.",
-      "Accept the GDAP / admin invite.",
-      "Sign in on the box browser once so the bot can read the portals."
-     ],
-     "sort": 12,
-     "template_note": ""
-    },
-    {
-     "id": "nc-4.10",
-     "section": "Introduction & Data Gathering",
-     "group": "[REMOTE / BOT] Digital Onboarding Assessment (replaces On-Site Checklist)",
-     "title": "Digital intake questionnaire",
-     "tag": "BOT+CLIENT",
-     "auto": "now",
-     "approval": false,
-     "method": [
-      "Write the questionnaire (business info, key apps, vendors, printers, VOIP, pain points) as a .docx on the box and an email DRAFT with it attached (save in mailbox).",
-      "When answers come back (reply/attachment in the mailbox), summarize them into the bot result."
-     ],
-     "inputs": [
-      "client contact"
-     ],
-     "done": "Questionnaire answered and summarized.",
-     "human": "Client fills it in and sends ISP/phone bills.",
-     "guide": [
-      "Send the bot's questionnaire draft.",
-      "When the client replies, queue this step again so the bot summarizes it."
-     ],
-     "sort": 13,
-     "template_note": "The bot drafts it and a human sends it: business info, locations and headcount, compliance (HIPAA/PCI), current IT arrangement, LOB vendor contacts, VOIP provider/lines/fax/video conferencing, latest ISP and phone bills, remote access methods, policies/BYOD, existing documentation and ticketing system."
-    },
-    {
-     "id": "nc-4.11",
-     "section": "Introduction & Data Gathering",
-     "group": "[REMOTE / BOT] Digital Onboarding Assessment (replaces On-Site Checklist)",
-     "title": "Document results in Atera (Client Overview KB)",
-     "tag": "BOT",
-     "auto": "browser",
-     "approval": false,
-     "method": [
-      "Compile results of 4.2-4.10 from the app into a \"Client Overview\" document.",
-      "Computer-use: create the Atera KB article \"Client Overview\" for the customer (a KB write, not a customer/contact edit).",
-      "Importing discovered devices as Atera Assets is approval-gated. Passwords go into Atera Passwords by a human only."
-     ],
-     "inputs": [
-      "results of 4.2-4.10"
-     ],
-     "done": "KB article exists; overview linked in this step.",
-     "human": null,
-     "guide": [
-      "Atera > Knowledge base > + New article > \"Client Overview - <client>\".",
-      "Paste the overview the bot prepared."
-     ],
-     "sort": 14,
-     "template_note": "Write the Atera KB article \"Client Overview\" (category per customer, Internal), store credentials in Atera Passwords, add network gear as Assets, and post a summary comment on this task and on Create Network Map."
-    },
-    {
-     "id": "nc-4.12",
-     "section": "Introduction & Data Gathering",
-     "group": "[REMOTE / BOT] Digital Onboarding Assessment (replaces On-Site Checklist)",
-     "title": "Physical layer items (closet, cabling, labels, UPS)",
-     "tag": "MANUAL",
-     "auto": "human",
-     "approval": false,
-     "method": [
-      "Bot drafts the photo/video request (DRAFT) and summarizes photos once attached to this step's notes or emailed in."
+      "Works in the signed-in Cynet console session on the box (browser).",
+      "Look up the official customer name in Atera (the onboarding's Atera customer ID from nc-1.3). The Cynet site/group name must be identical to that Atera customer name. Never invent, shorten or otherwise change it.",
+      "Search Cynet for an existing site/group with that exact name first. Never create a duplicate.",
+      "Set needs_input with that exact Atera name (\"approve: create Cynet site named <Atera customer name>\"). Create the site only after Approved is ticked and Allen has said yes in chat for that exact name.",
+      "Store the site token in Atera (customer field \"Cynet Token\"), never in the app, notes or chat."
      ],
      "inputs": [],
-     "done": "Cabling, labels, rack/UPS and physical security documented.",
-     "human": "Client sends photos or joins a video call; physical access if needed.",
+     "done": "Cynet site/group exists with a name identical to the Atera customer name.",
+     "human": "Allen confirms in chat that the Cynet site will use the exact Atera customer name. Sign in to Cynet on the box once (MFA) if needed.",
      "guide": [
-      "Ask the client for photos of the network closet, rack, firewall, switches and UPS, or do a 15-minute video walkthrough.",
-      "Attach findings to notes."
+      "Open https://app.atera.com/new/kb/article/158.",
+      "Cynet console > Settings > Groups > Add group > client name > Save."
      ],
-     "sort": 15,
-     "template_note": "Port-to-port cabling (modem > firewall > switch uplinks), patch panel and wall-jack labels, unused closet equipment (old DMARC, etc.), physical security (locked room, cameras), and wireless coverage dead spots. These can be done remotely: the client sends photos or a short video of the closet and rack, or joins a 15-minute video walkthrough. LLDP/SNMP data from managed switches or the UniFi controller can fill in most port maps."
+     "template_note": "Follow the steps in this KB to create a new Group (aka company) inside Cynet\nhttps://app.atera.com/new/kb/article/158",
+     "gate_label": "The Cynet site name must match the Atera customer name exactly. Tick here after writing that Atera name in this step's notes, and after Allen's yes in chat. Grokbot creates nothing until then, and never uses a different name.",
+     "depends": [
+      "nc-1.3"
+     ],
+     "merged_from": [],
+     "sort": 6
     },
     {
-     "id": "nc-4.13",
-     "section": "Introduction & Data Gathering",
-     "group": "[REMOTE / BOT] Digital Onboarding Assessment (replaces On-Site Checklist)",
-     "title": "Immediate Concerns & Recommendations summary",
-     "tag": "BOT",
-     "auto": "now",
+     "id": "nc-3.2",
+     "section": "Accounts & tenants",
+     "group": null,
+     "title": "Set up the Cynet Microsoft 365 integration (M365, Entra ID, SharePoint, Teams)",
+     "tag": "BOT+CLIENT",
+     "auto": "browser",
      "approval": false,
      "method": [
-      "Pure analysis: compile from every step result in this instance; write a prioritized concerns + recommendations summary to the bot result and data/files/<instance>/recommendations.md."
+      "Computer-use in Cynet per Atera KB 152: start the M365 / Entra ID / SharePoint / Teams integrations. The admin-consent prompt must be approved by the tenant global admin (or our GDAP admin)."
      ],
-     "inputs": [
-      "results of 4.2-4.12"
-     ],
-     "done": "Summary written; tech reviewed it.",
-     "human": null,
+     "inputs": [],
+     "done": "All four integrations show Connected.",
+     "human": "Tenant global admin approves consent.",
      "guide": [
-      "Read the bot result.",
-      "Tick when reviewed."
+      "Open https://app.atera.com/new/kb/article/152.",
+      "Cynet > Integrations > Microsoft 365 > Connect.",
+      "Global admin approves the consent screen.",
+      "Repeat for Entra ID, SharePoint, Teams."
      ],
-     "sort": 16,
-     "template_note": "The bot compiles critical gaps, performance issues, EOL hardware, and suggested next steps from 4.2-4.12, then posts them for tech review."
+     "template_note": "Follow this KB article: https://app.atera.com/new/kb/article/152\nTo setup integration for Cynet into the following platforms:\n Microsoft 365\n Entra ID\n SharePoint\n Microsoft Teams",
+     "depends": [
+      "nc-3.1",
+      "nc-3.handoff"
+     ],
+     "merged_from": [],
+     "sort": 7
     },
     {
-     "id": "nc-2.1",
-     "section": "Billing Setup",
-     "group": null,
-     "title": "Create New Customer in QuickBooks",
+     "id": "nc-2.invoice",
+     "title": "Create the first invoice as a draft (pro-rated month + onboarding fee)",
      "tag": "BOT",
      "auto": "signin",
      "approval": true,
+     "gate_label": "Billing dual approval: tick here and Allen's yes in chat before Grokbot creates the draft. Grokbot never sends the invoice.",
+     "depends": [
+      "nc-2.1"
+     ],
+     "merged_from": [
+      "nc-2.2",
+      "nc-2.3",
+      "nc-2.4"
+     ],
      "method": [
-      "Computer-use at qbo.intuit.com (user signs in once on the box; no QuickBooks connector is installed). Approval-gated write.",
-      "Customers > New customer: display name, company, billing email, terms. The bot leaves address and phone fields for a human.",
-      "Then match the QuickBooks customer in Atera (part of nc-1.3)."
-     ],
-     "inputs": [
-      "billing contact name + email",
-      "terms"
-     ],
-     "done": "Customer exists in QuickBooks and is matched in Atera.",
-     "human": "Approve; sign in to QuickBooks on the box once; enter billing address/phone.",
-     "guide": [
-      "QuickBooks > Sales > Customers > New customer.",
-      "Enter name, company, billing email, terms, billing address.",
-      "Save."
-     ],
-     "sort": 17,
-     "template_note": "Create NEW Customer\n Input all information for primary billing"
-    },
-    {
-     "id": "nc-2.2",
-     "section": "Billing Setup",
-     "group": "Send Out Invoice for first Monthly Service + Onboarding",
-     "title": "Pro-rate from contract start date to end of first month",
-     "tag": "BOT",
-     "auto": "now",
-     "approval": false,
-     "method": [
-      "Math: monthly fee / days in month x days from the start date to month end (inclusive). Result shows the calculation."
+      "Pro-rate the monthly fee from the contract start date to the end of that month (fee x days remaining / days in month); add the onboarding fee from the contract. Inputs come from the onboarding notes; if a value is missing set needs_input and name it.",
+      "[Invoice] Computer-use in QuickBooks: + New > Invoice with the pro-rated Managed IT Services line and the onboarding fee line. Use Save (draft) only; never Save and send.",
+      "Save the invoice as a DRAFT in QuickBooks. Grokbot never sends it: a person sends it after approval."
      ],
      "inputs": [
       "monthly fee",
-      "contract start date"
+      "contract start date",
+      "onboarding fee (service agreement)"
      ],
-     "done": "Pro-rate amount recorded.",
-     "human": null,
+     "done": "Draft first invoice saved in QuickBooks (pro-rated month + onboarding fee). A person sends it after approval.",
+     "human": "Approve the draft, then send it yourself.",
      "guide": [
-      "Check the bot's calculation against the Service Agreement."
+      "[Pro-rate] Check the bot's calculation against the Service Agreement.",
+      "[Onboarding fee] Confirm the fee matches the signed agreement.",
+      "[Invoice] QuickBooks > + New > Invoice.",
+      "[Invoice] Customer, lines: Managed IT Services (pro-rated) + Onboarding fee.",
+      "[Invoice] Review > Save (draft). Send it yourself only after approval."
      ],
-     "sort": 18,
-     "template_note": ""
-    },
-    {
-     "id": "nc-2.3",
-     "section": "Billing Setup",
-     "group": "Send Out Invoice for first Monthly Service + Onboarding",
-     "title": "Include Onboarding Fees taken from the contract",
-     "tag": "BOT",
-     "auto": "now",
-     "approval": false,
-     "method": [
-      "Read the onboarding fee from the Service Agreement (attached to notes or in the mailbox) and record the line items."
-     ],
-     "inputs": [
-      "service agreement"
-     ],
-     "done": "Onboarding fee line recorded.",
-     "human": null,
-     "guide": [
-      "Confirm the fee matches the signed agreement."
-     ],
-     "sort": 19,
-     "template_note": ""
-    },
-    {
-     "id": "nc-2.4",
-     "section": "Billing Setup",
-     "group": "Send Out Invoice for first Monthly Service + Onboarding",
-     "title": "Create & send first invoice (monthly service + onboarding)",
-     "tag": "BOT",
-     "auto": "signin",
-     "approval": true,
-     "method": [
-      "Computer-use in QuickBooks: + New > Invoice with the lines from nc-2.2 and nc-2.3. Approval-gated: the bot saves the invoice as a draft (Save, not Save and send) and sends only after the user ticks Approved."
-     ],
-     "inputs": [
-      "nc-2.2",
-      "nc-2.3"
-     ],
-     "done": "Invoice created and sent after approval.",
-     "human": "Approve the invoice before it is sent.",
-     "guide": [
-      "QuickBooks > + New > Invoice.",
-      "Customer, lines: Managed IT Services (pro-rated) + Onboarding fee.",
-      "Review > Save and send."
-     ],
-     "sort": 20,
-     "template_note": "Reference the client's Service Agreement for monthly fees and onboarding"
+     "template_note": "Reference the client's Service Agreement for monthly fees and onboarding",
+     "section": "Billing setup",
+     "group": null,
+     "sort": 8
     },
     {
      "id": "nc-2.5",
-     "section": "Billing Setup",
+     "section": "Billing setup",
      "group": null,
-     "title": "Setup Re-Occurring invoicing",
+     "title": "Set up recurring invoicing",
      "tag": "BOT",
      "auto": "signin",
      "approval": true,
@@ -563,61 +338,87 @@
       "Start date: 20th of the nearest month; Monthly, every 1 month, day 20.",
       "Save template."
      ],
-     "sort": 21,
-     "template_note": "Create REOCCURRING invoice for billing:\nIf the customer needs to be backdated send a separate bill calculating the backdated amount\n Click the Gear icon: > Recurring transactions > New > Invoice\n Enter Product/Service for every entry should be “Managed IT Services” and description matching that of what was signed on the agreement.\n Term: Net 10\n Click Automatically send emails\n Start Date should be the 20th of the nearest month\n Repeat Monthly Every 1 Month\n On Day 20th\n SAVE TEMPLATE"
+     "template_note": "Create REOCCURRING invoice for billing:\nIf the customer needs to be backdated send a separate bill calculating the backdated amount\n Click the Gear icon: > Recurring transactions > New > Invoice\n Enter Product/Service for every entry should be “Managed IT Services” and description matching that of what was signed on the agreement.\n Term: Net 10\n Click Automatically send emails\n Start Date should be the 20th of the nearest month\n Repeat Monthly Every 1 Month\n On Day 20th\n SAVE TEMPLATE",
+     "gate_label": "Billing dual approval: tick here and Allen's yes in chat. This template auto-sends invoices.",
+     "depends": [
+      "nc-2.1"
+     ],
+     "merged_from": [],
+     "sort": 9
     },
     {
-     "id": "nc-3.1",
-     "section": "Technical Client Setup Checklist",
-     "group": "Configure Cynet Cybersecurity",
-     "title": "Setup New Client In Cynet (new Group)",
+     "id": "nc-4.1",
+     "title": "Send the install link and instructions (by hand); client installs the agents",
+     "tag": "MANUAL",
+     "auto": "human",
+     "approval": false,
+     "with_client": true,
+     "manual_only": true,
+     "lock_tag": true,
+     "depends": [
+      "nc-1.4"
+     ],
+     "merged_from": [],
+     "email": {
+      "subject": "Please install our support agent on your computers",
+      "note": "Replace [INSTALL LINK] with the Atera install link from the step above, plus [CLIENT CONTACT] and [YOUR NAME].",
+      "body": "Hello [CLIENT CONTACT],\n\nPlease install our support agent on every computer and server at [CLIENT NAME]. It takes about a minute per machine.\n\n1. On each computer, open this link: [INSTALL LINK]\n2. Run the downloaded installer (Run, Next, Finish).\n3. Leave the computer on and connected to the internet.\n\nOnce the agents are in, we can start checking your devices and security. If you would rather have your current IT provider push it out, forward this email to them.\n\nQuestions? Reply to support@bestit.help.\n\nThank you,\n[YOUR NAME]"
+     },
+     "method": [],
+     "inputs": [
+      "install link (from the install-link step)",
+      "who installs: office manager, outgoing provider, or a tech"
+     ],
+     "done": "Instructions sent and the first agent has checked in (the next step confirms).",
+     "human": "Send the email yourself. The client, outgoing provider or a tech runs the installer.",
+     "guide": [
+      "Copy the install link from the install-link step into the draft text.",
+      "Click Copy text, fill in the placeholders and send it yourself.",
+      "Client runs the link on each PC (Run, Next, Finish).",
+      "Grokbot does not install or push agents on its own."
+     ],
+     "section": "Deployment & assessment",
+     "group": "Agents & Cynet",
+     "sort": 10
+    },
+    {
+     "id": "nc-4.2",
+     "section": "Deployment & assessment",
+     "group": "Agents & Cynet",
+     "title": "Confirm agents checked in and count endpoints",
      "tag": "BOT",
-     "auto": "signin",
+     "auto": "api",
      "approval": false,
      "method": [
-      "Computer-use in the Cynet console (user signs in once on the box) following Atera KB 158: create a new Group (company) named after the client."
+      "Atera API key in the environment (read-only helper atera_check.py customer <atera_customer_id>) -> agent_count, online, OS breakdown, servers. If the API is unavailable use the signed-in Atera browser session.",
+      "Compare with the expected device count in the step notes; result lists counts and changes since last run.",
+      "Set done only when >=1 agent is in and the count matches the expected count; otherwise needs_input."
      ],
-     "inputs": [],
-     "done": "Cynet group exists.",
-     "human": "Sign in to Cynet on the box once (MFA).",
+     "inputs": [
+      "atera_customer_id",
+      "expected device count"
+     ],
+     "done": "Agent count equals expected count.",
+     "human": null,
      "guide": [
-      "Open https://app.atera.com/new/kb/article/158.",
-      "Cynet console > Settings > Groups > Add group > client name > Save."
+      "Atera > Devices > filter Customer.",
+      "Count online/offline; compare with the client's device list."
      ],
-     "sort": 22,
-     "template_note": "Follow the steps in this KB to create a new Group (aka company) inside Cynet\nhttps://app.atera.com/new/kb/article/158"
-    },
-    {
-     "id": "nc-3.2",
-     "section": "Technical Client Setup Checklist",
-     "group": "Configure Cynet Cybersecurity",
-     "title": "Setup Cynet Microsoft 365 Integration (M365, Entra ID, SharePoint, Teams)",
-     "tag": "BOT+CLIENT",
-     "auto": "signin",
-     "approval": false,
-     "method": [
-      "Computer-use in Cynet per Atera KB 152: start the M365 / Entra ID / SharePoint / Teams integrations. The admin-consent prompt must be approved by the tenant global admin (or our GDAP admin)."
+     "template_note": "Atera API GET /agents/customer/{id}: online/offline status, last seen, OS and machine name. This gives the total desktop/laptop/server count. Re-check on each routine run until the count matches what the client expects.",
+     "depends": [
+      "nc-4.1"
      ],
-     "inputs": [],
-     "done": "All four integrations show Connected.",
-     "human": "Tenant global admin approves consent.",
-     "guide": [
-      "Open https://app.atera.com/new/kb/article/152.",
-      "Cynet > Integrations > Microsoft 365 > Connect.",
-      "Global admin approves the consent screen.",
-      "Repeat for Entra ID, SharePoint, Teams."
-     ],
-     "sort": 23,
-     "template_note": "Follow this KB article: https://app.atera.com/new/kb/article/152\nTo setup integration for Cynet into the following platforms:\n Microsoft 365\n Entra ID\n SharePoint\n Microsoft Teams"
+     "merged_from": [],
+     "sort": 11
     },
     {
      "id": "nc-3.3",
-     "section": "Technical Client Setup Checklist",
-     "group": "Configure Cynet Cybersecurity",
-     "title": "Push Cynet in Atera to all devices",
+     "section": "Deployment & assessment",
+     "group": "Agents & Cynet",
+     "title": "Push Cynet to all devices through Atera",
      "tag": "BOT",
      "auto": "browser",
-     "approval": false,
+     "approval": true,
      "method": [
       "Computer-use in Atera per KB 148: deploy the Cynet agent to all of the customer's devices (IT Automation / software deployment).",
       "Verify coverage: every agent shows Cynet in software inventory or in the Cynet console."
@@ -629,54 +430,157 @@
       "Open https://app.atera.com/new/kb/article/148.",
       "Atera > IT Automation > deploy Cynet to the customer's devices."
      ],
-     "sort": 24,
-     "template_note": "Follow this KB article to push Cynet through Atera: https://app.atera.com/new/kb/article/148"
+     "template_note": "Follow this KB article to push Cynet through Atera: https://app.atera.com/new/kb/article/148",
+     "gate_label": "Allen confirmed the agent push: tick here and his yes in chat before Grokbot installs Cynet on any device.",
+     "depends": [
+      "nc-4.2",
+      "nc-3.1"
+     ],
+     "merged_from": [],
+     "sort": 12
     },
     {
-     "id": "nc-3.4",
-     "section": "Technical Client Setup Checklist",
-     "group": "Input Tech Info & Passwords from Returned IT Information Document",
-     "title": "Upload returned IT Information Document to Atera (Shared Customer Folder)",
+     "id": "nc-4.inventory",
+     "title": "Server and endpoint inventory, storage/backup/apps and security checks",
+     "tag": "BOT",
+     "auto": "api",
+     "approval": false,
+     "depends": [
+      "nc-4.2"
+     ],
+     "merged_from": [
+      "nc-4.3",
+      "nc-4.7",
+      "nc-4.8"
+     ],
+     "inputs": [
+      "atera_customer_id"
+     ],
+     "done": "Inventory table recorded on this step; Backup products, LOB apps and shares recorded; Security flags recorded.",
+     "human": "",
+     "guide": [
+      "[Inventory] Atera > Devices > customer > open each server.",
+      "[Inventory] Note OS, roles, disk, warranty.",
+      "[Inventory] Paste the table into notes.",
+      "[Storage, backup, apps] Atera > device > Software tab.",
+      "[Storage, backup, apps] Note backup software and line-of-business apps.",
+      "[Security checks] Atera > Patch management > filter customer.",
+      "[Security checks] Run the security check script on each device."
+     ],
+     "method": [
+      "[Inventory] python3 /workspace/onboarding/atera_check.py customer <atera_customer_id> for machine, OS, vendor/serial, CPU, RAM, disk, domain, last user.",
+      "[Inventory] Roles (DC/FSMO, DHCP/DNS, Hyper-V), AV/EDR and patch level: computer-use in Atera > IT Automation, run a read-only PowerShell inventory script on the servers.",
+      "[Inventory] Write an inventory table (markdown) to the bot result and to /workspace/onboarding-app/data/files/<instance>/inventory.md.",
+      "[Storage, backup, apps] Computer-use: Atera device > Software inventory, plus a read-only script for mapped drives (net use), shares (Get-SmbShare) and backup agents (Get-Service).",
+      "[Storage, backup, apps] Combine with NAS found in nc-4.5.",
+      "[Security checks] EOL OS / old hardware from the API helper data.",
+      "[Security checks] Computer-use: Atera Patch management view + a read-only script for RDP exposure, local admins, BitLocker status, AV/EDR present.",
+      "[Security checks] Result = flag list (critical / high / info)."
+     ],
+     "section": "Deployment & assessment",
+     "group": "Digital assessment",
+     "sort": 13
+    },
+    {
+     "id": "nc-4.network",
+     "title": "Network basics, Atera Network Discovery scan and Wi-Fi survey",
+     "tag": "BOT",
+     "auto": "browser",
+     "approval": true,
+     "gate_label": "Confirm: OK to run read-only scripts on the agents and to install/enable the Network Discovery agent on one machine.",
+     "depends": [
+      "nc-4.2"
+     ],
+     "merged_from": [
+      "nc-4.4",
+      "nc-4.5",
+      "nc-4.6"
+     ],
+     "inputs": [
+      "1-2 online agents",
+      "an online Windows agent",
+      "laptop agents"
+     ],
+     "done": "Subnet, gateway, DNS, DHCP, public IP/ISP and speed recorded; Discovery results captured on this step; Wi-Fi findings recorded.",
+     "human": "Confirm the Discovery agent install.",
+     "guide": [
+      "[Network basics] Atera > Devices > pick an online PC > Run script.",
+      "[Network basics] Paste the network script, run, read output.",
+      "[Network Discovery] Atera > Network Discovery > + New discovery.",
+      "[Network Discovery] Pick the client + an online Windows agent > Start scan.",
+      "[Network Discovery] When done, export the device list and attach to notes.",
+      "[Wi-Fi survey] Atera > pick a laptop > Run script > netsh wlan show interfaces."
+     ],
+     "method": [
+      "[Network basics] Computer-use: Atera > IT Automation > run a read-only script on 1-2 online agents: ipconfig /all, route print, nslookup, public IP (Invoke-RestMethod ifconfig.me), tracert 8.8.8.8, speed test.",
+      "[Network basics] Parse the output; result = subnet, gateway, DNS, DHCP server, public IP / ISP, speed.",
+      "[Network Discovery] Computer-use: Atera > Network Discovery > install/enable the discovery agent on an online Windows agent at the client and start a scan (configuring discovery on our own RMM is allowed; importing devices as Atera assets is approval-gated).",
+      "[Network Discovery] Export/read the results: switches, firewall, APs, printers, phones, NAS (vendor from MAC).",
+      "[Network Discovery] Result = device table; feeds nc-3.7 and nc-5.8.",
+      "[Wi-Fi survey] Computer-use: Atera > IT Automation > run `netsh wlan show interfaces` and `netsh wlan show networks mode=bssid` on laptop agents.",
+      "[Wi-Fi survey] Result = SSIDs, auth type, guest SSID present, signal per laptop."
+     ],
+     "section": "Deployment & assessment",
+     "group": "Digital assessment",
+     "sort": 14
+    },
+    {
+     "id": "nc-4.12",
+     "section": "Deployment & assessment",
+     "group": "Digital assessment",
+     "title": "Physical layer items (closet, cabling, labels, UPS)",
+     "tag": "MANUAL",
+     "auto": "human",
+     "approval": false,
+     "method": [
+      "Bot drafts the photo/video request (DRAFT) and summarizes photos once attached to this step's notes or emailed in."
+     ],
+     "inputs": [],
+     "done": "Cabling, labels, rack/UPS and physical security documented.",
+     "human": "Client sends photos or joins a video call; physical access if needed.",
+     "guide": [
+      "Ask the client for photos of the network closet, rack, firewall, switches and UPS, or do a 15-minute video walkthrough.",
+      "Attach findings to notes."
+     ],
+     "template_note": "Port-to-port cabling (modem > firewall > switch uplinks), patch panel and wall-jack labels, unused closet equipment (old DMARC, etc.), physical security (locked room, cameras), and wireless coverage dead spots. These can be done remotely: the client sends photos or a short video of the closet and rack, or joins a 15-minute video walkthrough. LLDP/SNMP data from managed switches or the UniFi controller can fill in most port maps.",
+     "depends": [],
+     "merged_from": [],
+     "sort": 15
+    },
+    {
+     "id": "nc-3.handoff",
+     "title": "File the returned IT Information Document in Atera and enter the non-secret info",
      "tag": "BOT+CLIENT",
      "auto": "browser",
      "approval": false,
-     "method": [
-      "Watch the mailbox (read-only search) for the returned IT Information Document; download it to the box.",
-      "Computer-use: upload to Atera > customer > Shared Customer Folder."
+     "depends": [
+      "nc-1.3"
+     ],
+     "merged_from": [
+      "nc-3.4",
+      "nc-3.5"
      ],
      "inputs": [],
-     "done": "Document is in the Atera shared folder.",
-     "human": "Outgoing provider/client returns the document.",
+     "done": "Document is in the Atera shared folder; Non-secret information entered in Atera.",
+     "human": "Outgoing provider or client returns the document. Passwords are entered by a person (next step); Grokbot never reads or types secrets.",
      "guide": [
-      "Atera > Customers > client > Attachments / Shared folder > Upload."
+      "[Upload document] Atera > Customers > client > Attachments / Shared folder > Upload.",
+      "[Enter non-secret info] Copy the non-secret sections into the Client Overview KB article."
      ],
-     "sort": 25,
-     "template_note": ""
-    },
-    {
-     "id": "nc-3.5",
-     "section": "Technical Client Setup Checklist",
-     "group": "Input Tech Info & Passwords from Returned IT Information Document",
-     "title": "Input non-secret tech info from the IT Information Document into Atera",
-     "tag": "BOT",
-     "auto": "browser",
-     "approval": false,
      "method": [
-      "Extract non-secret info (ISP, domain registrar, vendors, LOB apps, network ranges) and add it to the Client Overview KB article (nc-4.11) via computer-use."
+      "[Upload document] Watch the mailbox (read-only search) for the returned IT Information Document; download it to the box.",
+      "[Upload document] Computer-use: upload to Atera > customer > Shared Customer Folder.",
+      "[Enter non-secret info] Extract non-secret info (ISP, domain registrar, vendors, LOB apps, network ranges) and add it to the Client Overview KB article (nc-4.11) via computer-use.",
+      "Grokbot never copies passwords or secrets anywhere."
      ],
-     "inputs": [],
-     "done": "Non-secret information entered in Atera.",
-     "human": null,
-     "guide": [
-      "Copy the non-secret sections into the Client Overview KB article."
-     ],
-     "sort": 26,
-     "template_note": ""
+     "section": "Deployment & assessment",
+     "group": "Handoff & documentation",
+     "sort": 16
     },
     {
      "id": "nc-3.6",
-     "section": "Technical Client Setup Checklist",
-     "group": "Input Tech Info & Passwords from Returned IT Information Document",
+     "section": "Deployment & assessment",
+     "group": "Handoff & documentation",
      "title": "Enter passwords from the IT Information Document into Atera Passwords",
      "tag": "MANUAL",
      "auto": "human",
@@ -691,38 +595,61 @@
       "Atera > Customers > client > Passwords > + Add.",
       "Enter each credential from the document."
      ],
-     "sort": 27,
-     "template_note": "Ensure that the document is attached under the customer in Atera and ALL passwords and information"
+     "template_note": "Ensure that the document is attached under the customer in Atera and ALL passwords and information",
+     "depends": [
+      "nc-3.handoff"
+     ],
+     "merged_from": [],
+     "sort": 17
     },
     {
-     "id": "nc-3.7",
-     "section": "Technical Client Setup Checklist",
-     "group": null,
-     "title": "Create Network Map",
+     "id": "nc-4.docs",
+     "title": "Document results: Atera KB, recommendations summary and network map (a tech reviews)",
      "tag": "BOT",
-     "auto": "now",
+     "auto": "browser",
      "approval": false,
-     "method": [
-      "Build a draft network diagram on the box (Mermaid + .drawio) from nc-4.4/4.5/4.6 results and the intake answers: ISP/external info, firewall, switches, printers, phones, Wi-Fi.",
-      "Save to data/files/<instance>/network-map.*; a tech copies it into the SharePoint network-map template (no SharePoint write connector)."
+     "depends": [
+      "nc-4.inventory",
+      "nc-4.network"
+     ],
+     "merged_from": [
+      "nc-4.11",
+      "nc-4.13",
+      "nc-3.7"
      ],
      "inputs": [
+      "results of 4.2-4.10",
+      "results of 4.2-4.12",
       "nc-4.4",
       "nc-4.5",
       "nc-4.6"
      ],
-     "done": "Draft map produced; tech finalized it in the template.",
-     "human": null,
+     "done": "Atera KB article exists, the recommendations summary is written and the network map draft is made; a tech reviewed them.",
+     "human": "A tech reviews the summary and finalizes the network map. If the questionnaire is back, Grokbot summarizes it too.",
      "guide": [
-      "Open the draft map the bot produced.",
-      "Copy into the SharePoint network map template; include ISP, switches, printers, phones, Wi-Fi."
+      "[Atera KB] Atera > Knowledge base > + New article > \"Client Overview - <client>\".",
+      "[Atera KB] Paste the overview the bot prepared.",
+      "[Recommendations] Read the bot result.",
+      "[Recommendations] Tick when reviewed.",
+      "[Network map] Open the draft map the bot produced.",
+      "[Network map] Copy into the SharePoint network map template; include ISP, switches, printers, phones, Wi-Fi."
      ],
-     "sort": 28,
-     "template_note": "Run Network Scan then Create Network Map\n\nCreate a network map using the template: [internal SharePoint link - ask Alpha CIS for the network map template]\n o Diagram needs to include all external and ISP information\n o Network switches\n o Printers\n o Phones\n o WiFi information (ensure we have access to this)"
+     "method": [
+      "[Atera KB] Compile results of 4.2-4.10 from the app into a \"Client Overview\" document.",
+      "[Atera KB] Computer-use: create the Atera KB article \"Client Overview\" for the customer (a KB write, not a customer/contact edit).",
+      "[Atera KB] Importing discovered devices as Atera Assets is approval-gated. Passwords go into Atera Passwords by a human only.",
+      "[Recommendations] Pure analysis: compile from every step result in this instance; write a prioritized concerns + recommendations summary to the bot result and data/files/<instance>/recommendations.md.",
+      "[Network map] Build a draft network diagram on the box (Mermaid + .drawio) from nc-4.4/4.5/4.6 results and the intake answers: ISP/external info, firewall, switches, printers, phones, Wi-Fi.",
+      "[Network map] Save to data/files/<instance>/network-map.*; a tech copies it into the SharePoint network-map template (no SharePoint write connector).",
+      "Finish with needs_input so a tech reviews the summary and the map."
+     ],
+     "section": "Deployment & assessment",
+     "group": "Handoff & documentation",
+     "sort": 18
     },
     {
      "id": "nc-5.1",
-     "section": "Migration Of Services",
+     "section": "Migration of services",
      "group": null,
      "title": "Migrate Firewall Account Services (SonicWall/UniFi under info@alphacis.com)",
      "tag": "BOT+CLIENT",
@@ -739,12 +666,16 @@
       "Send the bot's transfer-request draft.",
       "MySonicWall > Product management > register/transfer device."
      ],
-     "sort": 29,
-     "template_note": "Depending on the Firewall provider\nSonicWall Configured under: info@alphacis.com\nUbiquity configured under: info@alphacis.com"
+     "template_note": "Depending on the Firewall provider\nSonicWall Configured under: info@alphacis.com\nUbiquity configured under: info@alphacis.com",
+     "depends": [
+      "nc-4.access"
+     ],
+     "merged_from": [],
+     "sort": 19
     },
     {
      "id": "nc-5.2",
-     "section": "Migration Of Services",
+     "section": "Migration of services",
      "group": null,
      "title": "Migrate Ubiquiti Services to Our Account",
      "tag": "BOT+CLIENT",
@@ -761,12 +692,16 @@
       "Current owner invites info@alphacis.com as Owner.",
       "Accept in unifi.ui.com."
      ],
-     "sort": 30,
-     "template_note": "Ubiquity Access configure to info@alphacis.com"
+     "template_note": "Ubiquity Access configure to info@alphacis.com",
+     "depends": [
+      "nc-4.access"
+     ],
+     "merged_from": [],
+     "sort": 20
     },
     {
      "id": "nc-5.3",
-     "section": "Migration Of Services",
+     "section": "Migration of services",
      "group": null,
      "title": "Migrate Microsoft Licenses to Sherweb",
      "tag": "BOT+CLIENT",
@@ -783,154 +718,84 @@
       "Sherweb > Customers > client > Microsoft > send relationship link.",
       "Client global admin accepts."
      ],
-     "sort": 31,
-     "template_note": "Reference the following KB Article:\nhttps://app.atera.com/new/kb/article/73"
+     "template_note": "Reference the following KB Article:\nhttps://app.atera.com/new/kb/article/73",
+     "depends": [
+      "nc-4.access"
+     ],
+     "merged_from": [],
+     "gate_label": "Purchase approval: tick here and Allen's yes in chat before any Sherweb licence is ordered.",
+     "sort": 21
     },
     {
-     "id": "nc-5.4",
-     "section": "Migration Of Services",
-     "group": "VOIP Services Migration",
-     "title": "VOIP: Agreement Signed",
-     "tag": "CLIENT",
-     "auto": "human",
-     "approval": false,
-     "method": [
-      "Bot can draft a reminder email (DRAFT) if not signed."
-     ],
-     "inputs": [],
-     "done": "Signed agreement received.",
-     "human": "Client signs.",
-     "guide": [
-      "Confirm the signed VOIP agreement is on file."
-     ],
-     "sort": 32,
-     "template_note": ""
-    },
-    {
-     "id": "nc-5.5",
-     "section": "Migration Of Services",
-     "group": "VOIP Services Migration",
-     "title": "VOIP: Profile Configured in the system",
+     "id": "nc-5.voip",
+     "title": "VoIP services migration (agreement, profile, implementation call, provisioning, equipment)",
      "tag": "MANUAL",
      "auto": "human",
      "approval": false,
-     "method": [
-      "Bot prepares the profile details (users, extensions, numbers) from intake answers."
+     "with_client": true,
+     "depends": [
+      "nc-4.access"
      ],
-     "inputs": [],
-     "done": "Profile configured.",
-     "human": "Tech configures the VOIP system (no portal access defined for the bot).",
-     "guide": [
-      "Open the VOIP system admin > create the client profile."
+     "merged_from": [
+      "nc-5.4",
+      "nc-5.5",
+      "nc-5.6",
+      "nc-5.7",
+      "nc-5.8"
      ],
-     "sort": 33,
-     "template_note": ""
-    },
-    {
-     "id": "nc-5.6",
-     "section": "Migration Of Services",
-     "group": "VOIP Services Migration",
-     "title": "VOIP: Implementation Call to discuss IVR and steps",
-     "tag": "CLIENT",
-     "auto": "human",
-     "approval": false,
-     "method": [
-      "Bot drafts the meeting invite text and an IVR worksheet."
-     ],
-     "inputs": [],
-     "done": "Call held, IVR decided.",
-     "human": "Client + tech hold the call.",
-     "guide": [
-      "Schedule the call with the client; walk through IVR."
-     ],
-     "sort": 34,
-     "template_note": ""
-    },
-    {
-     "id": "nc-5.7",
-     "section": "Migration Of Services",
-     "group": "VOIP Services Migration",
-     "title": "VOIP: Configuration of the provisioning",
-     "tag": "MANUAL",
-     "auto": "human",
-     "approval": false,
-     "method": [
-      "Bot lists phones/MACs from nc-5.8 for provisioning."
-     ],
-     "inputs": [],
-     "done": "Phones provisioned.",
-     "human": "Tech provisions phones.",
-     "guide": [
-      "Provision each phone in the VOIP system by MAC."
-     ],
-     "sort": 35,
-     "template_note": ""
-    },
-    {
-     "id": "nc-5.8",
-     "section": "Migration Of Services",
-     "group": "VOIP Services Migration",
-     "title": "VOIP: Equipment Purchase or Inventory Taken of the phones",
-     "tag": "BOT",
-     "auto": "now",
-     "approval": false,
-     "method": [
-      "From nc-4.5 discovery (phone vendor MACs) and intake answers, build the phone inventory (model, MAC, location). Purchases are approval-gated and not made by the bot."
-     ],
+     "method": [],
      "inputs": [
-      "nc-4.5",
-      "nc-4.10"
+      "phone inventory from the network discovery results",
+      "intake questionnaire answers"
      ],
-     "done": "Phone inventory recorded.",
-     "human": null,
+     "done": "Agreement signed, profile configured, implementation call held, phones provisioned, equipment bought or inventoried.",
+     "human": "Client signs and joins the call; a tech configures and provisions. Purchases are never made by Grokbot. Mark N/A if there is no VoIP.",
      "guide": [
-      "Review the inventory; order missing phones if needed."
+      "Agreement signed (client).",
+      "Profile configured in the VoIP system (tech).",
+      "Implementation call to discuss the IVR and the steps (client + tech).",
+      "Provisioning configured, by phone MAC (tech).",
+      "Equipment purchased, or inventory taken of the phones (tech; review the discovery results).",
+      "Note each finished item in this step's notes."
      ],
-     "sort": 36,
-     "template_note": ""
+     "section": "Migration of services",
+     "group": null,
+     "sort": 22
     },
     {
-     "id": "nc-6.1",
-     "section": "Report Configuration",
-     "group": null,
-     "title": "Configure Reports in Atera (System at a Glance, Customer Health, Agent Health - monthly on the 1st)",
+     "id": "nc-6.reports",
+     "title": "Schedule monthly reports: Atera (System at a Glance, Customer Health, Agent Health) and Cynet",
      "tag": "BOT",
      "auto": "browser",
      "approval": true,
+     "gate_label": "Approve the report recipient (primary contact email) for both Atera and Cynet: tick here and Allen's yes in chat before any schedule is saved.",
+     "depends": [
+      "nc-4.2",
+      "nc-3.3"
+     ],
+     "merged_from": [
+      "nc-6.1",
+      "nc-6.2"
+     ],
      "method": [
-      "Computer-use: Atera > Reports > schedule the three reports monthly on the 1st for the customer. The recipient (primary contact/boss) is an outgoing-mail setting: the bot prepares it and the user ticks Approved before saving the schedule."
+      "Computer-use: Atera > Reports > schedule the three reports monthly on the 1st for the customer. The recipient (primary contact/boss) is an outgoing-mail setting: the bot prepares it and the user ticks Approved before saving the schedule.",
+      "Computer-use in the Cynet console: schedule the standard executive/security reports for the client group (recipient approval-gated).",
+      "Prepare both schedules and set needs_input with the recipient; save only after approval."
      ],
      "inputs": [
       "primary contact email"
      ],
-     "done": "3 reports scheduled for the 1st of the month.",
+     "done": "3 Atera reports and the Cynet reports are scheduled for the 1st of every month.",
      "human": "Approve the report recipient.",
      "guide": [
       "Atera > Reports > System at a Glance > Schedule > Monthly, day 1 > recipient = primary contact.",
-      "Repeat for Customer Health and Agent Health."
-     ],
-     "sort": 37,
-     "template_note": "Configure the following Reports in Atera to go out automatically every 1st of the month to Primary contact/boss on-site\n System at a Glance\n Customer Health\n Agent Health"
-    },
-    {
-     "id": "nc-6.2",
-     "section": "Report Configuration",
-     "group": null,
-     "title": "Configure Cynet Reports",
-     "tag": "BOT",
-     "auto": "signin",
-     "approval": true,
-     "method": [
-      "Computer-use in the Cynet console: schedule the standard executive/security reports for the client group (recipient approval-gated)."
-     ],
-     "inputs": [],
-     "done": "Cynet reports scheduled.",
-     "human": "Approve recipients; Cynet sign-in on the box.",
-     "guide": [
+      "Repeat for Customer Health and Agent Health.",
       "Cynet > Reports > Scheduled > New > client group > monthly."
      ],
-     "sort": 38,
-     "template_note": ""
+     "template_note": "Configure the following Reports in Atera to go out automatically every 1st of the month to Primary contact/boss on-site\n System at a Glance\n Customer Health\n Agent Health",
+     "section": "Report configuration",
+     "group": null,
+     "sort": 23
     }
    ]
   },
@@ -1117,21 +982,31 @@
      "id": "ne-9",
      "section": "Day one",
      "group": null,
-     "title": "Welcome email to the employee and manager",
-     "tag": "BOT",
-     "auto": "now",
+     "title": "Send the welcome email to the employee and manager (by hand)",
+     "tag": "MANUAL",
+     "auto": "human",
      "approval": false,
-     "method": [
-      "DRAFT with https://support.bestit.help, how to open tickets and who to call. Create an email DRAFT with the user-Gmail-xai or user-Outlook-xai connector (create_draft). Never send; a human clicks Send."
+     "method": [],
+     "inputs": [
+      "employee name + email",
+      "manager email (optional)"
      ],
-     "inputs": [],
-     "done": "Draft sent by a human.",
-     "human": "Click Send.",
+     "done": "A person sent the welcome email and ticked this step.",
+     "human": "Send it yourself. Grokbot never drafts or sends email.",
      "guide": [
-      "Open the draft > review > Send."
+      "Open Draft text below and click Copy text (or Open in mail app).",
+      "Fill in [EMPLOYEE NAME] and [YOUR NAME]; add the manager as a recipient if wanted.",
+      "Send it from your own mailbox, then tick the step."
      ],
      "sort": 8,
-     "template_note": ""
+     "template_note": "",
+     "manual_only": true,
+     "lock_tag": true,
+     "email": {
+      "subject": "Welcome! How to get IT support",
+      "note": "Replace [EMPLOYEE NAME], [MANAGER NAME] (if the manager is copied) and [YOUR NAME]. Send it from your own mailbox.",
+      "body": "Hello [EMPLOYEE NAME],\n\nWelcome aboard! Here is how to get help with your computer, email or any other technology.\n\nEmail\nSend a message to support@bestit.help. It opens a Service Request right away. Use a descriptive subject line and put as much detail as you can in the message.\n\nTelephone\nFor urgent requests, call us at (470) 876-7744.\n\nClient portal\nYou can add or follow Service Requests at https://support.bestit.help/. If you do not have login details, email support@bestit.help and we will start an automatic process to create your account.\n\nHours\n8am - 5pm, Monday - Friday. For an emergency outside those hours, put URGENT in the subject line or call (470) 876-7744. Extra charges may apply after hours.\n\nIf you are ever unsure how to do something, just give us a call.\n\nThank you,\n[YOUR NAME]"
+     }
     },
     {
      "id": "ne-10",
@@ -1367,5 +1242,6 @@
     }
    ]
   }
- }
+ },
+ "legacy_catalog": "catalog-legacy.json"
 }

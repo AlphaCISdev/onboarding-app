@@ -4,9 +4,9 @@
 
 A static web app (GitHub Pages, no build step) for running onboardings with shared, live progress.
 
-- **Four tracks:** New Client (MSP, 39 steps), New Employee (10), Software Setup (8) and Custom (2 starter steps, plus your own).
-- **Multiple onboardings at once**, each with a progress bar, section checklists, click-by-click guides, owner tags (BOT, BOT+CLIENT, CLIENT, MANUAL), statuses (todo, in progress, needs input, done, skipped), shared notes, approvals and an activity log.
-- **Queue for bot:** queue a step, a section or all bot steps. Grok Bot picks them up with `bot/botctl.py`, does the work and writes back the status and result.
+- **Four tracks:** New Client (MSP, 24 steps in 6 phases; Team sends the client emails by hand, Grokbot does the system work), New Employee (10), Software Setup (8) and Custom (2 starter steps, plus your own).
+- **Multiple onboardings at once**, each with a progress bar, section checklists, click-by-click guides, owner tags (Team / Grokbot / Client; stored as MANUAL, BOT, BOT+CLIENT, CLIENT), approval gates, statuses (todo, in progress, needs input, done, skipped), shared notes, approvals and an activity log.
+- **Customers list + customer page** in the light GitHub-app style: big percent bar, phase cards, steps that wait on earlier steps. **Queue for Grokbot:** queue a step, a section or all ready Grokbot steps (Team/manual steps, including every client email, can never be queued). Grok Bot picks them up with `bot/botctl.py`, does the work and writes back the status and result.
 - **Sign-in** with Microsoft 365 (MSAL, auth code + PKCE). **Shared state** lives in three SharePoint lists (`OnboardingInstances`, `OnboardingSteps`, `OnboardingEvents`) through Microsoft Graph. eTags prevent silent overwrites, and the app refreshes every 45 seconds. No app data is kept in the browser.
 - Without configuration, the site shows a "Not configured yet" screen. `?mock=1` is always available for testing.
 
@@ -15,8 +15,10 @@ A static web app (GitHub Pages, no build step) for running onboardings with shar
 |---|---|
 | `index.html`, `styles.css`, `app.js` | The app |
 | `config.js` | Tenant ID, client ID, SharePoint site and list names (placeholders until set up) |
-| `catalog.json` | Track and step definitions: guides, bot methods and done criteria |
-| `bot/botctl.py` | Bot CLI (app-only Graph): `health`, `list-queue`, `list-instances`, `show`, `set-status`, `note`, `create-instance` |
+| `catalog.json` | Track and step definitions (v2): guides, bot methods, done criteria, `depends`, `gate_label`, `merged_from`, email text for manual steps |
+| `catalog-legacy.json` | The old 39-step New Client definitions, so onboardings created before the redesign keep working (the app and botctl look in `catalog.json` first) |
+| `bot/botctl.py` | Bot CLI (app-only Graph): `health`, `list-queue`, `list-instances`, `show`, `set-status`, `note`, `create-instance`, `catalog-info` (offline) |
+| `bot/atera_write.py` | Guarded Atera API writes (customer/contact create/update, never delete). Dry run by default; `--execute` needs `--approved-by` and the step's approval tick |
 | `docs/SETUP.md` | Click-by-click setup for Entra, SharePoint, config and bot access |
 | `.nojekyll` | Serve files as-is on GitHub Pages |
 

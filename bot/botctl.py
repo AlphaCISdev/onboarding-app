@@ -8,16 +8,26 @@ Env vars (never commit these):
   ONB_SITE_ID        SharePoint site id, e.g. "contoso.sharepoint.com,<guid>,<guid>"
   ONB_LISTS          optional "instances,steps,events" list names (default OnboardingInstances,OnboardingSteps,OnboardingEvents)
   ONB_CATALOG        optional path or URL of catalog.json (default ../catalog.json, then the live site)
+  ONB_CATALOG_LEGACY optional path or URL of catalog-legacy.json (default: next to catalog.json). It holds the old 39-step
+                     definitions so onboardings created before the 24-step redesign (e.g. grok-test-g425x) keep working.
+
+Rules enforced here (the web app enforces the same):
+  * Manual steps (every client email: nc-1.1, nc-1.2, nc-4.access, nc-4.1, and the old nc-4.9/nc-4.10) are never queued and never
+    started by the bot, even if an old row still says BOT. list-queue skips them; set-status refuses to queue them.
+  * A gated step (Atera create/edit, Cynet site, agent push, billing, purchases, report recipients) cannot be set to done/completed
+    unless Approved is ticked on the row. Allen's yes in chat is still required before the change itself.
+  * list-queue flags blocked steps (waiting_on lists the steps they depend on). Do not start a blocked step.
 
 Commands:
   health
-  list-queue [--all]                       queued steps (--all adds running)
+  list-queue [--all]                       queued bot steps (--all adds running); manual steps are skipped, blocked ones flagged
   list-instances [--archived]
   show INSTANCE_ID
   set-status INSTANCE_ID STEP_ID [--status todo|in_progress|needs_input|done|skipped]
              [--queue queued|running|completed|failed|none] [--result TEXT | --result-file PATH]
   note INSTANCE_ID STEP_ID|- TEXT           append a timestamped note ("-" = instance notes)
   create-instance --name NAME --track new-client|new-employee|software-setup|custom [--atera ID]
+  catalog-info [--track new-client]        offline: step list (owner, manual, gate, depends) and the old-id -> new-id map; needs no env vars
 Output is JSON. Requires: pip install requests
 """
 import argparse, datetime, json, os, pathlib, random, re, string, sys, time
@@ -149,6 +159,28 @@ def catalog():
     return requests.get(LIVE_CATALOG, timeout=30).json()
 
 
+def legacy_catalog():
+    src = os.environ.get('ONB_CATALOG_LEGACY')
+    if not src:
+        base = os.environ.get('ONB_CATALOG') or str(pathlib.Path(__file__).resolve().parent.parent / 'catalog.json')
+        src = base.rsplit('/', 1)[0] + '/catalog-legacy.json' if base.startswith('http') else str(pathlib.Path(base).with_name('catalog-legacy.json'))
+    try:
+        if src.startswith('http'):
+            r = requests.get(src, timeout=30); return r.json() if r.ok else {'tracks': {}}
+        if pathlib.Path(src).exists(): return json.loads(pathlib.Path(src).read_text())
+    except Exception as e:
+        print(f'warning: could not load legacy catalog: {e}', file=sys.stderr)
+    return {'tracks': {}}
+
+
+def find_def(cat, leg, track, sid):
+    """New catalog first, then the frozen legacy catalog. Returns (definition, source)."""
+    for name, c in (('catalog', cat), ('legacy', leg)):
+        d = next((x for x in (c or {}).get('tracks', {}).get(track, {}).get('steps', []) if x['id'] == sid), None)
+        if d: return d, name
+    return {}, 'unknown'
+
+
 def instance(g, iid):
     r = g.items('instances', f'fields/OnbInstanceId eq {q(iid)}')
     if not r: raise SystemExit(f'no instance {iid}')
@@ -176,20 +208,58 @@ def with_retry(fn, tries=3):
             time.sleep(1)
 
 
-def progress(st):
-    tot = len(st); comp = sum(1 for s in st if s.get('Status') in ('done', 'skipped'))
-    return {'total': tot, 'complete': comp, 'percent': round(100 * comp / tot) if tot else 0}
+def progress(st):   # N/A (skipped) steps are left out of the percentage, like the web app
+    tot = len(st); na = sum(1 for s in st if s.get('Status') == 'skipped'); done = sum(1 for s in st if s.get('Status') == 'done')
+    app = tot - na
+    return {'total': tot, 'applicable': app, 'done': done, 'na': na, 'complete': done + na, 'percent': round(100 * done / app) if app else 0}
 
 
-def detail(cat, track, s):
+def detail(cat, track, s, leg=None):
     if s.get('IsCustom') and s.get('Detail'):
         try: return json.loads(s['Detail'])
         except Exception: return {}
-    t = cat['tracks'].get(track, {})
-    return next((x for x in t.get('steps', []) if x['id'] == s.get('StepId')), {})
+    return find_def(cat, leg, track, s.get('StepId'))[0]
+
+
+def is_manual(s, d):
+    """True for steps a person must do (all client emails): catalog says manual_only/lock_tag, or the effective tag is not a bot tag."""
+    if d.get('manual_only'): return True
+    tag = d['tag'] if d.get('lock_tag') and d.get('tag') else s.get('Tag')
+    return tag not in BOT_TAGS
+
+
+def needs_gate(s, d, manual): return (not manual) and bool(s.get('ApprovalRequired') or d.get('approval'))
+
+
+def waiting_on(cat, leg, track, d, rows):
+    """Dependencies of this step that are not done/skipped. rows: StepId -> row for the same instance."""
+    out = []
+    for dep in d.get('depends') or []:
+        r = rows.get(dep)
+        if r is not None: ok = r.get('Status') in ('done', 'skipped')
+        else:
+            dd, _ = find_def(cat, None, track, dep)
+            ok = all(rows[m].get('Status') in ('done', 'skipped') for m in dd.get('merged_from', []) if m in rows)   # no row and no replaced rows -> ignore
+        if not ok: out.append(dep)
+    return out
 
 
 def slim(s): return {k: s.get(k) for k in ('StepId', 'Title', 'Section', 'StepGroup', 'Tag', 'Auto', 'Status', 'BotQueue', 'ApprovalRequired', 'Approved', 'ApprovedBy', 'BotResult', 'Notes', 'UpdatedByName', 'UpdatedAtIso')}
+
+
+def catalog_info(cat, leg, track):
+    t = cat['tracks'].get(track)
+    if not t: raise SystemExit('unknown track; choose ' + ', '.join(cat['tracks']))
+    steps = []
+    for s in t['steps']:
+        man = is_manual({'Tag': s.get('tag')}, s)
+        steps.append({'id': s['id'], 'title': s['title'], 'owner': 'Team' if man else ('Grokbot + client' if s.get('tag') == 'BOT+CLIENT' else 'Grokbot'),
+                      'manual': man, 'gate': needs_gate({}, s, man), 'gate_label': s.get('gate_label', ''), 'auto': s.get('auto'),
+                      'depends': s.get('depends', []), 'merged_from': s.get('merged_from', [])})
+    old = {x['id']: x.get('merged_into') for x in ((leg or {}).get('tracks', {}).get(track, {}).get('steps', []))}
+    for s in t['steps']:
+        for m in s.get('merged_from', []): old.setdefault(m, s['id'])
+    return {'track': track, 'count': len(steps), 'steps': steps, 'legacy_map': old}
 
 
 def main():
@@ -204,23 +274,35 @@ def main():
     a.add_argument('--result'); a.add_argument('--result-file')
     a = sp.add_parser('note'); a.add_argument('instance'); a.add_argument('step'); a.add_argument('text')
     a = sp.add_parser('create-instance'); a.add_argument('--name', required=True); a.add_argument('--track', required=True); a.add_argument('--atera', default='')
-    A = ap.parse_args(); g = Graph(); out = None
+    sp.add_parser('catalog-info').add_argument('--track', default='new-client')
+    A = ap.parse_args(); out = None
+    if A.cmd == 'catalog-info':   # offline: no SharePoint, no env vars
+        print(json.dumps(catalog_info(catalog(), legacy_catalog(), A.track), indent=1)); return
+    g = Graph()
 
     if A.cmd == 'health':
         site = g.req('GET', f'/sites/{g.site}?$select=id,displayName,webUrl'); lists = g.resolve()
         out = {'ok': True, 'site': site.get('displayName'), 'webUrl': site.get('webUrl'), 'lists': {g.names[k]: v for k, v in lists.items()},
                'instances': len(g.items('instances'))}
     elif A.cmd == 'list-queue':
-        cat = catalog(); sts = ['queued', 'running'] if A.all else ['queued']
+        cat = catalog(); leg = legacy_catalog(); sts = ['queued', 'running'] if A.all else ['queued']
         flt = ' or '.join(f'fields/BotQueue eq {q(x)}' for x in sts)
         insts = {i['OnbInstanceId']: i for i in g.items('instances')}
+        allrows = {}
+        for r in g.items('steps'): allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
         out = []
         for s in g.items('steps', flt):
             i = insts.get(s.get('OnbInstanceId'))
             if not i or i.get('Archived'): continue
-            d = detail(cat, i.get('Track'), s)
+            d = detail(cat, i.get('Track'), s, leg); man = is_manual(s, d)
+            if man:   # never hand a manual step (client email, physical work) to the bot, whatever the old row says
+                print(f"skipped manual step {s.get('StepId')} in {i['OnbInstanceId']}: a person does this one. Unqueue it in the app.", file=sys.stderr); continue
+            wait = waiting_on(cat, leg, i.get('Track'), d, allrows.get(i['OnbInstanceId'], {}))
+            gate = needs_gate(s, d, man)
             out.append(dict(slim(s), instance=i['OnbInstanceId'], instance_name=i.get('Title'), track=i.get('Track'), atera_customer_id=i.get('AteraCustomerId'),
-                            instance_notes=i.get('Notes'), method=d.get('method', []), inputs=d.get('inputs', []), done=d.get('done', ''), human=d.get('human', '')))
+                            instance_notes=i.get('Notes'), method=d.get('method', []), inputs=d.get('inputs', []), done=d.get('done', ''), human=d.get('human', ''),
+                            blocked=bool(wait), waiting_on=wait, gate_required=gate, gate_label=d.get('gate_label', '') if gate else '',
+                            approved_ok=(not gate) or bool(s.get('Approved'))))
         out.sort(key=lambda x: (x['instance'], x.get('UpdatedAtIso') or ''))
     elif A.cmd == 'list-instances':
         st = g.items('steps'); out = []
@@ -230,20 +312,32 @@ def main():
             out.append({'id': i['OnbInstanceId'], 'name': i.get('Title'), 'track': i.get('Track'), 'atera_customer_id': i.get('AteraCustomerId'),
                         'archived': bool(i.get('Archived')), 'progress': progress(mine), 'queued': sum(1 for s in mine if s.get('BotQueue') == 'queued')})
     elif A.cmd == 'show':
-        i = instance(g, A.instance); st = steps_of(g, A.instance)
+        i = instance(g, A.instance); st = steps_of(g, A.instance); cat = catalog(); leg = legacy_catalog(); rows = {s.get('StepId'): s for s in st}
+        legmap = {x['id']: x.get('merged_into') for x in leg.get('tracks', {}).get(i.get('Track'), {}).get('steps', [])}
+        steps = []
+        for s in st:
+            d, src = find_def(cat, leg, i.get('Track'), s.get('StepId')); d = detail(cat, i.get('Track'), s, leg) if s.get('IsCustom') else d
+            man = is_manual(s, d) if not s.get('IsCustom') else s.get('Tag') not in BOT_TAGS
+            gate = needs_gate(s, d, man)
+            steps.append(dict(slim(s), manual=man, gate_required=gate, gate_label=d.get('gate_label', '') if gate else '', waiting_on=waiting_on(cat, leg, i.get('Track'), d, rows),
+                              definition=src, new_id=(legmap.get(s.get('StepId')) if src == 'legacy' else None)))
         out = {'id': i['OnbInstanceId'], 'name': i.get('Title'), 'track': i.get('Track'), 'atera_customer_id': i.get('AteraCustomerId'), 'notes': i.get('Notes'),
-               'progress': progress(st), 'steps': [slim(s) for s in st]}
+               'progress': progress(st), 'steps': steps}
     elif A.cmd == 'set-status':
         if not (A.status or A.queue or A.result is not None or A.result_file): raise SystemExit('nothing to set')
         res = pathlib.Path(A.result_file).read_text() if A.result_file else A.result
 
         def go():
             s = step(g, A.instance, A.step); f = {'UpdatedByName': WHO, 'UpdatedAtIso': now()}
+            i = instance(g, A.instance); d = detail(catalog(), i.get('Track'), s, legacy_catalog()); man = is_manual(s, d)
+            if man and A.queue in ('queued', 'running'):
+                raise SystemExit(f"refused: {A.step} is a manual step (a person does it; all client emails are sent by hand). The bot never queues or starts it.")
+            gated = needs_gate(s, d, man) and not s.get('Approved')
+            if gated and (A.status == 'done' or A.queue == 'completed'):
+                raise SystemExit(f"refused: {A.step} is approval-gated and the approval is not ticked in the app. Set needs_input and ask; Allen's yes in chat is also required.")
             if A.status: f.update(Status=A.status, StatusBy=WHO, StatusAtIso=now())
             if A.queue: f['BotQueue'] = '' if A.queue == 'none' else A.queue
             if res is not None: f['BotResult'] = res[:60000]
-            if A.status == 'done' and s.get('ApprovalRequired') and not s.get('Approved'):
-                print('warning: step requires human approval and is not approved', file=sys.stderr)
             g.update('steps', s, f); return f
         f = with_retry(go)
         event(g, A.instance, A.step, ', '.join(x for x in (f"status → {A.status}" if A.status else '', f"bot {A.queue}" if A.queue else '', 'result updated' if res is not None else '') if x))
