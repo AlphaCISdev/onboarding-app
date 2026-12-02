@@ -337,6 +337,19 @@ const STATE_PILL = {done: ['ok', 'Done'], na: ['', 'N/A'], failed: ['bad', 'Fail
   queued: ['queued', 'Queued for Grokbot'], blocked: ['', 'Waiting'], ready: ['warn', 'Ready']};
 const STATUS_PILL = {'Complete': 'ok', 'Needs attention': 'bad', 'In progress': 'info', 'Not started': ''};
 
+// Atera link state of a customer. A request made in this tool stores a marker in AteraCustomerId until the runner
+// (botctl process-customer-requests) creates the customer in Atera and writes the real id back. No secret ever lives in this client.
+const AT_PENDING = 'pending_atera', AT_REVIEW = 'needs_review', AT_ERROR = 'atera_error';
+function ateraState(i) {
+  const a = String((i && i.atera) || '').trim();
+  if (!a) return null;
+  if (a === AT_PENDING) return {k: 'pending', cls: 'warn', text: 'Pending Atera'};
+  if (a === AT_REVIEW) return {k: 'review', cls: 'bad', text: 'Duplicate (needs review)'};
+  if (a === AT_ERROR) return {k: 'error', cls: 'bad', text: 'Atera error (see notes)'};
+  return {k: 'ready', cls: 'ok', text: /^\d+$/.test(a) ? `Ready (Atera #${a})` : `Atera ${a}`};
+}
+const ateraBadge = i => { const s = ateraState(i); return s ? `<span class="pill ${s.cls}" data-atera="${s.k}">${esc(s.text)}</span>` : ''; };
+const normName = s => String(s || '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\b(inc|llc|ltd|llp|corp|corporation|co|company|pc|pllc|the)\b/g, ' ').split(/\s+/).filter(Boolean).join(' ');
 function catStep(track, id) { const t = S.catalog.tracks[track]; return t ? t.steps.find(s => s.id === id) : null; }
 function legStep(track, id) { const t = S.legacy && S.legacy.tracks && S.legacy.tracks[track]; return t ? t.steps.find(s => s.id === id) : null; }
 function defOf(inst, s) { return s.custom ? null : (catStep(inst.track, s.id) || legStep(inst.track, s.id)); }
@@ -431,16 +444,27 @@ function renderHome() {
   const queued = info.reduce((n, x) => n + x.st.filter(s => s.state === 'queued').length, 0);
   $('#view').innerHTML = `<div class="row spread"><div><h1>Customers</h1>
     <div class="muted small">${info.length} onboarding${info.length === 1 ? '' : 's'} · ${queued} step${queued === 1 ? '' : 's'} queued for Grokbot${Object.entries(counts).map(([k, v]) => ` · ${v} ${k.toLowerCase()}`).join('')} · <a href="#/" data-archtoggle>${S.showArch ? 'hide archived' : 'show archived'}</a></div></div>
-    <button class="primary" id="newbtn">+ Add a customer</button></div>
-    <div class="card" style="margin-top:16px;padding:6px 10px">${info.length ? `<table><thead><tr><th>Customer</th><th>Status</th><th style="width:30%">Progress</th><th class="hide-sm">Next step</th></tr></thead><tbody>${info.map(({i, P, status, next}) => {
+    <div class="row"><button class="primary" id="newcustbtn">+ New customer</button><button id="newbtn">Add existing customer</button></div></div>
+    <div class="card" style="margin-top:16px;padding:6px 10px">${info.length ? `<table><thead><tr><th>Customer</th><th>Status</th><th style="width:30%">Progress</th><th class="hide-sm">Next step</th></tr></thead><tbody>${info.map(({i, st, P, status, next}) => {
       const T = S.catalog.tracks[i.track];
-      return `<tr class="click" data-open="${esc(i.id)}"><td><strong>${esc(i.name)}</strong>${i.archived ? ' <span class="meta">(archived)</span>' : ''}<div class="muted small">${esc(T ? T.title : i.track)}${i.atera ? ' · Atera ' + esc(i.atera) : ''}</div></td>
+      return `<tr class="click" data-open="${esc(i.id)}"><td><strong>${esc(i.name)}</strong>${i.archived ? ' <span class="meta">(archived)</span>' : ''}<div class="muted small">${esc(T ? T.title : i.track)}</div><div style="margin-top:2px">${ateraBadge(i)}</div></td>
         <td><span class="pill ${STATUS_PILL[status] || ''}">${status}</span></td>
         <td><div class="row">${bar(P.percent)}<span class="small muted">${P.percent}%</span></div></td>
-        <td class="hide-sm small">${next ? `${ownerPills(next)} ${esc(next.title)}` : '-'}</td></tr>`;
-    }).join('')}</tbody></table>` : '<div class="empty muted">No customers yet. Click “Add a customer” to start.</div>'}</div>
+        <td class="hide-sm small">${next ? `${ownerPills(next)} ${esc(next.title)}` : (st.length ? '-' : '<span class="muted">Onboarding not started</span>')}</td></tr>`;
+    }).join('')}</tbody></table>` : '<div class="empty muted">No customers yet. Click “New customer” to start.</div>'}</div>
     <p class="note legend">Owner tags: <span class="pill owner-team">Team</span> a person does it (all client emails are sent by hand) · <span class="pill owner-bot">Grokbot</span> the bot does it, after any approval gate · <span class="pill owner-client">+ client</span> the client has to act too.</p>`;
   wire();
+}
+
+// ---------- Atera request panel ----------
+function ateraPanel(I, steps) {
+  const a = ateraState(I); let h = '';
+  if (a && a.k === 'pending') h += `<div class="card"><h2>Atera customer: pending</h2><p class="note">Grokbot creates this customer in Atera automatically within about 30 minutes (each runner cycle). It checks for an existing customer with the same name or domain first, and creates nothing if it finds one. No address, ZIP or phone is ever entered. This page updates by itself.</p></div>`;
+  if (a && a.k === 'review') h += `<div class="card"><h2>Duplicate: needs review</h2><p class="note">An Atera customer with the same name or domain already exists, so nothing was created or changed. The matching customers are listed in the notes below. If one of them is this customer, link it; otherwise archive this request.</p>
+    <form id="linkf" class="flex"><input name="aid" inputmode="numeric" pattern="[0-9]+" placeholder="Existing Atera customer ID" required style="width:240px"><button class="primary">Use this Atera customer</button><button type="button" data-arch="1">Cancel request (archive)</button></form></div>`;
+  if (a && a.k === 'error') h += `<div class="card"><h2>Atera error</h2><p class="note">Grokbot could not finish creating the Atera customer (see the notes for the reason). Nothing was deleted.</p><button data-retry="1">Try again</button></div>`;
+  if (!steps.length && I.track === 'new-client') h += `<div class="card"><h2>Start onboarding?</h2><p class="note">No onboarding steps yet. Starting adds the 24-step New Client onboarding to this customer. Nothing is queued for Grokbot and no email is sent: Team sends the first three emails by hand.</p><button class="primary" data-start="1">Start the 24-step onboarding</button></div>`;
+  return h;
 }
 
 // ---------- customer page ----------
@@ -452,14 +476,15 @@ function renderCustomer() {
   const chips = STATUSES.filter(x => P.c[x]).map(x => `<span class="pill ${x === 'done' ? 'ok' : x === 'needs_input' ? 'warn' : x === 'in_progress' ? 'info' : ''}">${STATUS_LABEL[x]}: ${P.c[x]}</span>`).join('')
     + QSTATES.filter(x => P.q[x] && x !== 'completed').map(x => `<span class="pill ${x === 'failed' ? 'bad' : 'queued'}">Grokbot ${x}: ${P.q[x]}</span>`).join('');
   let h = `<div class="card"><div class="row spread"><div><a href="#/" class="small">← All customers</a><h1>${esc(I.name)}</h1>
-    <div class="muted small">${esc(T ? T.title : I.track)}${I.atera ? ' · Atera customer ' + esc(I.atera) : ''} · created by ${esc(I.createdBy || '')} ${fmt(I.createdAt)} · last change ${esc(I.updatedBy || '')} ${fmt(I.updatedAt)}</div></div>
-    <div class="row"><span class="pill ${STATUS_PILL[status] || ''}">${status}</span>
+    <div class="muted small">${esc(T ? T.title : I.track)} · created by ${esc(I.createdBy || '')} ${fmt(I.createdAt)} · last change ${esc(I.updatedBy || '')} ${fmt(I.updatedAt)}</div></div>
+    <div class="row">${ateraBadge(I)}<span class="pill ${STATUS_PILL[status] || ''}">${status}</span>
     <button class="bot" data-q="all" ${nq ? '' : 'disabled'}>Queue all ready Grokbot steps (${nq})</button>
     <button data-arch="1">${I.archived ? 'Unarchive' : 'Archive'}</button></div></div>
     <div class="row" style="margin-top:14px">${bar(P.percent, true)}<strong>${P.percent}%</strong><span class="muted small">${P.done} of ${P.applicable} steps${P.na ? ` (${P.na} N/A)` : ''}</span></div>
     <div class="chips">${chips}</div>
     ${T && T.desc ? `<p class="note" style="margin-bottom:0">${esc(T.desc)}</p>` : ''}
     <details style="margin-top:8px"><summary class="note">Onboarding notes</summary>${notesHtml(I.notes || '', 'data-inst="notes"')}</details></div>`;
+  h += ateraPanel(I, steps);
   for (const sec of secs) {
     const sp = progress(sec.steps), q = queueable(sec.steps).length, note = T && T.section_notes && T.section_notes[sec.name];
     h += `<div class="card sec"><div class="row spread"><h2 style="margin:0">${esc(sec.name)} <span class="muted small">${sp.done}/${sp.applicable}</span></h2>
@@ -574,6 +599,7 @@ function wire() {
   $$('[data-open]').forEach(e => e.onclick = () => { S.tog.clear(); location.hash = e.dataset.open; });
   $$('[data-archtoggle]').forEach(e => e.onclick = ev => { ev.preventDefault(); S.showArch = !S.showArch; render(); });
   const nb = $('#newbtn'); if (nb) nb.onclick = () => $('#addDialog').showModal();
+  const nc = $('#newcustbtn'); if (nc) nc.onclick = () => { $('#custErr').textContent = ''; $('#custDialog').showModal(); };
   if (!I) return;
   $$('[data-tog]').forEach(e => e.onclick = () => { const d = e.closest('.step').querySelector('details.sd'); d.open = !d.open; });
   $$('details.sd').forEach(d => d.ontoggle = () => { const def = d.dataset.def === '1'; if (d.open === def) S.tog.delete(d.dataset.k); else S.tog.set(d.dataset.k, d.open); });
@@ -599,6 +625,11 @@ function wire() {
     banner('The email is long, so the body was copied to your clipboard. Paste it into the new message. The app never sends email.');
   });
   $$('[data-arch]').forEach(e => e.onclick = () => act(() => patchInst({archived: !I.archived}, I.archived ? 'unarchived' : 'archived')));
+  $$('[data-start]').forEach(e => e.onclick = () => act(async () => { await addSteps(I.id, I.track); await logEvent(I.id, '', 'started 24-step onboarding'); }));
+  $$('[data-retry]').forEach(e => e.onclick = () => act(() => patchInst({atera: AT_PENDING}, 'Atera request retried')));
+  const lf = $('#linkf');
+  if (lf) lf.onsubmit = ev => { ev.preventDefault(); const aid = String(new FormData(lf).get('aid') || '').trim();
+    if (!/^[0-9]+$/.test(aid)) return; act(() => patchInst({atera: aid, notes: appendNote(I.notes, `Linked to existing Atera customer #${aid} after the duplicate review.`)}, 'linked to Atera customer ' + aid)); };
   $$('.addnote textarea').forEach(e => {
     e.oninput = () => e.dataset.dirty = 1;
     e.onkeydown = ev => { if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') { ev.preventDefault(); act(() => addNoteFrom(e)); } };
@@ -615,17 +646,35 @@ function wire() {
       await logEvent(I.id, id, 'added custom step');
     }); };
 }
-async function createInstance(name, track, atera) {
+async function addSteps(id, track) {
   const T = S.catalog.tracks[track]; if (!T) throw new Error('unknown track');
-  let base = slug(name), id = base + '-' + rid();
-  const t = nowIso();
-  await S.store.create('instances', {name, id, track, atera: atera || '', notes: '', archived: false, createdBy: S.who, createdAt: t, updatedBy: S.who, updatedAt: t});
   await S.store.createMany('steps', T.steps.map((s, i) => ({title: s.title, instanceId: id, id: s.id, sort: s.sort ?? i, section: s.section, group: s.group || null,
-    tag: s.tag, auto: s.auto, approvalRequired: !!s.approval, approved: false, status: 'todo', botQueue: '', botResult: '', notes: '',
+    tag: s.tag, auto: s.auto, approvalRequired: !!s.approval, approved: false, status: 'todo', botQueue: '', botResult: '', notes: '',   // never queued
     custom: track === 'custom', detail: track === 'custom' ? {guide: s.guide, method: s.method, inputs: s.inputs, done: s.done, human: s.human} : null,
     updatedBy: '', updatedAt: ''})));
+}
+async function createInstance(name, track, atera, opts) {
+  const T = S.catalog.tracks[track]; if (!T) throw new Error('unknown track');
+  opts = opts || {};
+  let base = slug(name), id = base + '-' + rid();
+  const t = nowIso();
+  await S.store.create('instances', {name, id, track, atera: atera || '', notes: opts.note ? appendNote('', opts.note) : '', archived: false, createdBy: S.who, createdAt: t, updatedBy: S.who, updatedAt: t});
+  if (opts.withSteps !== false) await addSteps(id, track);
   await logEvent(id, '', `created instance (${track})`);
   return id;
+}
+// New customer: records the request (name, optional domain/contact, notes). The runner creates the Atera customer later; this client never talks to Atera.
+const oneLine = s => String(s || '').replace(/[\[\]\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+async function createCustomerRequest(d) {
+  const name = oneLine(d.name), domain = oneLine(d.domain).toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+  const cname = oneLine(d.cname), cemail = oneLine(d.cemail).toLowerCase(), notes = oneLine(d.notes);
+  if (!name) throw new Error('Enter the customer name.');
+  if (domain && !/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(domain)) throw new Error('The domain should look like example.com.');
+  if (cemail && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cemail)) throw new Error('The contact email does not look right.');
+  if (S.instances.some(i => !i.archived && normName(i.name) === normName(name))) throw new Error('A customer with that name already exists in this tool. Open it from the list instead.');
+  const note = ['New customer request (pending Atera)', `Customer: ${name}`, domain && `Domain: ${domain}`, (cname || cemail) && `Contact: ${[cname, cemail && '<' + cemail + '>'].filter(Boolean).join(' ')}`,
+    `Requested by: ${S.email || S.who}`, notes && `Notes: ${notes}`].filter(Boolean).join('\n');
+  return createInstance(name, 'new-client', AT_PENDING, {withSteps: d.start === 'on' || d.start === true, note});
 }
 
 // ---------- boot ----------
@@ -644,6 +693,12 @@ async function startApp() {
   showApp();
   $('#trackSel').innerHTML = Object.entries(S.catalog.tracks).map(([k, v]) => `<option value="${k}">${esc(v.title)} (${v.steps.length} steps)</option>`).join('');
   $('#addCancel').onclick = () => $('#addDialog').close();
+  $('#custCancel').onclick = () => $('#custDialog').close();
+  $('#custf').onsubmit = ev => { ev.preventDefault(); const form = ev.target, d = Object.fromEntries(new FormData(form)); $('#custbtn').disabled = true; $('#custErr').textContent = '';
+    S.busy = true;
+    createCustomerRequest(d).then(async id => { S.tog.clear(); S.cur = id; location.hash = id; S.events = []; form.reset(); $('#custDialog').close(); banner(''); })
+      .catch(e => { $('#custErr').textContent = e.message; })
+      .finally(async () => { S.busy = false; $('#custbtn').disabled = false; await refresh(true); }); };
   $('#newf').onsubmit = ev => { ev.preventDefault(); const d = Object.fromEntries(new FormData(ev.target)); $('#createbtn').disabled = true;
     act(async () => { const id = await createInstance(d.name.trim(), d.track, (d.atera || '').trim()); S.tog.clear(); S.cur = id; location.hash = id; S.events = [];
       ev.target.reset(); $('#addDialog').close(); }).finally(() => $('#createbtn').disabled = false); };
@@ -670,7 +725,7 @@ async function boot() {
   wireAdmin();
   if (MOCK) {
     $('#mode').textContent = 'TEST MODE · in memory · nothing is saved'; $('#mode').classList.remove('hide');
-    S.store = new MockStore(); S.who = 'Test User'; $('#user').textContent = S.who;
+    S.store = new MockStore(); S.who = 'Test User'; S.email = 'test.user@example.com'; $('#user').textContent = S.who;
     return startApp();
   }
   if (!configured()) return notConfigured();
@@ -681,7 +736,7 @@ async function boot() {
     screen(`<h2>Sign in</h2><p>Sign in with your Alpha CIS Microsoft 365 account to see and update onboarding progress.</p><button class="pri" id="signin">Sign in with Microsoft</button>`);
     $('#signin').onclick = () => Auth.login(); setSync('signed out'); return;
   }
-  S.who = Auth.name(); $('#user').textContent = S.who;
+  S.who = Auth.name(); S.email = (Auth.account && Auth.account.username) || ''; $('#user').textContent = S.who;
   $('#signout').classList.remove('hide'); $('#signout').onclick = () => Auth.logout();
   S.store = new GraphStore(Auth);
   try {

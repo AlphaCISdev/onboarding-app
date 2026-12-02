@@ -115,3 +115,9 @@ pre.res { white-space: pre-wrap; background: var(--bg); border: 1px solid var(--
 #log div, .log div { font-size: 13px; border-bottom: 1px solid var(--line); padding: 4px 0; }
 .log { max-height: 280px; overflow: auto; }
 .legend { margin-top: 4px; }
+
+/* new customer form + atera badges */
+label.check { display: flex; gap: 8px; align-items: flex-start; color: var(--text); margin-top: 8px; }
+label.check input { margin-top: 3px; }
+.err-text { color: var(--bad); min-height: 1.2em; margin: 6px 0 0; }
+.pill[data-atera] { margin-top: 2px; }

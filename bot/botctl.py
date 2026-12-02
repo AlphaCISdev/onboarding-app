@@ -27,6 +27,14 @@ Commands:
              [--queue queued|running|completed|failed|none] [--result TEXT | --result-file PATH]
   note INSTANCE_ID STEP_ID|- TEXT           append a timestamped note ("-" = instance notes)
   create-instance --name NAME --track new-client|new-employee|software-setup|custom [--atera ID]
+  archive INSTANCE                          mark an onboarding archived (not deleted); list-queue skips it
+  process-customer-requests [--dry-run] [--max N]
+                                            'New customer' requests made in the app (instance AteraCustomerId = pending_atera): for each one,
+                                            run atera_write.py customer-create (duplicate check by name/domain first; a duplicate creates and
+                                            changes NOTHING and the request becomes needs_review), verify the new customer with a GET, then write the
+                                            Atera id back (or needs_review / atera_error) with a note. The authenticated submission is the approval:
+                                            the submitter's e-mail is recorded as approved_by in the atera_write audit log. Creates no steps, queues
+                                            nothing, adds no contact/address/ZIP/phone, sends no e-mail. --dry-run only reports what it would do.
   catalog-info [--track new-client]        offline: step list (owner, manual, gate, depends) and the old-id -> new-id map; needs no env vars
 Output is JSON. Requires: pip install requests
 """
@@ -139,7 +147,8 @@ class Graph:
     def items(self, kind, flt=None):
         if flt: flt = self.ff(kind, flt)
         q = '?$expand=fields&$top=999' + (f'&$filter={requests.utils.quote(flt)}' if flt else '')
-        return [dict(self.back(kind, i['fields']), _id=i['id'], _etag=i.get('eTag') or i['fields'].get('@odata.etag')) for i in self.all(self.lp(kind) + '/items' + q)]
+        return [dict(self.back(kind, i['fields']), _id=i['id'], _etag=i.get('eTag') or i['fields'].get('@odata.etag'),
+                     _created_by_email=((i.get('createdBy') or {}).get('user') or {}).get('email') or '') for i in self.all(self.lp(kind) + '/items' + q)]
 
     def create(self, kind, fields): return self.req('POST', self.lp(kind) + '/items', {'fields': self.tf(kind, fields)})
 
@@ -262,6 +271,95 @@ def catalog_info(cat, leg, track):
     return {'track': track, 'count': len(steps), 'steps': steps, 'legacy_map': old}
 
 
+AT_PENDING, AT_REVIEW, AT_ERROR = 'pending_atera', 'needs_review', 'atera_error'
+
+
+def atera_info(i):
+    """The app keeps the Atera link state in AteraCustomerId: a numeric id, or a marker while a New customer request is open."""
+    a = (i.get('AteraCustomerId') or '').strip()
+    if a == AT_PENDING: return None, 'pending'
+    if a == AT_REVIEW: return None, 'needs_review'
+    if a == AT_ERROR: return None, 'error'
+    return (a or None), ('ready' if a else 'none')
+
+
+def parse_request(notes):
+    """Fields of the structured 'New customer request' note the app writes: Customer / Domain / Contact / Requested by / Notes."""
+    m = re.search(r'\[\d{4}-\d\d-\d\dT[^\]]*\] New customer request[^\n]*\n((?:(?!\n\[\d{4}-\d\d-\d\dT).)*)', notes or '', re.S)
+    f = {}
+    for line in (m.group(1) if m else '').split('\n'):
+        k, _, v = line.partition(': ')
+        if k in ('Customer', 'Domain', 'Contact', 'Requested by', 'Notes') and k not in f: f[k] = v.strip()
+    return f
+
+
+def _helper(argv):
+    """Run atera_write.main in-process (dry run unless '--execute' is in argv); returns (exit code, parsed JSON output)."""
+    import io, contextlib
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent)); import atera_write as W
+    buf = io.StringIO(); code = 0
+    with contextlib.redirect_stdout(buf):
+        try: code = W.main(argv) or 0
+        except SystemExit as e: code = e.code if isinstance(e.code, int) else 1
+    try: j = json.loads(buf.getvalue() or '{}')
+    except ValueError: j = {'raw': buf.getvalue()[:500]}
+    return code, j
+
+
+def process_customer_requests(g, dry_run=False, max_creates=5):
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent)); import atera_write as W
+    results, creates = [], 0
+    for i in g.items('instances'):
+        if (i.get('AteraCustomerId') or '').strip() != AT_PENDING: continue
+        iid, name = i['OnbInstanceId'], (i.get('Title') or '').strip()
+        r = {'instance': iid, 'name': name}; results.append(r)
+        if i.get('Archived'): r['outcome'] = 'skipped: archived'; continue
+        req = parse_request(i.get('Notes')); domain = (req.get('Domain') or '').strip().lower()
+        who = (i.get('_created_by_email') or '').strip() or (req.get('Requested by') or '').strip()   # SharePoint's own record first
+        r.update(domain=domain or None, approved_by=who)
+
+        def finish(status, note, outcome):
+            r['outcome'] = outcome
+            if dry_run: return
+            def go():
+                cur = instance(g, iid); g.update('instances', cur, {'AteraCustomerId': status, 'UpdatedByName': WHO, 'UpdatedAtIso': now(),
+                    'Notes': ((cur.get('Notes') or '') + '\n' + f'[{now()} {WHO}] {note}').strip()})
+            with_retry(go); event(g, iid, '', f'Atera request: {outcome}')
+        if not name or not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', who):
+            finish(AT_REVIEW, 'Atera request not processed: the request has no customer name or no valid submitter e-mail. Nothing was created.', 'needs_review: incomplete request'); continue
+        argv = ['--tool-request', iid, '--approved-by', who, 'customer-create', '--name', name] + (['--domain', domain] if domain else [])
+        code, dry = _helper(argv)
+        dups = ((dry.get('checks') or {}).get('duplicate_customer') or {}).get('matches') or []
+        if dups:
+            lst = '; '.join(f"#{d.get('CustomerID')} {d.get('CustomerName')} ({', '.join(d.get('match') or [])})" for d in dups)
+            r['duplicates'] = dups
+            finish(AT_REVIEW, f'Duplicate in Atera, so nothing was created or changed. Possible match: {lst}. If it is the same customer, link it in the app; otherwise archive this request.', 'needs_review: duplicate'); continue
+        appr = (dry.get('checks') or {}).get('approval') or {}
+        if code != 0 or not appr.get('ok') or dry.get('problems'):
+            probs = (dry.get('problems') or []) + (appr.get('problems') or []) or [str(dry.get('raw') or 'helper failed')]
+            finish(AT_ERROR, 'Atera customer not created: ' + '; '.join(probs)[:400], 'error: ' + '; '.join(probs)[:200]); continue
+        if dry_run: r['outcome'] = 'would create in Atera (dry run, nothing sent)'; r['request'] = dry.get('request'); continue
+        if creates >= max_creates: r['outcome'] = 'deferred: max creates per run reached'; continue
+        creates += 1
+        code, ex = _helper(['--execute'] + argv)
+        new = ex.get('new_customer') or []
+        if code != 0:
+            probs = ex.get('problems') or ['helper refused']
+            dup2 = ((ex.get('checks') or {}).get('duplicate_customer') or {}).get('matches') or []
+            finish(AT_REVIEW if dup2 else AT_ERROR, 'Atera customer not created: ' + '; '.join(probs)[:400], 'needs_review: duplicate' if dup2 else 'error: ' + '; '.join(probs)[:200]); continue
+        if len(new) != 1:
+            finish(AT_REVIEW, f'The Atera create call was accepted but the new customer could not be confirmed ({len(new)} matches by name). Check Atera before doing anything else. Nothing else was changed.', 'needs_review: could not confirm id'); continue
+        cid = new[0]['CustomerID']
+        try: _, cur = W.http('GET', f'/customers/{cid}')   # verify with a GET
+        except Exception as e: cur = {'err': str(e)[:100]}
+        if W.norm(cur.get('CustomerName')) != W.norm(name):
+            finish(AT_REVIEW, f'Created Atera customer #{cid} but the check read back a different name. Check Atera. Nothing else was changed.', 'needs_review: verify failed'); continue
+        r['atera_customer_id'] = cid
+        finish(str(cid), f'Atera customer created and verified: #{cid} {cur.get("CustomerName")}' + (f' (domain {cur.get("Domain")})' if cur.get('Domain') else '')
+               + f'. Approved by {who} (submitted in the onboarding tool). No contact, address, ZIP or phone was entered.', f'created Atera #{cid}')
+    return {'ok': True, 'dry_run': dry_run, 'pending': len(results), 'results': results}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest='cmd', required=True)
@@ -274,6 +372,8 @@ def main():
     a.add_argument('--result'); a.add_argument('--result-file')
     a = sp.add_parser('note'); a.add_argument('instance'); a.add_argument('step'); a.add_argument('text')
     a = sp.add_parser('create-instance'); a.add_argument('--name', required=True); a.add_argument('--track', required=True); a.add_argument('--atera', default='')
+    sp.add_parser('archive').add_argument('instance')
+    a = sp.add_parser('process-customer-requests'); a.add_argument('--dry-run', action='store_true'); a.add_argument('--max', type=int, default=5)
     sp.add_parser('catalog-info').add_argument('--track', default='new-client')
     A = ap.parse_args(); out = None
     if A.cmd == 'catalog-info':   # offline: no SharePoint, no env vars
@@ -299,7 +399,7 @@ def main():
                 print(f"skipped manual step {s.get('StepId')} in {i['OnbInstanceId']}: a person does this one. Unqueue it in the app.", file=sys.stderr); continue
             wait = waiting_on(cat, leg, i.get('Track'), d, allrows.get(i['OnbInstanceId'], {}))
             gate = needs_gate(s, d, man)
-            out.append(dict(slim(s), instance=i['OnbInstanceId'], instance_name=i.get('Title'), track=i.get('Track'), atera_customer_id=i.get('AteraCustomerId'),
+            out.append(dict(slim(s), instance=i['OnbInstanceId'], instance_name=i.get('Title'), track=i.get('Track'), atera_customer_id=atera_info(i)[0], atera_status=atera_info(i)[1],
                             instance_notes=i.get('Notes'), method=d.get('method', []), inputs=d.get('inputs', []), done=d.get('done', ''), human=d.get('human', ''),
                             blocked=bool(wait), waiting_on=wait, gate_required=gate, gate_label=d.get('gate_label', '') if gate else '',
                             approved_ok=(not gate) or bool(s.get('Approved'))))
@@ -309,7 +409,7 @@ def main():
         for i in g.items('instances'):
             if i.get('Archived') and not A.archived: continue
             mine = [s for s in st if s.get('OnbInstanceId') == i['OnbInstanceId']]
-            out.append({'id': i['OnbInstanceId'], 'name': i.get('Title'), 'track': i.get('Track'), 'atera_customer_id': i.get('AteraCustomerId'),
+            out.append({'id': i['OnbInstanceId'], 'name': i.get('Title'), 'track': i.get('Track'), 'atera_customer_id': atera_info(i)[0], 'atera_status': atera_info(i)[1],
                         'archived': bool(i.get('Archived')), 'progress': progress(mine), 'queued': sum(1 for s in mine if s.get('BotQueue') == 'queued')})
     elif A.cmd == 'show':
         i = instance(g, A.instance); st = steps_of(g, A.instance); cat = catalog(); leg = legacy_catalog(); rows = {s.get('StepId'): s for s in st}
@@ -321,8 +421,8 @@ def main():
             gate = needs_gate(s, d, man)
             steps.append(dict(slim(s), manual=man, gate_required=gate, gate_label=d.get('gate_label', '') if gate else '', waiting_on=waiting_on(cat, leg, i.get('Track'), d, rows),
                               definition=src, new_id=(legmap.get(s.get('StepId')) if src == 'legacy' else None)))
-        out = {'id': i['OnbInstanceId'], 'name': i.get('Title'), 'track': i.get('Track'), 'atera_customer_id': i.get('AteraCustomerId'), 'notes': i.get('Notes'),
-               'progress': progress(st), 'steps': steps}
+        out = {'id': i['OnbInstanceId'], 'name': i.get('Title'), 'track': i.get('Track'), 'atera_customer_id': atera_info(i)[0], 'atera_status': atera_info(i)[1], 'notes': i.get('Notes'),
+               'archived': bool(i.get('Archived')), 'progress': progress(st), 'steps': steps}
     elif A.cmd == 'set-status':
         if not (A.status or A.queue or A.result is not None or A.result_file): raise SystemExit('nothing to set')
         res = pathlib.Path(A.result_file).read_text() if A.result_file else A.result
@@ -351,6 +451,13 @@ def main():
             else:
                 s = step(g, A.instance, A.step); g.update('steps', s, {'Notes': ((s.get('Notes') or '') + '\n' + stamp).strip(), 'UpdatedByName': WHO, 'UpdatedAtIso': now()})
         with_retry(go); event(g, A.instance, '' if A.step == '-' else A.step, 'notes updated'); out = {'ok': True}
+    elif A.cmd == 'process-customer-requests':
+        out = process_customer_requests(g, dry_run=A.dry_run, max_creates=A.max)
+    elif A.cmd == 'archive':
+        def go():
+            i = instance(g, A.instance)
+            g.update('instances', i, {'Archived': True, 'UpdatedByName': WHO, 'UpdatedAtIso': now()})
+        with_retry(go); event(g, A.instance, '', 'archived'); out = {'ok': True, 'id': A.instance, 'archived': True}
     elif A.cmd == 'create-instance':
         cat = catalog(); t = cat['tracks'].get(A.track)
         if not t: raise SystemExit('unknown track; choose ' + ', '.join(cat['tracks']))

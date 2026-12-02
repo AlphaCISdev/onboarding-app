@@ -7,7 +7,15 @@ A real write needs ALL of:
   --approved-by NAME                 who said yes in chat for this exact change (recorded in the local audit log)
   --instance ID --step STEP_ID       the onboarding step (nc-1.3 for customers, nc-1.3 or ne-2 for contacts) whose
                                      'Approved' tick is set in the app; read from SharePoint through botctl (read-only here)
-  and the duplicate guard must pass (customer name/domain, contact e-mail), and the name must match the onboarding's customer.
+  --chat-approval ID                 Allen's chat go-ahead (e.g. t45u). With --execute and --approved-by, this stands in for
+                                     the SharePoint tick ONLY for customer-create when no onboarding instance exists yet.
+                                     Recorded in the audit log. The duplicate guard still applies.
+  --tool-request INSTANCE            an authenticated 'New customer' submission in the onboarding tool (SharePoint instance whose
+                                     AteraCustomerId is still 'pending_atera', not archived, with the same name). With --execute and
+                                     --approved-by (the submitter's e-mail), this stands in for the SharePoint tick ONLY for
+                                     customer-create. Used by botctl process-customer-requests. Recorded in the audit log.
+  and the duplicate guard must pass (customer name/domain, contact e-mail), and the name must match the onboarding's customer
+  when an instance is provided.
 
 Fields: only non-sensitive ones exist. There is deliberately NO flag for address, city, state, ZIP, country, phone, fax, mobile,
 coordinates (hard rule: a human fills those in). Rank / contract / SLA / threshold profile are not Atera API fields: set them in the UI.
@@ -146,10 +154,29 @@ def audit(rec):
     except OSError as e: print(f'warning: audit log not written: {e}', file=sys.stderr)
 
 
+def tool_request_check(instance, customer_name, approved_by):
+    """Read-only: the instance is a pending 'New customer' request from the tool and matches the customer being created."""
+    res = {'checked': False, 'ok': False, 'source': 'tool-request', 'instance': instance, 'approved_by': (approved_by or '').strip(), 'problems': []}
+    if not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', res['approved_by']):
+        res['problems'].append('--approved-by must be the submitter\'s e-mail address for a tool request'); return res
+    try:
+        sys.path.insert(0, str(HERE)); import botctl
+        g = botctl.Graph(); i = botctl.instance(g, instance)
+    except SystemExit as e:
+        res['problems'].append(f'could not read the request from SharePoint: {e}'); return res
+    res['checked'] = True; res['instance_name'] = i.get('Title')
+    if (i.get('AteraCustomerId') or '').strip() != 'pending_atera': res['problems'].append('the instance is not a pending Atera request (AteraCustomerId is not pending_atera)')
+    if i.get('Archived'): res['problems'].append('the request is archived')
+    if norm(i.get('Title')) != norm(customer_name): res['problems'].append(f'customer name does not match the request "{i.get("Title")}"')
+    res['ok'] = not res['problems']; return res
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--execute', action='store_true', help='really send the request (default: dry run)')
     ap.add_argument('--approved-by', help='who approved this exact change in chat (required with --execute)')
+    ap.add_argument('--chat-approval', help='chat go-ahead id (e.g. t45u); with --approved-by, may stand in for the SharePoint tick on a pre-instance customer-create')
+    ap.add_argument('--tool-request', metavar='INSTANCE', help='authenticated New customer submission in the tool (pending_atera instance); stands in for the SharePoint tick on customer-create only')
     ap.add_argument('--instance'); ap.add_argument('--step')
     ap.add_argument('--no-lookup', action='store_true', help='dry run only: skip the read-only duplicate lookups')
     sp = ap.add_subparsers(dest='cmd', required=True)
@@ -165,6 +192,18 @@ def main(argv=None):
     problems = []
     if A.execute and not (A.approved_by or '').strip(): problems.append('--approved-by NAME is required with --execute')
     if A.execute and A.no_lookup: problems.append('--no-lookup is dry-run only')
+    chat = (getattr(A, 'chat_approval', None) or '').strip()
+    if chat:
+        if A.cmd != 'customer-create' or A.instance or A.step:
+            problems.append('--chat-approval is only for customer-create before an onboarding exists (omit --instance and --step)')
+        if A.execute and not (A.approved_by or '').strip():
+            problems.append('--chat-approval also needs --approved-by')
+    tool = (getattr(A, 'tool_request', None) or '').strip()
+    if tool:
+        if A.cmd != 'customer-create' or A.instance or A.step or chat:
+            problems.append('--tool-request is only for customer-create on its own (omit --instance, --step and --chat-approval)')
+        if A.execute and not (A.approved_by or '').strip():
+            problems.append('--tool-request also needs --approved-by (the submitter\'s e-mail)')
     # duplicate guard (read-only GETs)
     if not A.no_lookup:
         if A.cmd == 'customer-create':
@@ -190,23 +229,29 @@ def main(argv=None):
             here = [c for c in same if cid and c['CustomerID'] == cid]
             out['checks']['duplicate_contact'] = {'same_customer': here, 'other_customers': [c for c in same if c not in here], 'ok': not here}
             if here: problems.append('duplicate guard: that e-mail already exists as a contact on this customer')
-    # approval (read-only SharePoint check through botctl)
-    appr = approval_check(kind, A.instance, A.step, customer_name=body.get('CustomerName') if A.cmd == 'customer-create' else None,
-                          customer_id=A.customer_id if A.cmd == 'customer-update' else (A.customer_id if A.cmd == 'contact-create' else None))
+    # approval: SharePoint tick, or a recorded chat go-ahead for a pre-instance customer-create
+    if tool and A.cmd == 'customer-create' and not A.instance and not A.step and not chat:
+        appr = tool_request_check(tool, body.get('CustomerName'), A.approved_by)
+    elif chat and A.cmd == 'customer-create' and not A.instance and not A.step and (A.approved_by or '').strip():
+        appr = {'checked': True, 'ok': True, 'source': 'chat', 'chat_approval': chat, 'approved_by': A.approved_by.strip()}
+    else:
+        appr = approval_check(kind, A.instance, A.step, customer_name=body.get('CustomerName') if A.cmd == 'customer-create' else None,
+                              customer_id=A.customer_id if A.cmd == 'customer-update' else (A.customer_id if A.cmd == 'contact-create' else None))
     out['checks']['approval'] = appr
     if A.execute and not appr['ok']: problems += ['approval check failed: ' + p for p in appr['problems']]
     out['problems'] = problems
+    audit_base = {'cmd': A.cmd, 'instance': A.instance, 'step': A.step, 'approved_by': A.approved_by, 'chat_approval': chat or None, 'tool_request': tool or None}
     if A.execute and problems:
-        out['result'] = 'REFUSED: nothing sent'; audit({'cmd': A.cmd, 'instance': A.instance, 'step': A.step, 'approved_by': A.approved_by, 'result': 'refused', 'problems': problems})
+        out['result'] = 'REFUSED: nothing sent'; audit(dict(audit_base, result='refused', problems=problems))
         print(json.dumps(out, indent=1, default=str)); return 2
     if not A.execute:
         out['result'] = 'dry run only: nothing was sent' + ('' if not problems else ' (an --execute would currently be refused)')
-        if not appr['ok']: out['execute_would_be_refused_because'] = problems + appr['problems']
-        audit({'cmd': A.cmd, 'instance': A.instance, 'step': A.step, 'dry_run': True, 'problems': problems + appr['problems']})
+        if not appr['ok']: out['execute_would_be_refused_because'] = problems + appr.get('problems', [])
+        audit(dict(audit_base, dry_run=True, problems=problems + appr.get('problems', [])))
         print(json.dumps(out, indent=1, default=str)); return 0
     status, resp = http(method, path, body)
     out['result'] = {'http_status': status, 'response': resp}
-    audit({'cmd': A.cmd, 'instance': A.instance, 'step': A.step, 'approved_by': A.approved_by, 'method': method, 'path': path, 'body_keys': sorted(body), 'http_status': status})
+    audit(dict(audit_base, method=method, path=path, body_keys=sorted(body), http_status=status, result='executed'))
     if A.cmd == 'customer-create':   # the API returns only an ActionID: look the new id up (read-only)
         new = [c for c in get_paged('/customers') if norm(c.get('CustomerName')) == norm(body['CustomerName'])]
         out['new_customer'] = [{'CustomerID': c['CustomerID'], 'CustomerName': c['CustomerName']} for c in new]
