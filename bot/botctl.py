@@ -11,11 +11,19 @@ Env vars (never commit these):
   ONB_CATALOG_LEGACY optional path or URL of catalog-legacy.json (default: next to catalog.json). It holds the old 39-step
                      definitions so onboardings created before the 24-step redesign (e.g. grok-test-g425x) keep working.
 
+Approval policy (NB-7, Allen's decision): a step proceeds with NO approval when its requester is on @alphacis.com (env ONB_POLICY_DOMAINS,
+comma-separated, default alphacis.com) or is a guest in the tenant ('#EXT#' UPN, or Graph userType Guest when the bot app may read users).
+The requester is, in order: the e-mail the app stored in the step's ApprovedBy when someone queued it, the instance creator's e-mail (SharePoint created-by),
+the 'Requested by:' line of a New customer request. An unknown or other requester keeps the old gate (the Approved tick). Steps marked `hold` in the
+catalog (purchases, recurring invoicing, report recipients, contact creation) always keep the tick. Duplicate checks, no deletes, no address/ZIP/phone,
+manual (client e-mail) steps and the Cynet name rule are NOT part of the policy and are never relaxed. When the policy lets a gated step run, the
+decision (requester + reason) is written to the step notes and the activity log.
+
 Rules enforced here (the web app enforces the same):
   * Manual steps (every client email: nc-1.1, nc-1.2, nc-4.access, nc-4.1, and the old nc-4.9/nc-4.10) are never queued and never
     started by the bot, even if an old row still says BOT. list-queue skips them; set-status refuses to queue them.
-  * A gated step (Atera create/edit, Cynet site, agent push, billing, purchases, report recipients) cannot be set to done/completed
-    unless Approved is ticked on the row. Allen's yes in chat is still required before the change itself.
+  * A gate still applies (gate_required=true) only for held steps (purchases, recurring invoicing, report recipients, contact creation) and for requesters the
+    policy does not cover. Such a step cannot be set to done/completed unless Approved is ticked on the row.
   * list-queue flags blocked steps (waiting_on lists the steps they depend on). Do not start a blocked step.
 
 Commands:
@@ -35,6 +43,7 @@ Commands:
                                             Atera id back (or needs_review / atera_error) with a note. The authenticated submission is the approval:
                                             the submitter's e-mail is recorded as approved_by in the atera_write audit log. Creates no steps, queues
                                             nothing, adds no contact/address/ZIP/phone, sends no e-mail. --dry-run only reports what it would do.
+  policy-check EMAIL                        who the auto-approval policy covers (domain / guest); read-only
   catalog-info [--track new-client]        offline: step list (owner, manual, gate, depends) and the old-id -> new-id map; needs no env vars
 Output is JSON. Requires: pip install requests
 """
@@ -237,7 +246,48 @@ def is_manual(s, d):
     return tag not in BOT_TAGS
 
 
-def needs_gate(s, d, manual): return (not manual) and bool(s.get('ApprovalRequired') or d.get('approval'))
+def needs_gate(s, d, manual): return (not manual) and bool(s.get('ApprovalRequired') or d.get('approval'))   # gated in the catalog (static)
+
+EMAIL_RE = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
+_POL = {}
+
+
+def policy(email, g=None):
+    """Auto-approval policy: {'ok': bool, 'why': str}. @alphacis.com (or ONB_POLICY_DOMAINS) or a guest of the tenant."""
+    e = (email or '').strip().lower()
+    if not e or not EMAIL_RE.match(e): return {'ok': False, 'why': 'no requester e-mail'}
+    if e in _POL: return _POL[e]
+    doms = [x.strip().lower() for x in (os.environ.get('ONB_POLICY_DOMAINS') or 'alphacis.com').split(',') if x.strip()]
+    if '#ext#' in e: r = {'ok': True, 'why': 'guest account (#EXT#)'}
+    elif e.rsplit('@', 1)[-1] in doms: r = {'ok': True, 'why': 'domain @' + e.rsplit('@', 1)[-1]}
+    else:
+        r = {'ok': False, 'why': f'{e} is not on {", ".join("@" + x for x in doms)} and no guest account was found'}
+        if g is not None:   # best effort: needs the Graph User.Read.All application permission; a failure just means "not a guest"
+            try:
+                flt = requests.utils.quote(f"mail eq '{e}' or userPrincipalName eq '{e}'")
+                for u in (g.req('GET', f'/users?$filter={flt}&$select=userType,userPrincipalName') or {}).get('value', []):
+                    if (u.get('userType') or '').lower() == 'guest': r = {'ok': True, 'why': 'guest user (Entra userType Guest)'}
+            except Exception: pass
+    _POL[e] = r; return r
+
+
+def requester(i, s=None):
+    """E-mail of whoever asked for this: the step's queuer (the app stores it in ApprovedBy), else the instance creator, else the New customer request note."""
+    for c in ((s or {}).get('ApprovedBy'), (i or {}).get('_created_by_email'), parse_request((i or {}).get('Notes')).get('Requested by')):
+        c = (c or '').strip()
+        if EMAIL_RE.match(c): return c.lower()
+    return ''
+
+
+def gate_info(g, i, s, d, man, cat=None):
+    """Does the old approval gate still apply to this step for this requester? (hold = never covered by the policy)"""
+    if not needs_gate(s, d, man): return {'gated': False, 'gate': False, 'hold': False, 'requester': '', 'auto_policy': ''}
+    hold = bool(d.get('hold'))
+    if not hold and cat is not None and d.get('merged_into'):   # an old 39-step row: look at the step that replaced it
+        hold = bool(find_def(cat, None, i.get('Track'), d['merged_into'])[0].get('hold'))
+    req = requester(i, s); pol = policy(req, g)
+    auto = pol['ok'] and not hold
+    return {'gated': True, 'gate': not auto, 'hold': hold, 'requester': req, 'auto_policy': (f'{req} ({pol["why"]})' if auto else '')}
 
 
 def waiting_on(cat, leg, track, d, rows):
@@ -263,7 +313,8 @@ def catalog_info(cat, leg, track):
     for s in t['steps']:
         man = is_manual({'Tag': s.get('tag')}, s)
         steps.append({'id': s['id'], 'title': s['title'], 'owner': 'Team' if man else ('Grokbot + client' if s.get('tag') == 'BOT+CLIENT' else 'Grokbot'),
-                      'manual': man, 'gate': needs_gate({}, s, man), 'gate_label': s.get('gate_label', ''), 'auto': s.get('auto'),
+                      'manual': man, 'gate': needs_gate({}, s, man), 'hold': bool(s.get('hold')), 'auto_approved_for_policy_requesters': needs_gate({}, s, man) and not s.get('hold'),
+                      'gate_label': s.get('gate_label', ''), 'auto': s.get('auto'),
                       'depends': s.get('depends', []), 'merged_from': s.get('merged_from', [])})
     old = {x['id']: x.get('merged_into') for x in ((leg or {}).get('tracks', {}).get(track, {}).get('steps', []))}
     for s in t['steps']:
@@ -373,6 +424,7 @@ def main():
     a = sp.add_parser('note'); a.add_argument('instance'); a.add_argument('step'); a.add_argument('text')
     a = sp.add_parser('create-instance'); a.add_argument('--name', required=True); a.add_argument('--track', required=True); a.add_argument('--atera', default='')
     sp.add_parser('archive').add_argument('instance')
+    sp.add_parser('policy-check').add_argument('email')
     a = sp.add_parser('process-customer-requests'); a.add_argument('--dry-run', action='store_true'); a.add_argument('--max', type=int, default=5)
     sp.add_parser('catalog-info').add_argument('--track', default='new-client')
     A = ap.parse_args(); out = None
@@ -398,10 +450,11 @@ def main():
             if man:   # never hand a manual step (client email, physical work) to the bot, whatever the old row says
                 print(f"skipped manual step {s.get('StepId')} in {i['OnbInstanceId']}: a person does this one. Unqueue it in the app.", file=sys.stderr); continue
             wait = waiting_on(cat, leg, i.get('Track'), d, allrows.get(i['OnbInstanceId'], {}))
-            gate = needs_gate(s, d, man)
+            gi = gate_info(g, i, s, d, man, cat); gate = gi['gate']
             out.append(dict(slim(s), instance=i['OnbInstanceId'], instance_name=i.get('Title'), track=i.get('Track'), atera_customer_id=atera_info(i)[0], atera_status=atera_info(i)[1],
                             instance_notes=i.get('Notes'), method=d.get('method', []), inputs=d.get('inputs', []), done=d.get('done', ''), human=d.get('human', ''),
-                            blocked=bool(wait), waiting_on=wait, gate_required=gate, gate_label=d.get('gate_label', '') if gate else '',
+                            blocked=bool(wait), waiting_on=wait, gate_required=gate, hold=gi['hold'], gate_label=d.get('gate_label', '') if gate else '',
+                            requester=gi['requester'], auto_policy=gi['auto_policy'],   # auto_policy non-empty = no approval needed (record it as approved_by)
                             approved_ok=(not gate) or bool(s.get('Approved'))))
         out.sort(key=lambda x: (x['instance'], x.get('UpdatedAtIso') or ''))
     elif A.cmd == 'list-instances':
@@ -418,8 +471,8 @@ def main():
         for s in st:
             d, src = find_def(cat, leg, i.get('Track'), s.get('StepId')); d = detail(cat, i.get('Track'), s, leg) if s.get('IsCustom') else d
             man = is_manual(s, d) if not s.get('IsCustom') else s.get('Tag') not in BOT_TAGS
-            gate = needs_gate(s, d, man)
-            steps.append(dict(slim(s), manual=man, gate_required=gate, gate_label=d.get('gate_label', '') if gate else '', waiting_on=waiting_on(cat, leg, i.get('Track'), d, rows),
+            gi = gate_info(g, i, s, d, man, cat); gate = gi['gate']
+            steps.append(dict(slim(s), manual=man, gate_required=gate, hold=gi['hold'], requester=gi['requester'], auto_policy=gi['auto_policy'], gate_label=d.get('gate_label', '') if gate else '', waiting_on=waiting_on(cat, leg, i.get('Track'), d, rows),
                               definition=src, new_id=(legmap.get(s.get('StepId')) if src == 'legacy' else None)))
         out = {'id': i['OnbInstanceId'], 'name': i.get('Title'), 'track': i.get('Track'), 'atera_customer_id': atera_info(i)[0], 'atera_status': atera_info(i)[1], 'notes': i.get('Notes'),
                'archived': bool(i.get('Archived')), 'progress': progress(st), 'steps': steps}
@@ -432,16 +485,23 @@ def main():
             i = instance(g, A.instance); d = detail(catalog(), i.get('Track'), s, legacy_catalog()); man = is_manual(s, d)
             if man and A.queue in ('queued', 'running'):
                 raise SystemExit(f"refused: {A.step} is a manual step (a person does it; all client emails are sent by hand). The bot never queues or starts it.")
-            gated = needs_gate(s, d, man) and not s.get('Approved')
+            gi = gate_info(g, i, s, d, man, catalog()); gated = gi['gate'] and not s.get('Approved')
             if gated and (A.status == 'done' or A.queue == 'completed'):
-                raise SystemExit(f"refused: {A.step} is approval-gated and the approval is not ticked in the app. Set needs_input and ask; Allen's yes in chat is also required.")
+                why = 'it is a held step (purchase / recurring invoicing / report recipients / contact creation)' if gi['hold'] else \
+                      (f"the requester ({gi['requester'] or 'unknown'}) is not covered by the auto-approval policy (@alphacis.com or guest)")
+                raise SystemExit(f"refused: {A.step} still needs the approval tick in the app because {why}. Set needs_input with what must be approved.")
+            if gi['gated'] and not gi['gate'] and not s.get('Approved') and (A.queue in ('running', 'completed') or A.status == 'done') and 'auto-policy: no approval needed' not in (s.get('Notes') or ''):
+                msg = f"auto-policy: no approval needed for {A.step}; requester {gi['auto_policy']}. Duplicate checks and the other safety rules still apply."
+                f['Notes'] = ((s.get('Notes') or '') + '\n' + f'[{now()} {WHO}] {msg}').strip(); f['_policy_event'] = msg
             if A.status: f.update(Status=A.status, StatusBy=WHO, StatusAtIso=now())
             if A.queue: f['BotQueue'] = '' if A.queue == 'none' else A.queue
             if res is not None: f['BotResult'] = res[:60000]
-            g.update('steps', s, f); return f
+            pe = f.pop('_policy_event', None)
+            g.update('steps', s, f); f['_policy_event'] = pe; return f
         f = with_retry(go)
+        if f.get('_policy_event'): event(g, A.instance, A.step, f['_policy_event'])
         event(g, A.instance, A.step, ', '.join(x for x in (f"status → {A.status}" if A.status else '', f"bot {A.queue}" if A.queue else '', 'result updated' if res is not None else '') if x))
-        out = {'ok': True, 'set': {k: v for k, v in f.items() if k != 'BotResult'}}
+        out = {'ok': True, 'set': {k: v for k, v in f.items() if k not in ('BotResult', 'Notes', '_policy_event')}}
     elif A.cmd == 'note':
         stamp = f"[{now()} {WHO}] {A.text}"
 
@@ -451,6 +511,8 @@ def main():
             else:
                 s = step(g, A.instance, A.step); g.update('steps', s, {'Notes': ((s.get('Notes') or '') + '\n' + stamp).strip(), 'UpdatedByName': WHO, 'UpdatedAtIso': now()})
         with_retry(go); event(g, A.instance, '' if A.step == '-' else A.step, 'notes updated'); out = {'ok': True}
+    elif A.cmd == 'policy-check':
+        out = dict(policy(A.email, g), email=A.email)
     elif A.cmd == 'process-customer-requests':
         out = process_customer_requests(g, dry_run=A.dry_run, max_creates=A.max)
     elif A.cmd == 'archive':

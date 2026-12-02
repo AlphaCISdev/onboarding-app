@@ -2,11 +2,15 @@
 """atera_write - guarded Atera API writes for the onboarding bot: create/update customer and contact. NEVER deletes.
 
 DEFAULT IS A DRY RUN: it prints the exact request (method, URL, body) and the checks it ran, and sends nothing.
+APPROVAL POLICY (NB-7, Allen's decision): no approval is needed when the requester is on @alphacis.com or is a guest of the tenant.
 A real write needs ALL of:
   --execute                          explicitly leave dry-run
-  --approved-by NAME                 who said yes in chat for this exact change (recorded in the local audit log)
-  --instance ID --step STEP_ID       the onboarding step (nc-1.3 for customers, nc-1.3 or ne-2 for contacts) whose
-                                     'Approved' tick is set in the app; read from SharePoint through botctl (read-only here)
+  --instance ID --step STEP_ID       the onboarding step (nc-1.3 for customers, nc-1.3 or ne-2 for contacts). Approval is then ONE of:
+                                       * auto-policy (customer writes only): the step's requester (the e-mail of whoever queued it, else the instance
+                                         creator; read through botctl) is on @alphacis.com or is a guest. --approved-by is then optional and defaults
+                                         to the requester. The audit log records approved_by, approval_source=auto-policy, requester and the reason.
+                                       * the 'Approved' tick on the step in the app (any other requester, and ALL contact writes: creating a contact can
+                                         trigger Atera's own e-mail to that person, so contacts are never auto-approved). Needs --approved-by NAME.
   --chat-approval ID                 Allen's chat go-ahead (e.g. t45u). With --execute and --approved-by, this stands in for
                                      the SharePoint tick ONLY for customer-create when no onboarding instance exists yet.
                                      Recorded in the audit log. The duplicate guard still applies.
@@ -14,7 +18,7 @@ A real write needs ALL of:
                                      AteraCustomerId is still 'pending_atera', not archived, with the same name). With --execute and
                                      --approved-by (the submitter's e-mail), this stands in for the SharePoint tick ONLY for
                                      customer-create. Used by botctl process-customer-requests. Recorded in the audit log.
-  and the duplicate guard must pass (customer name/domain, contact e-mail), and the name must match the onboarding's customer
+  and the duplicate guard must pass (this is NEVER relaxed by the policy) (customer name/domain, contact e-mail), and the name must match the onboarding's customer
   when an instance is provided.
 
 Fields: only non-sensitive ones exist. There is deliberately NO flag for address, city, state, ZIP, country, phone, fax, mobile,
@@ -95,7 +99,7 @@ def dup_customers(name, domain, customers):
 
 
 def approval_check(kind, instance, step_id, customer_name=None, customer_id=None):
-    """Read-only: the step's Approved tick in SharePoint (via botctl) and that this write belongs to that onboarding."""
+    """Read-only: the auto-approval policy for the step's requester, or the step's Approved tick in SharePoint (via botctl), and that this write belongs to that onboarding."""
     res = {'checked': False, 'ok': False, 'problems': []}
     if not (instance and step_id):
         res['problems'].append('no --instance/--step given: approval cannot be verified'); return res
@@ -108,7 +112,11 @@ def approval_check(kind, instance, step_id, customer_name=None, customer_id=None
         res['problems'].append(f'could not read the onboarding from SharePoint: {e}'); return res
     res['checked'] = True
     res.update(instance_name=i.get('Title'), step=step_id, approved=bool(s.get('Approved')), approved_by_in_app=s.get('ApprovedBy') or '', status=s.get('Status'))
-    if not s.get('Approved'): res['problems'].append('approval is NOT ticked on this step in the app')
+    req = botctl.requester(i, s); pol = botctl.policy(req, g)
+    tick = bool(s.get('Approved')); auto = pol['ok'] and kind == 'customer'
+    res.update(requester=req, policy=pol, source='tick' if tick else ('auto-policy' if auto else None))
+    if not tick and not auto:
+        res['problems'].append('approval is NOT ticked on this step in the app' + (f' and the requester is not covered by the auto-approval policy ({pol["why"]})' if kind == 'customer' else ' (contacts are never auto-approved)'))
     if s.get('Status') == 'done': res['problems'].append('step is already done')
     if kind == 'customer' and customer_name is not None:
         a, b = norm(i.get('Title')), norm(customer_name)
@@ -190,7 +198,6 @@ def main(argv=None):
     kind, method, path, body = build(A)
     out = {'mode': 'EXECUTE' if A.execute else 'DRY RUN (nothing sent)', 'request': {'method': method, 'url': base_url() + path, 'body': body}, 'checks': {}}
     problems = []
-    if A.execute and not (A.approved_by or '').strip(): problems.append('--approved-by NAME is required with --execute')
     if A.execute and A.no_lookup: problems.append('--no-lookup is dry-run only')
     chat = (getattr(A, 'chat_approval', None) or '').strip()
     if chat:
@@ -239,8 +246,12 @@ def main(argv=None):
                               customer_id=A.customer_id if A.cmd == 'customer-update' else (A.customer_id if A.cmd == 'contact-create' else None))
     out['checks']['approval'] = appr
     if A.execute and not appr['ok']: problems += ['approval check failed: ' + p for p in appr['problems']]
+    approver = (A.approved_by or '').strip() or (appr.get('requester') if appr.get('source') == 'auto-policy' else '')
+    if A.execute and not approver: problems.append('--approved-by NAME is required with --execute (it defaults to the requester only under the auto-approval policy)')
     out['problems'] = problems
-    audit_base = {'cmd': A.cmd, 'instance': A.instance, 'step': A.step, 'approved_by': A.approved_by, 'chat_approval': chat or None, 'tool_request': tool or None}
+    audit_base = {'cmd': A.cmd, 'instance': A.instance, 'step': A.step, 'approved_by': approver or A.approved_by, 'chat_approval': chat or None, 'tool_request': tool or None,
+                  'approval_source': appr.get('source') or ('chat' if chat else 'tool-request' if tool else None), 'auto_policy': appr.get('source') == 'auto-policy',
+                  'requester': appr.get('requester'), 'policy': (appr.get('policy') or {}).get('why')}
     if A.execute and problems:
         out['result'] = 'REFUSED: nothing sent'; audit(dict(audit_base, result='refused', problems=problems))
         print(json.dumps(out, indent=1, default=str)); return 2

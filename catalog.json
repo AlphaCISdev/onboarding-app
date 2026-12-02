@@ -3,14 +3,14 @@
  "tracks": {
   "new-client": {
    "title": "New Client (MSP)",
-   "desc": "New Client onboarding in 24 steps and 6 phases. Team sends the client emails by hand (Grokbot never emails); Grokbot does the system work after that, with approval gates where the hard rules require them. Replaces the 39-step template: old step ids are kept in merged_from, and catalog-legacy.json holds the old definitions for existing onboardings.",
+   "desc": "New Client onboarding in 24 steps and 6 phases. Team sends the client emails by hand (Grokbot never emails); Grokbot does the system work after that, with no approval needed for @alphacis.com or guest requesters (held: purchases, recurring invoicing, report recipients). Replaces the 39-step template: old step ids are kept in merged_from, and catalog-legacy.json holds the old definitions for existing onboardings.",
    "section_notes": {
     "Client communication (manual: Team sends, Grokbot never emails)": "Team sends these emails by hand from their own mailbox. Grokbot never drafts, queues or sends email. Use Copy text or Open in mail app on each step.",
-    "Accounts & tenants": "Grokbot starts here, after the manual emails are ticked. Anything that creates or edits a customer waits for the approval tick plus Allen's yes in chat.",
-    "Billing setup": "Dual approval: the tick on the step plus Allen's yes in chat. Grokbot saves invoices as drafts and never sends them.",
-    "Deployment & assessment": "Agents are installed by the client or a tech. Grokbot confirms, inventories and documents. Cynet push and Network Discovery install need your confirmation first.",
+    "Accounts & tenants": "Grokbot starts here, after the manual emails are ticked. Customer and Cynet steps need no approval when the requester is on @alphacis.com or a guest; duplicates always stop the write.",
+    "Billing setup": "Grokbot saves invoices as drafts and never sends them. The draft needs no approval for @alphacis.com or guest requesters; recurring invoicing is held (the tick) because it charges and auto-sends.",
+    "Deployment & assessment": "Agents are installed by the client or a tech. Grokbot confirms, inventories and documents. The Cynet push and Network Discovery need no approval for @alphacis.com or guest requesters.",
     "Migration of services": "Mostly vendor and client actions. Each can be marked N/A.",
-    "Report configuration": "Recipients need approval before the schedules are saved."
+    "Report configuration": "Held: saving the schedules sends reports to the client contact, so the approval tick is still needed."
    },
    "steps": [
     {
@@ -123,7 +123,7 @@
      "approval": true,
      "method": [
       "Search QuickBooks for the exact customer name first. If it exists, use it and say so in the result; never create a duplicate.",
-      "Computer-use at qbo.intuit.com (user signs in once on the box; no QuickBooks connector is installed). Approval-gated write.",
+      "Computer-use at qbo.intuit.com (user signs in once on the box; no QuickBooks connector is installed). Auto-approved for @alphacis.com and guest requesters (any other requester needs the approval tick).",
       "Customers > New customer: display name, company, billing email, terms. The bot leaves address and phone fields for a human.",
       "Then match the QuickBooks customer in Atera (part of nc-1.3)."
      ],
@@ -132,14 +132,14 @@
       "terms"
      ],
      "done": "Customer exists in QuickBooks and is matched in Atera.",
-     "human": "Approve; sign in to QuickBooks on the box once; enter billing address/phone.",
+     "human": "Sign in to QuickBooks on the box once; enter billing address/phone.",
      "guide": [
       "QuickBooks > Sales > Customers > New customer.",
       "Enter name, company, billing email, terms, billing address.",
       "Save."
      ],
      "template_note": "Create NEW Customer\n Input all information for primary billing",
-     "gate_label": "Billing dual approval: tick here and Allen's yes in chat before Grokbot creates the QuickBooks customer.",
+     "gate_label": "Runs without approval when the requester is on @alphacis.com or is a guest. Any other requester must tick here first. Creates the QuickBooks customer only (no billing, no charge).",
      "depends": [
       "nc-1.1",
       "nc-1.2"
@@ -157,8 +157,8 @@
      "approval": true,
      "method": [
       "Search first with the Atera API key (read-only helper: atera_check.py) for an exact or close name match. If the customer exists, record its ID on the onboarding and audit what is missing instead of creating.",
-      "Creating or editing is approval-gated: only when Approved is ticked on this step AND Allen has said yes in chat for this specific change. Then Grokbot uses the Atera API (customers endpoint) to create or edit the customer. Rank, contract name, SLA, threshold profile, QuickBooks match and logo are set through the API where an endpoint exists, otherwise in the signed-in Atera browser session.",
-      "Before approval Grokbot only prepares the exact change and sets needs_input (\"approve: <change>\").",
+      "Creating or editing needs no approval when the requester is on @alphacis.com or is a guest (the Atera write helper checks this and records approved_by + auto-policy in its audit log); any other requester needs the Approved tick. The duplicate check by name/domain always runs first: a duplicate stops the write and the step becomes needs_input (needs_review). Grokbot uses the Atera API (customers endpoint) to create or edit the customer. Rank, contract name, SLA, threshold profile, QuickBooks match and logo are set through the API where an endpoint exists, otherwise in the signed-in Atera browser session.",
+      "Contacts are NOT covered by the auto-approval (creating one can trigger Atera's own e-mail to the contact): prepare the contact and set needs_input.",
       "Grokbot never types addresses, ZIP codes or phone numbers: a tech enters those.",
       "Record the Atera customer ID in the result."
      ],
@@ -169,7 +169,7 @@
       "threshold profile"
      ],
      "done": "Customer exists in Atera with rank, contract, SLA and threshold profile; tech has entered phone/address.",
-     "human": "Approve the create/edit; give rank + contract; tech types phone/address.",
+     "human": "Give rank + contract; tech types phone/address.",
      "guide": [
       "Atera > Customers > + New customer.",
       "Page 1: client name (tech enters phone + address); select Rank: GOLD (> $1,000/mo unlimited), SILVER (< $1,000/mo unlimited) or NONE (billed per ticket).",
@@ -180,7 +180,7 @@
       "Upload the client logo on the profile if available."
      ],
      "template_note": "1. Create new Customer >\nPAGE 1: Input clients name, phone number and address\nSELECT RANK:\no GOLD - Customers paying over $1,000 / month with full MSP Unlimited Support\no SILVER - Customers paying less than $1,000/month with full MSP Unlimited Support\no NONE - Customers who are an MSP client or not, but those who get billed for every ticket\n\nPAGE 2: Change Contract Name to MSP [Monitoring Only] [Unlimited][Security + Unlimited]\n Take this information from the contract.\nPAGE 3: Select Default SLA & Default Profile for Threshold\nPAGE 4: Skip & Create\n\n1. Match QuickBooks to the client and click Save.\n2. Add Image of the client logo to their profile in Atera if possible\n\nCreate Device Install Link and paste it here: [URL]",
-     "gate_label": "Atera create/edit approval: tick here AND Allen's yes in chat for this exact change. Grokbot changes nothing in Atera until both.",
+     "gate_label": "Runs without approval when the requester is on @alphacis.com or is a guest. Any other requester must tick here first. The duplicate check (name, domain, e-mail) always runs, and a duplicate stops the write (needs_review).",
      "depends": [
       "nc-2.1"
      ],
@@ -229,18 +229,18 @@
       "Works in the signed-in Cynet console session on the box (browser).",
       "Look up the official customer name in Atera (the onboarding's Atera customer ID from nc-1.3). The Cynet site/group name must be identical to that Atera customer name. Never invent, shorten or otherwise change it.",
       "Search Cynet for an existing site/group with that exact name first. Never create a duplicate.",
-      "Set needs_input with that exact Atera name (\"approve: create Cynet site named <Atera customer name>\"). Create the site only after Approved is ticked and Allen has said yes in chat for that exact name.",
+      "Write that exact Atera name in the result, then create the site with exactly that name. If the name cannot be read from Atera, or a Cynet site already has it, stop with needs_input. No approval is needed for @alphacis.com or guest requesters; any other requester needs the Approved tick.",
       "Store the site token in Atera (customer field \"Cynet Token\"), never in the app, notes or chat."
      ],
      "inputs": [],
      "done": "Cynet site/group exists with a name identical to the Atera customer name.",
-     "human": "Allen confirms in chat that the Cynet site will use the exact Atera customer name. Sign in to Cynet on the box once (MFA) if needed.",
+     "human": "Sign in to Cynet on the box once (MFA) if needed.",
      "guide": [
       "Open https://app.atera.com/new/kb/article/158.",
       "Cynet console > Settings > Groups > Add group > client name > Save."
      ],
      "template_note": "Follow the steps in this KB to create a new Group (aka company) inside Cynet\nhttps://app.atera.com/new/kb/article/158",
-     "gate_label": "The Cynet site name must match the Atera customer name exactly. Tick here after writing that Atera name in this step's notes, and after Allen's yes in chat. Grokbot creates nothing until then, and never uses a different name.",
+     "gate_label": "Runs without approval when the requester is on @alphacis.com or is a guest. Any other requester must tick here first. The Cynet site name must still equal the Atera customer name exactly (Grokbot reads it from Atera).",
      "depends": [
       "nc-1.3"
      ],
@@ -281,7 +281,7 @@
      "tag": "BOT",
      "auto": "signin",
      "approval": true,
-     "gate_label": "Billing dual approval: tick here and Allen's yes in chat before Grokbot creates the draft. Grokbot never sends the invoice.",
+     "gate_label": "Runs without approval when the requester is on @alphacis.com or is a guest. Any other requester must tick here first. Saved as a draft only, never sent.",
      "depends": [
       "nc-2.1"
      ],
@@ -293,21 +293,21 @@
      "method": [
       "Pro-rate the monthly fee from the contract start date to the end of that month (fee x days remaining / days in month); add the onboarding fee from the contract. Inputs come from the onboarding notes; if a value is missing set needs_input and name it.",
       "[Invoice] Computer-use in QuickBooks: + New > Invoice with the pro-rated Managed IT Services line and the onboarding fee line. Use Save (draft) only; never Save and send.",
-      "Save the invoice as a DRAFT in QuickBooks. Grokbot never sends it: a person sends it after approval."
+      "Save the invoice as a DRAFT in QuickBooks. Grokbot never sends it: a person sends it."
      ],
      "inputs": [
       "monthly fee",
       "contract start date",
       "onboarding fee (service agreement)"
      ],
-     "done": "Draft first invoice saved in QuickBooks (pro-rated month + onboarding fee). A person sends it after approval.",
-     "human": "Approve the draft, then send it yourself.",
+     "done": "Draft first invoice saved in QuickBooks (pro-rated month + onboarding fee). A person sends it.",
+     "human": "Review the draft, then send it yourself.",
      "guide": [
       "[Pro-rate] Check the bot's calculation against the Service Agreement.",
       "[Onboarding fee] Confirm the fee matches the signed agreement.",
       "[Invoice] QuickBooks > + New > Invoice.",
       "[Invoice] Customer, lines: Managed IT Services (pro-rated) + Onboarding fee.",
-      "[Invoice] Review > Save (draft). Send it yourself only after approval."
+      "[Invoice] Review > Save (draft). Send it yourself."
      ],
      "template_note": "Reference the client's Service Agreement for monthly fees and onboarding",
      "section": "Billing setup",
@@ -323,14 +323,14 @@
      "auto": "signin",
      "approval": true,
      "method": [
-      "Computer-use in QuickBooks, approval-gated: Gear > Recurring transactions > New > Invoice; Product/Service \"Managed IT Services\" with the agreement description; Terms Net 10; Automatically send emails; start the 20th of the nearest month; repeat monthly every 1 month on day 20; Save template.",
-      "If backdating is needed, prepare a separate backdated invoice (approval-gated)."
+      "Computer-use in QuickBooks, HELD (not covered by auto-approval): needs the approval tick; Gear > Recurring transactions > New > Invoice; Product/Service \"Managed IT Services\" with the agreement description; Terms Net 10; Automatically send emails; start the 20th of the nearest month; repeat monthly every 1 month on day 20; Save template.",
+      "If backdating is needed, prepare a separate backdated invoice (also held)."
      ],
      "inputs": [
       "agreement line items"
      ],
      "done": "Recurring template saved.",
-     "human": "Approve the template (it auto-sends invoices).",
+     "human": "Approve the template (it auto-sends invoices to the client).",
      "guide": [
       "Gear > Recurring transactions > New > Invoice.",
       "Product/Service: Managed IT Services; description per agreement.",
@@ -339,12 +339,13 @@
       "Save template."
      ],
      "template_note": "Create REOCCURRING invoice for billing:\nIf the customer needs to be backdated send a separate bill calculating the backdated amount\n Click the Gear icon: > Recurring transactions > New > Invoice\n Enter Product/Service for every entry should be “Managed IT Services” and description matching that of what was signed on the agreement.\n Term: Net 10\n Click Automatically send emails\n Start Date should be the 20th of the nearest month\n Repeat Monthly Every 1 Month\n On Day 20th\n SAVE TEMPLATE",
-     "gate_label": "Billing dual approval: tick here and Allen's yes in chat. This template auto-sends invoices.",
+     "gate_label": "Held, not covered by auto-approval (it saves a template that charges and auto-sends invoices to the client). Tick here before Grokbot does this.",
      "depends": [
       "nc-2.1"
      ],
      "merged_from": [],
-     "sort": 9
+     "sort": 9,
+     "hold": "it saves a template that charges and auto-sends invoices to the client"
     },
     {
      "id": "nc-4.1",
@@ -425,13 +426,13 @@
      ],
      "inputs": [],
      "done": "Every agent shows Cynet installed.",
-     "human": null,
+     "human": "",
      "guide": [
       "Open https://app.atera.com/new/kb/article/148.",
       "Atera > IT Automation > deploy Cynet to the customer's devices."
      ],
      "template_note": "Follow this KB article to push Cynet through Atera: https://app.atera.com/new/kb/article/148",
-     "gate_label": "Allen confirmed the agent push: tick here and his yes in chat before Grokbot installs Cynet on any device.",
+     "gate_label": "Runs without approval when the requester is on @alphacis.com or is a guest. Any other requester must tick here first.",
      "depends": [
       "nc-4.2",
       "nc-3.1"
@@ -487,7 +488,7 @@
      "tag": "BOT",
      "auto": "browser",
      "approval": true,
-     "gate_label": "Confirm: OK to run read-only scripts on the agents and to install/enable the Network Discovery agent on one machine.",
+     "gate_label": "Runs without approval when the requester is on @alphacis.com or is a guest. Any other requester must tick here first. Read-only scripts and the Discovery agent on one machine.",
      "depends": [
       "nc-4.2"
      ],
@@ -502,7 +503,7 @@
       "laptop agents"
      ],
      "done": "Subnet, gateway, DNS, DHCP, public IP/ISP and speed recorded; Discovery results captured on this step; Wi-Fi findings recorded.",
-     "human": "Confirm the Discovery agent install.",
+     "human": "Check the Discovery results.",
      "guide": [
       "[Network basics] Atera > Devices > pick an online PC > Run script.",
       "[Network basics] Paste the network script, run, read output.",
@@ -514,7 +515,7 @@
      "method": [
       "[Network basics] Computer-use: Atera > IT Automation > run a read-only script on 1-2 online agents: ipconfig /all, route print, nslookup, public IP (Invoke-RestMethod ifconfig.me), tracert 8.8.8.8, speed test.",
       "[Network basics] Parse the output; result = subnet, gateway, DNS, DHCP server, public IP / ISP, speed.",
-      "[Network Discovery] Computer-use: Atera > Network Discovery > install/enable the discovery agent on an online Windows agent at the client and start a scan (configuring discovery on our own RMM is allowed; importing devices as Atera assets is approval-gated).",
+      "[Network Discovery] Computer-use: Atera > Network Discovery > install/enable the discovery agent on an online Windows agent at the client and start a scan (configuring discovery on our own RMM is allowed; importing devices as Atera assets follows the same auto-approval rule).",
       "[Network Discovery] Export/read the results: switches, firewall, APs, printers, phones, NAS (vendor from MAC).",
       "[Network Discovery] Result = device table; feeds nc-3.7 and nc-5.8.",
       "[Wi-Fi survey] Computer-use: Atera > IT Automation > run `netsh wlan show interfaces` and `netsh wlan show networks mode=bssid` on laptop agents.",
@@ -637,7 +638,7 @@
      "method": [
       "[Atera KB] Compile results of 4.2-4.10 from the app into a \"Client Overview\" document.",
       "[Atera KB] Computer-use: create the Atera KB article \"Client Overview\" for the customer (a KB write, not a customer/contact edit).",
-      "[Atera KB] Importing discovered devices as Atera Assets is approval-gated. Passwords go into Atera Passwords by a human only.",
+      "[Atera KB] Importing discovered devices as Atera Assets follows the same auto-approval rule. Passwords go into Atera Passwords by a human only.",
       "[Recommendations] Pure analysis: compile from every step result in this instance; write a prioritized concerns + recommendations summary to the bot result and data/files/<instance>/recommendations.md.",
       "[Network map] Build a draft network diagram on the box (Mermaid + .drawio) from nc-4.4/4.5/4.6 results and the intake answers: ISP/external info, firewall, switches, printers, phones, Wi-Fi.",
       "[Network map] Save to data/files/<instance>/network-map.*; a tech copies it into the SharePoint network-map template (no SharePoint write connector).",
@@ -708,7 +709,7 @@
      "auto": "signin",
      "approval": true,
      "method": [
-      "Follow Atera KB 73. Computer-use in the Sherweb portal to create the reseller-relationship / GDAP link and prepare the license order (approval-gated purchase). Draft the acceptance email to the client."
+      "Follow Atera KB 73. Computer-use in the Sherweb portal to create the reseller-relationship / GDAP link and prepare the license order (HELD: purchase, needs the approval tick). Draft the acceptance email to the client."
      ],
      "inputs": [],
      "done": "Licenses are on Sherweb.",
@@ -723,8 +724,9 @@
       "nc-4.access"
      ],
      "merged_from": [],
-     "gate_label": "Purchase approval: tick here and Allen's yes in chat before any Sherweb licence is ordered.",
-     "sort": 21
+     "gate_label": "Held, not covered by auto-approval (it orders a Microsoft license purchase through Sherweb). Tick here before Grokbot does this.",
+     "sort": 21,
+     "hold": "it orders a Microsoft license purchase through Sherweb"
     },
     {
      "id": "nc-5.voip",
@@ -768,7 +770,7 @@
      "tag": "BOT",
      "auto": "browser",
      "approval": true,
-     "gate_label": "Approve the report recipient (primary contact email) for both Atera and Cynet: tick here and Allen's yes in chat before any schedule is saved.",
+     "gate_label": "Held, not covered by auto-approval (the schedules send reports to the client contact by e-mail). Tick here before Grokbot does this.",
      "depends": [
       "nc-4.2",
       "nc-3.3"
@@ -778,9 +780,9 @@
       "nc-6.2"
      ],
      "method": [
-      "Computer-use: Atera > Reports > schedule the three reports monthly on the 1st for the customer. The recipient (primary contact/boss) is an outgoing-mail setting: the bot prepares it and the user ticks Approved before saving the schedule.",
-      "Computer-use in the Cynet console: schedule the standard executive/security reports for the client group (recipient approval-gated).",
-      "Prepare both schedules and set needs_input with the recipient; save only after approval."
+      "Computer-use: Atera > Reports > schedule the three reports monthly on the 1st for the customer. The recipient (primary contact/boss) is an outgoing-mail setting: HELD (not covered by auto-approval): the bot prepares it and the user ticks Approved before saving the schedule.",
+      "Computer-use in the Cynet console: schedule the standard executive/security reports for the client group (recipient held, needs the approval tick).",
+      "Prepare both schedules and set needs_input with the recipient; save only after the approval tick."
      ],
      "inputs": [
       "primary contact email"
@@ -795,7 +797,8 @@
      "template_note": "Configure the following Reports in Atera to go out automatically every 1st of the month to Primary contact/boss on-site\n System at a Glance\n Customer Health\n Agent Health",
      "section": "Report configuration",
      "group": null,
-     "sort": 23
+     "sort": 23,
+     "hold": "the schedules send reports to the client contact by e-mail"
     }
    ]
   },
@@ -833,7 +836,7 @@
      "auto": "browser",
      "approval": true,
      "method": [
-      "Approval-gated: after the user ticks Approved, computer-use in Atera > Customers > client > Contacts > + New: first/last name, email, job title. No phone numbers."
+      "HELD (not covered by auto-approval): after the user ticks Approved, computer-use in Atera > Customers > client > Contacts > + New: first/last name, email, job title. No phone numbers."
      ],
      "inputs": [
       "ne-1 details"
@@ -845,7 +848,9 @@
       "Name, email, title > Save."
      ],
      "sort": 1,
-     "template_note": ""
+     "template_note": "",
+     "hold": "creating a contact can trigger Atera's e-mail to that person",
+     "gate_label": "Held, not covered by auto-approval (creating a contact can trigger Atera's e-mail to that person). Tick here before Grokbot does this."
     },
     {
      "id": "ne-3",
@@ -857,20 +862,21 @@
      "approval": true,
      "method": [
       "Computer-use in admin.microsoft.com (GDAP or client admin; user signs in once on the box, MFA): Users > Add a user; display name, username, license from ne-1.",
-      "Approval-gated if a new license must be purchased. Temporary password is never stored; the bot sets \"require change at sign-in\" and the human delivers it."
+      "Never purchase a license here: if one is missing, stop with needs_input. Temporary password is never stored; the bot sets \"require change at sign-in\" and the human delivers it."
      ],
      "inputs": [
       "ne-1 details"
      ],
-     "done": "User exists and is licensed.",
-     "human": "Sign-in/MFA to the admin portal; approve license purchase; deliver temp password.",
+     "done": "User exists and is licensed (existing license).",
+     "human": "Sign-in/MFA to the admin portal; deliver temp password.",
      "guide": [
       "admin.microsoft.com > Users > Active users > Add a user.",
       "Name, username, domain > Next.",
       "Pick license > Next > Finish."
      ],
      "sort": 2,
-     "template_note": ""
+     "template_note": "",
+     "gate_label": "Runs without approval when the requester is on @alphacis.com or is a guest. Any other requester must tick here first. If a new license would have to be purchased, stop with needs_input: no purchase."
     },
     {
      "id": "ne-4",
@@ -1105,7 +1111,7 @@
      "auto": "signin",
      "approval": true,
      "method": [
-      "Computer-use in the vendor portal; purchases approval-gated."
+      "Computer-use in the vendor portal; purchases are HELD (need the approval tick)."
      ],
      "inputs": [],
      "done": "Licenses assigned.",
@@ -1114,7 +1120,9 @@
       "Vendor portal > buy/assign licenses."
      ],
      "sort": 3,
-     "template_note": ""
+     "template_note": "",
+     "hold": "it purchases licenses",
+     "gate_label": "Held, not covered by auto-approval (it purchases licenses). Tick here before Grokbot does this."
     },
     {
      "id": "sw-5",

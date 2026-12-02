@@ -10,7 +10,7 @@ const STATUSES = ['todo', 'in_progress', 'needs_input', 'done', 'skipped'];
 const QSTATES = ['queued', 'running', 'completed', 'failed'];
 const TAGS = ['BOT', 'BOT+CLIENT', 'CLIENT', 'MANUAL'];
 const BOT_TAGS = ['BOT', 'BOT+CLIENT'];
-const AUTO_TXT = {api: 'Grokbot via the Atera API key: reads freely, writes only after approval', browser: 'Grokbot in the signed-in box browser (Atera, Cynet)',
+const AUTO_TXT = {api: 'Grokbot via the Atera API key: reads freely, writes need no approval for @alphacis.com / guest requesters (duplicates always stop the write)', browser: 'Grokbot in the signed-in box browser (Atera, Cynet)',
   signin: 'Grokbot in a vendor portal; needs a signed-in session on the box (one-time MFA by a person)', human: 'a person does this; Grokbot never queues it',
   now: 'Grokbot on the box (research, files)', token: 'Grokbot via the Atera API key (falls back to the browser)'};
 
@@ -354,6 +354,19 @@ function catStep(track, id) { const t = S.catalog.tracks[track]; return t ? t.st
 function legStep(track, id) { const t = S.legacy && S.legacy.tracks && S.legacy.tracks[track]; return t ? t.steps.find(s => s.id === id) : null; }
 function defOf(inst, s) { return s.custom ? null : (catStep(inst.track, s.id) || legStep(inst.track, s.id)); }
 
+// Approval policy (NB-7): a requester on @alphacis.com or a guest in the tenant needs no approval. Anyone else keeps the old tick.
+// Steps marked `hold` in the catalog (purchases, recurring invoicing, report recipients, contact creation) always keep the tick.
+// the bot scripts re-check the same policy from the requester's e-mail; this client check only decides what the page shows.
+const POLICY_DOMAINS = (CFG.policyDomains || ['alphacis.com']).map(x => String(x).toLowerCase());
+function requesterPolicy(email, acct) {
+  const e = String(email || '').toLowerCase(), dom = e.split('@').pop();
+  if (e.includes('#ext#')) return {ok: true, why: 'guest account'};
+  if (e && POLICY_DOMAINS.includes(dom)) return {ok: true, why: '@' + dom};
+  const claims = (acct && acct.idTokenClaims) || {}, home = acct && String(acct.homeAccountId || '').split('.').pop();
+  if (acct && (claims.acct === 1 || (home && acct.tenantId && home.toLowerCase() !== String(acct.tenantId).toLowerCase()))) return {ok: true, why: 'guest account'};
+  return {ok: false, why: ''};
+}
+const policyNow = () => requesterPolicy(S.email, MOCK ? null : Auth.account);
 function stepView(inst, s) {   // merge shared state with the static guide content
   const d = defOf(inst, s);
   const c = (s.custom ? s.detail : d) || s.detail || {};
@@ -363,8 +376,14 @@ function stepView(inst, s) {   // merge shared state with the static guide conte
   v.manual = v.manualOnly || !BOT_TAGS.includes(v.tag);
   v.bot = !v.manual;
   v.withClient = !!(d && d.with_client) || v.tag === 'BOT+CLIENT';
-  v.gate = v.bot && !!(s.approvalRequired || (d && d.approval));      // the catalog adds gates the old rows never had
-  v.gateLabel = (d && d.gate_label) || 'I approve Grokbot to make this change. Allen\'s yes in chat is also required.';
+  v.gated = v.bot && !!(s.approvalRequired || (d && d.approval));      // the catalog adds gates the old rows never had
+  v.hold = v.gated && !!(d && (d.hold || (d.merged_into && (catStep(inst.track, d.merged_into) || {}).hold)));
+  const pol = policyNow();
+  v.autoOk = v.gated && !v.hold && pol.ok;                              // no approval needed for this requester
+  v.autoWhy = pol.why;
+  v.gate = v.gated && !v.autoOk;                                        // the tick is only shown / required when the policy does not cover it
+  v.gateLabel = v.hold ? ((d && d.gate_label) || 'Held: not covered by auto-approval. Tick here before Grokbot does this.')
+    : 'Your account is not on @alphacis.com and is not a guest, so this change needs an approval tick before Grokbot makes it.';
   v.def = d;
   return v;
 }
@@ -452,7 +471,7 @@ function renderHome() {
         <td><div class="row">${bar(P.percent)}<span class="small muted">${P.percent}%</span></div></td>
         <td class="hide-sm small">${next ? `${ownerPills(next)} ${esc(next.title)}` : (st.length ? '-' : '<span class="muted">Onboarding not started</span>')}</td></tr>`;
     }).join('')}</tbody></table>` : '<div class="empty muted">No customers yet. Click “New customer” to start.</div>'}</div>
-    <p class="note legend">Owner tags: <span class="pill owner-team">Team</span> a person does it (all client emails are sent by hand) · <span class="pill owner-bot">Grokbot</span> the bot does it, after any approval gate · <span class="pill owner-client">+ client</span> the client has to act too.</p>`;
+    <p class="note legend">Owner tags: <span class="pill owner-team">Team</span> a person does it (all client emails are sent by hand) · <span class="pill owner-bot">Grokbot</span> the bot does it, (held steps wait for the approval tick) · <span class="pill owner-client">+ client</span> the client has to act too.</p>`;
   wire();
 }
 
@@ -524,8 +543,9 @@ function stepHtml(I, v) {
   }
   const gate = v.gate ? (closed
     ? (v.approved ? `<div class="meta" style="margin-top:4px">Approved by ${esc(v.approvedBy || '')}</div>` : '')
-    : `<div class="gate"><label><input type="checkbox" data-appr="${esc(k)}" ${v.approved ? 'checked' : ''}><span><b>Approval gate.</b> ${esc(v.gateLabel)}</span></label>
-      <div class="small ${v.approved ? 'gate-ok' : 'muted'}">${v.approved ? `Ticked by ${esc(v.approvedBy || '')}. Grokbot still needs Allen's yes in chat for this exact change.` : 'Grokbot prepares the change and stops (needs input) until this is ticked and Allen says yes in chat.'}</div></div>`) : '';
+    : `<div class="gate"><label><input type="checkbox" data-appr="${esc(k)}" ${v.approved ? 'checked' : ''}><span><b>${v.hold ? 'Held.' : 'Approval needed.'}</b> ${esc(v.gateLabel)}</span></label>
+      <div class="small ${v.approved ? 'gate-ok' : 'muted'}">${v.approved ? `Ticked by ${esc(v.approvedBy || '')}. Grokbot can do this now.` : 'Grokbot prepares the change and stops (needs input) until this is ticked.'}</div></div>`)
+    : (v.autoOk && !closed ? `<div class="meta auto-ok" style="margin-top:4px">No approval needed (${esc(v.autoWhy)} requester). Duplicate checks still stop the change.</div>` : '');
   const staleQ = v.manual && v.botQueue === 'queued' ? `<div class="small warn-line" style="color:var(--warn)">An old queue request is still on this step. Grokbot skips it (this one is manual). Click Unqueue.</div>` : '';
   return `<div class="step ${v.manual ? 'manual' : 'bot'} ${v.state === 'blocked' ? 'blocked' : ''}" data-step="${esc(k)}">
     <div class="step-head">
@@ -574,7 +594,7 @@ async function patchStep(k, patch, what) {
 }
 const setStatus = (k, st) => act(async () => {
   const I = curInst(), s = findStep(k), v = s && stepView(I, s);
-  if (v && st === 'done' && v.gate && !s.approved) throw new Error('Tick the approval gate first (and get Allen\'s yes in chat) before marking this done.');
+  if (v && st === 'done' && v.gate && !s.approved) throw new Error(v.hold ? 'This step is held: tick the approval first before marking it done.' : 'Your account is not on @alphacis.com or a guest, so tick the approval first before marking this done.');
   await patchStep(k, {status: st, statusBy: S.who, statusAt: nowIso()}, 'status → ' + st);
 });
 async function queueSteps(list) {
@@ -582,7 +602,9 @@ async function queueSteps(list) {
   for (const s of list) {
     const row = findStep(s.id); if (!row) continue;
     if (stepView(I, row).manual) continue;           // manual steps (all client emails) can never be queued for Grokbot
-    await patchStep(s.id, {botQueue: 'queued'}, 'queued for Grokbot');
+    const v = stepView(I, row), p = policyNow();
+    // the requester's e-mail is kept in ApprovedBy of the step (it is NOT an approval): botctl re-checks the policy from it
+    await patchStep(s.id, Object.assign({botQueue: 'queued'}, v.gated && S.email && !row.approved ? {approvedBy: S.email} : {}), 'queued for Grokbot' + (v.autoOk ? ` (no approval needed: ${p.why} requester)` : ''));
   }
 }
 async function patchInst(patch, what) {
@@ -725,7 +747,7 @@ async function boot() {
   wireAdmin();
   if (MOCK) {
     $('#mode').textContent = 'TEST MODE · in memory · nothing is saved'; $('#mode').classList.remove('hide');
-    S.store = new MockStore(); S.who = 'Test User'; S.email = 'test.user@example.com'; $('#user').textContent = S.who;
+    S.store = new MockStore(); S.who = 'Test User'; S.email = new URLSearchParams(location.search).get('as') || 'test.user@alphacis.com'; $('#user').textContent = S.who;
     return startApp();
   }
   if (!configured()) return notConfigured();
