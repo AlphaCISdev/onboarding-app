@@ -318,7 +318,7 @@ function tokenFromTenant(res) {
 }
 
 // ---------- app state ----------
-const S = {open: {}, draft: null, store: null, catalog: null, who: 'unknown', instances: [], steps: [], events: [], cur: null, tog: new Map(), showArch: false, legacy: null, timer: null, busy: false};
+const S = {open: {}, draft: null, store: null, catalog: null, who: 'unknown', instances: [], steps: [], events: [], cur: null, tog: new Map(), showArch: false, legacy: null, timer: null, presenceTimer: null, refreshing: null, busy: false};
 
 function configured() {
   const bad = v => !v || /YOUR_/.test(v);
@@ -331,8 +331,32 @@ function setSync(t) { $('#sync').textContent = t; }
 
 
 const NOTE_HEAD = /\[(\d{4}-\d{2}-\d{2}T[^\]]*?Z) ([^\]]+)\] ?/g;
+const PRESENCE_LINE = /^Guide presence:\s*viewed=\S+(?:\s+refresh=\S+)?\s*$/gmi;
+function stripPresence(raw) {
+  return String(raw || '').replace(PRESENCE_LINE, '').replace(/\n{3,}/g, '\n\n').replace(/^\n+|\n+$/g, '');
+}
+function presenceOf(notes) {
+  const re = /^Guide presence:\s*viewed=(\S+)(?:\s+refresh=(\S+))?\s*$/gmi;
+  let m, last = null;
+  while ((m = re.exec(String(notes || '')))) last = m;
+  const refresh = last && last[2] && !/^(none|-)?$/i.test(last[2]) ? last[2] : '';
+  return {viewed: last ? last[1] : '', refresh};
+}
+function writePresenceLine(notes, viewed, refresh) {
+  const cur = presenceOf(notes);
+  const v = viewed || cur.viewed;
+  const r = refresh === undefined || refresh === null ? cur.refresh : refresh;
+  if (!v) return notes || '';
+  const line = 'Guide presence: viewed=' + v + (r ? ' refresh=' + r : '');
+  const raw = String(notes || '');
+  if (PRESENCE_LINE.test(raw)) {
+    PRESENCE_LINE.lastIndex = 0;
+    return raw.replace(/^Guide presence:\s*viewed=\S+(?:\s+refresh=\S+)?\s*$/gmi, line);
+  }
+  return raw.replace(/\s+$/, '') + (raw.trim() ? '\n' : '') + line;
+}
 function parseNotes(raw) {
-  const s = String(raw || '');
+  const s = stripPresence(raw);
   if (!s.trim()) return [];
   const ms = [...s.matchAll(NOTE_HEAD)];
   if (!ms.length) return [{who: '', ts: '', text: s.replace(/\s+$/, '')}];
@@ -834,6 +858,16 @@ function ynPill(v) {
   if (v === false) return '<span class="pill">No</span>';
   return '<span class="mute">—</span>';
 }
+function latestCheckedAt(M) {
+  let best = '';
+  if (!M || !M.steps) return best;
+  for (const sid of Object.keys(AGENT_PARTIAL_IDS)) {
+    const got = machinesFrom(M.steps.find(x => x.id === sid) || {});
+    const ts = got && got.checked_at;
+    if (ts && (!best || String(ts) > String(best))) best = ts;
+  }
+  return best;
+}
 function machinesHtml(M, v) {
   const got = instMachines(M, v);
   const list = (got && got.machines) || [];
@@ -854,10 +888,13 @@ function machinesHtml(M, v) {
   if (missC) bits.push(missC + ' missing Cynet');
   if (missA) bits.push(missA + ' missing Atera');
   const when = got && got.checked_at ? `<span class="when">Checked ${esc(fmtSeen(got.checked_at))}</span>` : '';
-  const head = (bits.length || when) ? `<div class="mach-sum">${esc(bits.join(' · '))}${when ? (bits.length ? ' · ' : '') + when : ''}</div>` : '';
+  const canRefresh = v && AGENT_PARTIAL_IDS[v.id];
+  const checking = !!(canRefresh && S.refreshing && M && M.I && S.refreshing.id === M.I.id);
+  const btn = canRefresh ? `<button type="button" class="small" data-mrefresh="${esc(v.id)}"${checking ? ' disabled' : ''}>${checking ? 'Checking…' : 'Refresh'}</button>` : '';
+  const head = (bits.length || when || btn) ? `<div class="mach-head">${(bits.length || when) ? `<div class="mach-sum">${esc(bits.join(' · '))}${when ? (bits.length ? ' · ' : '') + when : ''}</div>` : '<div class="mach-sum"></div>'}${btn}</div>` : '';
   if (!list.length) {
-    if (!den && aN == null && cN == null) return '';
-    return `${head}<div class="kv"><div><span>Expected machines</span>${esc(den || '-')}</div>${aN != null ? `<div><span>Atera</span>${esc(aN + '/' + (den || ''))}</div>` : ''}${cN != null ? `<div><span>Cynet</span>${esc(cN + '/' + (den || ''))}</div>` : ''}</div>`;
+    if (!den && aN == null && cN == null) return canRefresh ? `<div class="mach">${head}</div>` : '';
+    return `<div class="mach">${head}<div class="kv"><div><span>Expected machines</span>${esc(den || '-')}</div>${aN != null ? `<div><span>Atera</span>${esc(aN + '/' + (den || ''))}</div>` : ''}${cN != null ? `<div><span>Cynet</span>${esc(cN + '/' + (den || ''))}</div>` : ''}</div></div>`;
   }
   const rows = list.map(m => {
     const flag = m.missing === 'cynet' ? 'missing Cynet' : (m.missing === 'atera' ? 'missing Atera' : '');
@@ -1162,6 +1199,120 @@ function pageHtml(M) {
   <div class="acts" style="margin-top:16px"><button class="small" data-arch="1">${I.archived ? 'Unarchive client' : 'Archive client'}</button><span class="sm mute">Created by ${esc(I.createdBy || '')} ${fmt(I.createdAt)} · last change ${esc(I.updatedBy || '')} ${fmt(I.updatedAt)}</span></div>`;
 }
 
+// ---------- guide presence (heartbeat + Refresh; one replaceable Notes line, no event log) ----------
+function guideOpenAndVisible() {
+  return !!(S.store && S.cur && curInst() && document.visibilityState === 'visible' && !document.hidden);
+}
+async function syncInstFromStore(I) {
+  if (!I || !S.store) return I;
+  try {
+    if (S.store.db && S.store.db.instances) {
+      const raw = S.store.db.instances.find(x => x.itemId === I.itemId || x.id === I.id);
+      if (raw) {
+        if (raw.etag) I.etag = raw.etag;
+        if (raw.notes != null) I.notes = raw.notes;
+      }
+      return I;
+    }
+    const got = await S.store.req('GET', S.store.lp('instances') + `/items/${I.itemId}?$select=id,eTag&$expand=fields`);
+    if (got && got.eTag) I.etag = got.eTag;
+    const mapped = got && fromItem('instances', got);
+    if (mapped && mapped.notes != null) I.notes = mapped.notes;
+  } catch (e) { /* keep the local copy */ }
+  return I;
+}
+async function writeGuidePresence(opts) {
+  const wantRefresh = !!(opts && opts.refresh);
+  if (!S.store || !S.cur) return false;
+  if (!wantRefresh && !guideOpenAndVisible()) return false;
+  let I = curInst();
+  if (!I) return false;
+  const viewed = nowIso();
+  const refreshAt = wantRefresh ? viewed : undefined;
+  const attempt = async () => {
+    I = curInst();
+    if (!I) return false;
+    const notes = writePresenceLine(I.notes, viewed, refreshAt);
+    await S.store.update('instances', I, {notes, updatedBy: S.who, updatedAt: viewed});
+    I.notes = notes;
+    I.updatedBy = S.who;
+    I.updatedAt = viewed;
+    await syncInstFromStore(I);
+    return true;
+  };
+  try { return await attempt(); }
+  catch (e) {
+    if (!(e instanceof ConflictError)) { console.warn('presence write failed', e); return false; }
+    try {
+      const d = await S.store.load(S.cur);
+      S.instances = d.instances; S.steps = d.steps; S.events = d.events;
+      return await attempt();
+    } catch (e2) { console.warn('presence write failed', e2); return false; }
+  }
+}
+function tickPresence() {
+  if (S._presenceWriting) return;
+  if (!guideOpenAndVisible()) return;
+  S._presenceWriting = true;
+  writeGuidePresence({}).finally(() => { S._presenceWriting = false; });
+}
+function startPresenceHeartbeat() {
+  clearInterval(S.presenceTimer);
+  document.removeEventListener('visibilitychange', onPresenceVisibility);
+  document.addEventListener('visibilitychange', onPresenceVisibility);
+  S.presenceTimer = setInterval(tickPresence, 60000);
+  tickPresence();
+}
+function onPresenceVisibility() {
+  if (document.visibilityState === 'visible') tickPresence();
+}
+function stopRefreshWait(ok) {
+  if (S.refreshPoll) { clearInterval(S.refreshPoll); S.refreshPoll = null; }
+  S.refreshing = null;
+  if (ok === false) toast('Still waiting for a machine check. Try Refresh again in a moment.');
+  render();
+}
+function checkRefreshDone() {
+  if (!S.refreshing) return true;
+  const I = curInst();
+  if (!I || I.id !== S.refreshing.id) { stopRefreshWait(); return true; }
+  const M = model(I);
+  const ts = latestCheckedAt(M);
+  if (ts && (!S.refreshing.checkedAt || String(ts) > String(S.refreshing.checkedAt))) {
+    stopRefreshWait();
+    return true;
+  }
+  if (Date.now() - S.refreshing.since > 120000) { stopRefreshWait(false); return true; }
+  return false;
+}
+function mockBumpCheckedAt() {
+  const I = curInst();
+  if (!I || !S.store || !S.store.db) return;
+  const ts = nowIso();
+  for (const sid of Object.keys(AGENT_PARTIAL_IDS)) {
+    const s = S.store.db.steps.find(x => x.instanceId === I.id && x.id === sid);
+    if (!s) continue;
+    s.detail = Object.assign({}, detailObj(s), {checked_at: ts});
+    s.updatedAt = ts;
+    s.updatedBy = 'Grokbot';
+  }
+}
+async function requestMachineRefresh() {
+  const I = curInst();
+  if (!I) return;
+  const M = model(I);
+  S.refreshing = {id: I.id, since: Date.now(), checkedAt: latestCheckedAt(M)};
+  render();
+  const ok = await writeGuidePresence({refresh: true});
+  if (!ok) { stopRefreshWait(false); return; }
+  if (S.refreshPoll) clearInterval(S.refreshPoll);
+  if (MOCK) setTimeout(() => { mockBumpCheckedAt(); refresh(true).then(() => checkRefreshDone()); }, 800);
+  S.refreshPoll = setInterval(async () => {
+    try { await refresh(true); } catch (e) { console.warn('refresh poll failed', e); }
+    checkRefreshDone();
+  }, 10000);
+}
+
 // ---------- mutations (same writes as v2) ----------
 async function act(fn) {
   S.busy = true;
@@ -1291,6 +1442,7 @@ function wireEvents() {
       if (d.q === 'stage') { const st = M.stages.find(s => s.id === d.stage); list = list.filter(s => st && st.steps.includes(s)); }
       act(async () => { await queueSteps(list); toast(`Queued ${list.length} step${list.length === 1 ? '' : 's'} for Grokbot`); }); return;
     }
+    if (d.mrefresh) { e.preventDefault(); requestMachineRefresh(); return; }
     if (d.arch) { act(() => patchInst({archived: !I.archived}, I.archived ? 'unarchived' : 'archived')); return; }
     if (d.start) { act(async () => { await addSteps(I.id, I.track); await logEvent(I.id, '', 'started the onboarding'); }); return; }
     if (d.retry) { act(() => patchInst({atera: AT_PENDING}, 'Atera request retried')); return; }
@@ -1487,6 +1639,7 @@ async function startApp() {
   await refresh(true);
   clearInterval(S.timer);
   S.timer = setInterval(refresh, Math.max(30, Math.min(60, CFG.refreshSeconds || 45)) * 1000);
+  startPresenceHeartbeat();
 }
 function wireAdmin() {
   $('#createlists').onclick = async () => {
@@ -1499,9 +1652,9 @@ function wireAdmin() {
   };
 }
 async function boot() {
-  try { S.catalog = await (await fetch('catalog.json?v=20261203t', {cache: 'no-store'})).json(); }
+  try { S.catalog = await (await fetch('catalog.json?v=20261203u', {cache: 'no-store'})).json(); }
   catch (e) { screen('<h2>Could not load catalog.json</h2><p>' + esc(e.message) + '</p>'); return; }
-  try { const r = await fetch('catalog-legacy.json?v=20261203t', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
+  try { const r = await fetch('catalog-legacy.json?v=20261203u', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
   wireAdmin(); wireEvents();
   if (MOCK) {
     $('#mode').textContent = 'TEST MODE · in memory · nothing is saved'; $('#mode').classList.remove('hide');
@@ -1552,5 +1705,5 @@ async function boot() {
   }
   return startApp();
 }
-window.addEventListener('hashchange', () => { if (S.store) { S.events = []; refresh(true); } });
+window.addEventListener('hashchange', () => { if (S.store) { S.events = []; refresh(true); tickPresence(); } });
 boot();

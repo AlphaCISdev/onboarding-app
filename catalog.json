@@ -535,9 +535,9 @@
      "method": [
       "python3 bot/botctl.py agent-rollout <instance> --step nc-4.2 --write-detail (uses atera_check.py customer <atera_customer_id> for the verified Atera agent count and the per-machine list). Never write to Atera or Cynet. --write-detail only updates the step Detail.",
       "Expected count is 'Machines supported' from the onboarding's Client & agreement notes.",
-      "Zero Atera agents: leave the step queued and re-check silently next cycle. Do not set needs_input and do not message anyone.",
+      "Zero Atera agents: leave the step as todo. The customer watcher re-checks while someone has the guide open, or when they click Refresh. Do not set needs_input and do not message anyone.",
       "At least one verified Atera agent is enough to continue: set status partial with result 'Atera x/N'. Later steps may start.",
-      "auto-queue re-queues a partial nc-4.2 each cycle for a quiet recount. Always pass --write-detail so the machine list is refreshed even when the status does not change. Set done only when the Atera count is at N or more, and mention it in the run summary then. Do not message anyone on a recount that stays partial."
+      "Do not re-queue or re-run this step on a Grok runner cycle. The customer watcher recounts Atera while someone has the guide open (or after Refresh) and writes the machine list with --write-detail --apply-status; a partial step becomes done when the Atera count reaches N. Mention done in the run summary only if you see that status change. Do not message anyone on a recount that stays partial."
      ],
      "inputs": [
       "atera_customer_id",
@@ -679,9 +679,9 @@
      "method": [
       "python3 bot/botctl.py agent-rollout <instance> --step nc-3.agents --write-detail (counts endpoints and lists hosts in the client's Cynet group, named exactly the Atera customer name, inside the 'AlphaCIS Clients' site, via cynet_api.py group_hosts / group_endpoint_count). Never write to Atera or Cynet. --write-detail only updates the step Detail.",
       "Expected count is 'Machines supported' from the onboarding's Client & agreement notes.",
-      "Zero Cynet agents: leave the step queued and re-check silently next cycle. Do not set needs_input and do not message anyone.",
+      "Zero Cynet agents: leave the step as todo. The customer watcher re-checks while someone has the guide open, or when they click Refresh. Do not set needs_input and do not message anyone.",
       "At least one Cynet agent is enough to continue: set status partial with result 'Cynet x/N' (Cynet is 'unknown' if the count helper is missing). Later steps may start. Partial does not block later steps.",
-      "auto-queue re-queues a partial nc-3.agents each cycle for a quiet recount. Always pass --write-detail so the machine list is refreshed even when the status does not change. Set done only when the Cynet count is at N or more, and mention it in the run summary then. Do not message anyone on a recount that stays partial."
+      "Do not re-queue or re-run this step on a Grok runner cycle. The customer watcher recounts Cynet while someone has the guide open (or after Refresh) and writes the machine list with --write-detail --apply-status; a partial step becomes done when the Cynet count reaches N. Mention done in the run summary only if you see that status change. Do not message anyone on a recount that stays partial."
      ],
      "inputs": [
       "atera_customer_id",

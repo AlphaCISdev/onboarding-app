@@ -144,7 +144,7 @@ When someone clicks **+ New client** in the app, the request waits in SharePoint
 The form requires the main contact's name and email. A request that is missing either is marked `needs_input`
 and nothing is created in Atera. This command checks every minute, creates the customer in Atera
 (duplicate check first, then create, then a read-back check, then the Atera ID is written back so the app shows **Ready (Atera #id)**),
-and then auto-queues the single next Grokbot step when every earlier catalog step is done, N/A or Partially complete (it only sets queue flags; it does not run the steps; a partial nc-4.2 or nc-3.agents is also re-queued for a quiet recount):
+and then auto-queues the single next Grokbot step when every earlier catalog step is done, N/A or Partially complete (it only sets queue flags; it does not run the steps). It also recounts Atera/Cynet agents for onboardings someone currently has open in the guide (or after they click Refresh), and writes the machine list and status:
 
 ```bash
 python3 bot/botctl.py watch-customer-requests            # every 60 seconds; Ctrl+C stops it

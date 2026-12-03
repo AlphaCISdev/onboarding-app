@@ -83,6 +83,8 @@ table.mini .r { white-space: nowrap; font-variant-numeric: tabular-nums; }
 
 /* per-machine Atera / Cynet checklist on the agent-check steps */
 .mach { margin-top: 4px; }
+.mach-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 0 0 8px; }
+.mach-head .mach-sum { margin: 0; }
 .mach-sum { font-size: 14px; margin: 0 0 8px; font-weight: 650; }
 .mach-sum .when { font-weight: 400; color: var(--mute); }
 .mach-scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
