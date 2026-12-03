@@ -43,6 +43,11 @@ Commands:
                                             Atera id back (or needs_review / atera_error) with a note. The authenticated submission is the approval:
                                             the submitter's e-mail is recorded as approved_by in the atera_write audit log. Creates no steps, queues
                                             nothing, adds no contact/address/ZIP/phone, sends no e-mail. --dry-run only reports what it would do.
+  watch-customer-requests [--every 60] [--max 5] [--dry-run]
+                                            keep running: do process-customer-requests every N seconds (minimum 30), so a customer
+                                            made with "+ New client" in the app is created in Atera within about a minute. Prints one
+                                            JSON line per run that found work, and keeps going after errors (logged, retried next round).
+                                            Run it as a service on the bot's machine (docs/SETUP.md, 6e).
   policy-check EMAIL                        who the auto-approval policy covers (domain / guest); read-only
   catalog-info [--track new-client]        offline: step list (owner, manual, gate, depends) and the old-id -> new-id map; needs no env vars
 Output is JSON. Requires: pip install requests
@@ -411,6 +416,25 @@ def process_customer_requests(g, dry_run=False, max_creates=5):
     return {'ok': True, 'dry_run': dry_run, 'pending': len(results), 'results': results}
 
 
+def watch_customer_requests(A):
+    """Loop forever (or --rounds times, for tests): process 'New customer' requests every A.every seconds.
+    A failure in one round (network, Graph, Atera, a token error that would normally exit) is logged and retried next round."""
+    every, n, g = max(30, A.every), 0, None
+    print(json.dumps({'ts': now(), 'watching': 'customer requests', 'every_seconds': every, 'dry_run': A.dry_run}), flush=True)
+    while True:
+        n += 1
+        try:
+            g = g or Graph()
+            r = process_customer_requests(g, dry_run=A.dry_run, max_creates=A.max)
+            if r.get('results'): print(json.dumps(dict(r, ts=now())), flush=True)
+        except (Exception, SystemExit) as e:   # Graph.token() exits on a sign-in error; a service must keep running
+            g = None
+            print(json.dumps({'ts': now(), 'ok': False, 'error': str(e)[:400]}), flush=True)
+        if A.rounds and n >= A.rounds: return
+        try: time.sleep(every)
+        except KeyboardInterrupt: return
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest='cmd', required=True)
@@ -426,10 +450,14 @@ def main():
     sp.add_parser('archive').add_argument('instance')
     sp.add_parser('policy-check').add_argument('email')
     a = sp.add_parser('process-customer-requests'); a.add_argument('--dry-run', action='store_true'); a.add_argument('--max', type=int, default=5)
+    a = sp.add_parser('watch-customer-requests'); a.add_argument('--every', type=int, default=60); a.add_argument('--max', type=int, default=5)
+    a.add_argument('--dry-run', action='store_true'); a.add_argument('--rounds', type=int, default=0, help=argparse.SUPPRESS)
     sp.add_parser('catalog-info').add_argument('--track', default='new-client')
     A = ap.parse_args(); out = None
     if A.cmd == 'catalog-info':   # offline: no SharePoint, no env vars
         print(json.dumps(catalog_info(catalog(), legacy_catalog(), A.track), indent=1)); return
+    if A.cmd == 'watch-customer-requests':
+        watch_customer_requests(A); return
     g = Graph()
 
     if A.cmd == 'health':

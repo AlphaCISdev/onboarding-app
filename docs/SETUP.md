@@ -135,6 +135,43 @@ python3 bot/botctl.py set-status <instance-id> nc-1.1 --queue running --status i
 python3 bot/botctl.py set-status <instance-id> nc-1.1 --queue completed --status needs_input --result "Draft 'Welcome to…' ready in Outlook Drafts"
 ```
 
+### 6e. Keep Grokbot creating new customers (runs all the time)
+
+When someone clicks **+ New client** in the app, the request waits in SharePoint until Grok Bot picks it up.
+This command checks every minute and creates the customer in Atera (duplicate check first, then create, then a read-back check,
+then the Atera ID is written back so the app shows **Ready (Atera #id)**):
+
+```bash
+python3 bot/botctl.py watch-customer-requests            # every 60 seconds; Ctrl+C stops it
+python3 bot/botctl.py watch-customer-requests --dry-run  # first time: shows what it would create, creates nothing
+```
+
+It needs the four `ONB_*` variables above plus the Atera API key that `bot/atera_write.py` already uses. It prints one line
+per round that found work and keeps going after errors (a lost connection or an expired secret is logged and retried).
+
+To keep it running after a restart on Linux, save this as `/etc/systemd/system/onb-customers.service`
+(change the paths and the user), put the variables in `/etc/onb-bot.env` (readable by that user only), then run
+`sudo systemctl enable --now onb-customers` and check it with `journalctl -u onb-customers -f`:
+
+```ini
+[Unit]
+Description=Alpha CIS onboarding: create new customers in Atera
+After=network-online.target
+
+[Service]
+User=grokbot
+WorkingDirectory=/workspace/onboarding-app
+EnvironmentFile=/etc/onb-bot.env
+ExecStart=/usr/bin/python3 bot/botctl.py watch-customer-requests --every 60
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
+```
+
+If the app keeps showing **Atera customer: on its way** for more than 5 minutes, this service is not running.
+
 ## 7. Test mode
 
 https://alphacisdev.github.io/onboarding-app/?mock=1 runs the whole UI in memory, with no sign-in and no SharePoint. Nothing is saved, and a reload starts empty. Use it for demos and training.
