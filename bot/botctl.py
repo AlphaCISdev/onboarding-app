@@ -60,7 +60,8 @@ Commands:
                                             nothing, adds no address/ZIP/phone. Then it adds the request's main contact (the name and e-mail
                                             typed into "+ New client") to the new customer as its contact person, so Atera's own e-mail
                                             reaches them; a contact problem is noted but never undoes the customer. --dry-run only reports.
-  auto-queue [--dry-run]                   queue the single next Grokbot step per onboarding (every earlier catalog step done,
+  backfill-auto-run [--dry-run]            turn Auto-run on for every active (non-archived) onboarding that has it off (missing already means on)
+  auto-queue [--dry-run]                   queue the single next Grokbot work step per onboarding (every earlier catalog step done,
                                             N/A, or a partial agent check, status todo, Auto-run on, not paused) on active, non-archived
                                             onboardings. A later section is not queued while the current section is incomplete.
                                             A partial nc-4.2 or nc-3.agents counts as complete for gating and does not
@@ -131,6 +132,10 @@ WHO = 'Grok Bot'
 STATUSES = ['todo', 'in_progress', 'needs_input', 'partial', 'done', 'skipped']
 COMPLETE = ('done', 'skipped')  # N/A. A partial agent check (PARTIAL_OK_STEPS only) also counts as complete.
 PARTIAL_OK_STEPS = ('nc-4.2', 'nc-3.agents')
+# Waiting checks: poll external/manual input. Auto-queue never queues these; the customer watcher
+# runs them only while someone has the guide open (or after Refresh). The Grok runner must not
+# re-check them in the background. Agent partials still count as complete for gating.
+VIEW_GATED_STEPS = ('nc-4.2', 'nc-3.agents', 'nc-3.handoff')
 QSTATES = ['queued', 'running', 'completed', 'failed', 'paused']
 BOT_TAGS = ('BOT', 'BOT+CLIENT')
 LIVE_CATALOG = 'https://alphacisdev.github.io/onboarding-app/catalog.json'
@@ -683,11 +688,19 @@ def process_customer_requests(g, dry_run=False, max_creates=5):
 AUTO_RUN_RE = re.compile(r'Auto-run Grokbot steps:\s*(on|off)\b', re.I)
 
 def auto_run_enabled(i):
-    """Per-instance Auto-run Grokbot steps toggle, stored in Notes. Default ON. The latest on/off line wins."""
+    """Per-instance Auto-run Grokbot steps toggle, stored in Notes. Default ON (missing means on). The latest on/off line wins."""
     last = None
     for m in AUTO_RUN_RE.finditer(i.get('Notes') or ''):
         last = m.group(1).lower()
     return last != 'off'
+
+
+def write_auto_run(notes, on=True, who=None, ts=None):
+    """Append an Auto-run on/off line (latest wins). Does not rewrite the rest of Notes."""
+    stamp = f'[{ts or now()} {who or WHO}] '
+    line = stamp + f'Auto-run Grokbot steps: {"on" if on else "off"}'
+    raw = (notes or '').rstrip()
+    return (raw + ('\n' if raw else '') + line).strip()
 
 
 def _enqueue(g, i, s, sid, who, dry_run, queued, held):
@@ -833,16 +846,12 @@ def open_agent_steps(rows):
     return out
 
 
-def agent_check_reason(i, rows, now=None):
-    """Why (or why not) this onboarding should be agent-checked right now. (should_check, reason)."""
+def presence_due(i, last_dt=None, now=None):
+    """Whether a view-gated check should run: guide open in the last ~3 minutes, or Refresh newer than last_dt."""
     now = now or now_dt()
     if i.get('Archived'):
         return False, 'archived'
-    open_ids = open_agent_steps(rows)
-    if not open_ids:
-        return False, 'no_open_agent_steps'
     pres = presence_of(i.get('Notes'))
-    last_dt, _ = latest_agent_checked_at(rows)
     refresh, viewed = pres.get('refresh'), pres.get('viewed')
     if refresh and (last_dt is None or refresh > last_dt):
         return True, 'refresh'
@@ -851,6 +860,32 @@ def agent_check_reason(i, rows, now=None):
             return False, 'throttled'
         return True, 'viewed'
     return False, 'not_viewed'
+
+
+def agent_check_reason(i, rows, now=None):
+    """Why (or why not) this onboarding should be agent-checked right now. (should_check, reason)."""
+    if i.get('Archived'):
+        return False, 'archived'
+    if not open_agent_steps(rows):
+        return False, 'no_open_agent_steps'
+    last_dt, _ = latest_agent_checked_at(rows)
+    return presence_due(i, last_dt, now=now)
+
+
+def handoff_check_reason(i, rows, now=None):
+    """Why (or why not) to poll nc-3.handoff (IT Information Document) right now."""
+    if i.get('Archived'):
+        return False, 'archived'
+    s = (rows or {}).get('nc-3.handoff')
+    if not s:
+        return False, 'no_handoff_step'
+    st = (s.get('Status') or 'todo').strip()
+    if st not in ('todo', 'in_progress'):
+        return False, 'handoff_not_open'
+    if (s.get('BotQueue') or '').strip() in ('queued', 'running'):
+        return False, 'already_queued'
+    raw = (parse_detail_obj(s) or {}).get('checked_at') or s.get('UpdatedAtIso')
+    return presence_due(i, parse_iso_dt(raw), now=now)
 
 
 # ---------- Company / brand (Alpha CIS or Best Fit IT) ----------
@@ -963,12 +998,63 @@ def ticket_sync_all(g, iid=None, dry_run=False, insts=None, allrows=None, reques
     return {'ok': not any(r.get('action') == 'error' for r in out), 'dry_run': dry_run, 'results': out}
 
 
+def _unqueue_view_gated_polls(g, i, rows, dry_run=False):
+    """Clear leftover queued waiting-check polls so the Grok runner does not pick them up.
+    Leaves nc-3.handoff queued when BotResult shows the document was already found (work for the runner)."""
+    released = []
+    for sid in VIEW_GATED_STEPS:
+        s = (rows or {}).get(sid)
+        if not s or (s.get('BotQueue') or '').strip() != 'queued':
+            continue
+        if (s.get('Status') or '').strip() == 'in_progress':
+            continue
+        if sid == 'nc-3.handoff' and (s.get('BotResult') or '').lower().startswith('found'):
+            continue
+        rec = {'instance': i['OnbInstanceId'], 'step': sid, 'outcome': 'unqueued: view-gated'}
+        released.append(rec)
+        if dry_run:
+            continue
+        def go(iid=i['OnbInstanceId'], sid=sid):
+            cur = step(g, iid, sid)
+            if (cur.get('BotQueue') or '').strip() != 'queued':
+                return
+            g.update('steps', cur, {'BotQueue': '', 'UpdatedByName': WHO, 'UpdatedAtIso': now()})
+        with_retry(go)
+        s['BotQueue'] = ''
+    return released
+
+
+def backfill_auto_run(g, dry_run=False):
+    """Turn Auto-run on for every active (non-archived) onboarding that currently has it off. Missing already counts as on."""
+    updated, skipped = [], []
+    for i in g.items('instances'):
+        rec = {'instance': i.get('OnbInstanceId'), 'name': i.get('Title')}
+        if i.get('Archived'):
+            rec['outcome'] = 'skipped: archived'
+            skipped.append(rec)
+            continue
+        if auto_run_enabled(i):
+            rec['outcome'] = 'already_on'
+            skipped.append(rec)
+            continue
+        rec['outcome'] = 'would_enable' if dry_run else 'enabled'
+        updated.append(rec)
+        if dry_run:
+            continue
+        def go(iid=i['OnbInstanceId']):
+            cur = instance(g, iid)
+            g.update('instances', cur, {'Notes': write_auto_run(cur.get('Notes'), True), 'UpdatedByName': WHO, 'UpdatedAtIso': now()})
+        with_retry(go)
+    return {'ok': True, 'dry_run': dry_run, 'updated': updated, 'skipped': skipped}
+
+
 def auto_queue_steps(g, dry_run=False):
     """Set BotQueue=queued on the single next Grokbot step (or needs_input if held / uncovered).
     The next section is never queued until every step in the current section is done, N/A, or a
-    partial agent check (nc-4.2 / nc-3.agents only). Does not re-queue partial agent checks;
-    the customer watcher recounts those while someone has the guide open. Never queues
-    manual/email steps, later steps, or failed/needs_input/paused."""
+    partial agent check (nc-4.2 / nc-3.agents only). Waiting checks (nc-4.2, nc-3.agents,
+    nc-3.handoff) are never queued here; the customer watcher runs them only while someone has
+    the guide open (or after Refresh). Never queues manual/email steps, later steps, or
+    failed/needs_input/paused."""
     cat, leg = catalog(), legacy_catalog()
     insts = {i['OnbInstanceId']: i for i in g.items('instances')}
     allrows = {}
@@ -979,7 +1065,9 @@ def auto_queue_steps(g, dry_run=False):
         if i.get('Archived'):
             continue
         if not auto_run_enabled(i):
+            released = _unqueue_view_gated_polls(g, i, allrows.get(iid, {}), dry_run)
             skipped.append({'instance': iid, 'outcome': 'skipped: auto-run off'})
+            skipped.extend(released)
             continue
         rows = allrows.get(iid, {})
         who = requester(i, None)
@@ -988,6 +1076,12 @@ def auto_queue_steps(g, dry_run=False):
         sid = next_open_step(cat, leg, i.get('Track'), rows)
         # Section gate: do not queue a step in a later section while any earlier-section step is incomplete.
         # (next_open_step already walks guide order; this is an explicit check in case order and stages drift.)
+        released = _unqueue_view_gated_polls(g, i, rows, dry_run)
+        if released:
+            skipped.extend(released)
+        if sid and sid in VIEW_GATED_STEPS:
+            skipped.append({'instance': iid, 'step': sid, 'outcome': 'skipped: view-gated waiting check'})
+            continue
         if sid and not earlier_section_incomplete(sid, rows, i.get('Track')):
             _maybe_queue_bot_step(g, cat, leg, i, rows[sid], sid, who, dry_run, queued, held)
     res = {'ok': True, 'dry_run': dry_run, 'queued': queued, 'needs_input': held, 'skipped_instances': skipped}
@@ -1074,6 +1168,60 @@ def check_viewed_agents(g, iid=None, dry_run=False):
     return {'ok': not errors, 'dry_run': dry_run, 'checked': checked, 'updated': updated, 'skipped': skipped, 'errors': errors}
 
 
+def check_viewed_handoff(g, iid=None, dry_run=False):
+    """Poll find-it-document for open nc-3.handoff steps only while the guide is being viewed (or Refresh).
+    If the document is found, queue the step once for the runner to file it. Never raises out to the watcher."""
+    insts = {x['OnbInstanceId']: x for x in g.items('instances')}
+    if iid and iid not in insts:
+        raise SystemExit(f'no instance {iid}')
+    allrows = {}
+    for r in g.items('steps'):
+        allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
+    checked, queued, skipped, errors = [], [], [], []
+    for k, i in insts.items():
+        if iid and k != iid:
+            continue
+        rows = allrows.get(k, {})
+        ok, why = handoff_check_reason(i, rows)
+        rec = {'instance': k, 'name': i.get('Title'), 'reason': why}
+        if not ok:
+            skipped.append(rec)
+            continue
+        rec['outcome'] = 'would_check' if dry_run else 'checked'
+        if dry_run:
+            checked.append(rec)
+            continue
+        try:
+            out = find_it_document_cmd(g, k)
+            rec['found'] = bool(out.get('found'))
+            rec['waiting'] = out.get('waiting')
+            s = rows.get('nc-3.handoff')
+            ts = now()
+            detail_obj = parse_detail_obj(s) or {}
+            detail_obj['checked_at'] = ts
+            patch = {'Detail': json.dumps(detail_obj, ensure_ascii=False), 'UpdatedByName': WHO, 'UpdatedAtIso': ts}
+            if out.get('found'):
+                tid = out.get('ticket_id')
+                result = 'found' + (f' on Atera ticket #{tid}' if tid else '')
+                patch['BotResult'] = result[:60000]
+                if (s.get('BotQueue') or '').strip() not in ('queued', 'running', 'completed'):
+                    patch['BotQueue'] = 'queued'
+                    rec['outcome'] = 'queued'
+                    queued.append({'instance': k, 'step': 'nc-3.handoff', 'result': result})
+            def go(iid=k, patch=patch):
+                cur = step(g, iid, 'nc-3.handoff')
+                g.update('steps', cur, patch)
+            with_retry(go)
+            if s is not None:
+                s.update(patch)
+            checked.append(rec)
+        except (Exception, SystemExit) as e:
+            rec['outcome'] = 'error'
+            rec['error'] = str(e)[:300]
+            errors.append(rec)
+    return {'ok': not errors, 'dry_run': dry_run, 'checked': checked, 'queued': queued, 'skipped': skipped, 'errors': errors}
+
+
 def watch_customer_requests(A):
     """Loop forever (or --rounds times, for tests): process 'New customer' requests every A.every seconds.
     A failure in one round (network, Graph, Atera, a token error that would normally exit) is logged and retried next round."""
@@ -1104,6 +1252,14 @@ def watch_customer_requests(A):
         except (Exception, SystemExit) as e:
             g = None
             print(json.dumps({'ts': now(), 'ok': False, 'agent_check_error': str(e)[:400]}), flush=True)
+        try:
+            g = g or Graph()
+            ho = check_viewed_handoff(g, dry_run=A.dry_run)
+            if ho.get('checked') or ho.get('queued'):
+                print(json.dumps(dict(ho, ts=now(), watching='handoff-checks')), flush=True)
+        except (Exception, SystemExit) as e:
+            g = None
+            print(json.dumps({'ts': now(), 'ok': False, 'handoff_check_error': str(e)[:400]}), flush=True)
         if A.rounds and n >= A.rounds: return
         try: time.sleep(every)
         except KeyboardInterrupt: return
@@ -1568,6 +1724,7 @@ def main():
     a.add_argument('--write-detail', action='store_true', help='save the machine list to Detail of nc-4.2 and nc-3.agents; does not change Status unless --apply-status')
     a.add_argument('--apply-status', action='store_true', help='also set Status/BotResult from the verdict (watcher: partial becomes done at N)')
     a = sp.add_parser('check-agents'); a.add_argument('--instance', default=''); a.add_argument('--dry-run', action='store_true')
+    a = sp.add_parser('backfill-auto-run'); a.add_argument('--dry-run', action='store_true')
     a = sp.add_parser('sync-steps'); a.add_argument('--instance', default=''); a.add_argument('--dry-run', action='store_true')
     A = ap.parse_args(); out = None
     if A.cmd == 'catalog-info':   # offline: no SharePoint, no env vars
@@ -1714,6 +1871,8 @@ def main():
         out = agent_rollout_cmd(g, A.instance, which=A.step, write_detail=bool(getattr(A, 'write_detail', False)) or apply, apply_status=apply)
     elif A.cmd == 'check-agents':
         out = check_viewed_agents(g, iid=(A.instance or None), dry_run=A.dry_run)
+    elif A.cmd == 'backfill-auto-run':
+        out = backfill_auto_run(g, dry_run=A.dry_run)
     elif A.cmd == 'sync-steps':
         out = sync_catalog_steps(g, iid=(A.instance or None), dry_run=A.dry_run)
     elif A.cmd == 'archive':
@@ -1726,7 +1885,9 @@ def main():
         if not t: raise SystemExit('unknown track; choose ' + ', '.join(cat['tracks']))
         base = re.sub(r'[^a-z0-9]+', '-', A.name.lower()).strip('-')[:50] or 'onboarding'
         iid = base + '-' + ''.join(random.choice(string.ascii_lowercase + string.digits) for _ in range(5)); ts = now()
-        g.create('instances', {'Title': A.name[:200], 'OnbInstanceId': iid, 'Track': A.track, 'AteraCustomerId': A.atera, 'Notes': (f'[{ts} {WHO}] Company / brand: {A.brand}' if A.brand != 'Alpha CIS' else ''), 'Archived': False,
+        notes = (f'[{ts} {WHO}] Company / brand: {A.brand}' if A.brand != 'Alpha CIS' else '')
+        notes = write_auto_run(notes, True, ts=ts)
+        g.create('instances', {'Title': A.name[:200], 'OnbInstanceId': iid, 'Track': A.track, 'AteraCustomerId': A.atera, 'Notes': notes, 'Archived': False,
                                'CreatedByName': WHO, 'CreatedAtIso': ts, 'UpdatedByName': WHO, 'UpdatedAtIso': ts})
         custom = A.track == 'custom'
         reqs = []

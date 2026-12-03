@@ -526,6 +526,7 @@ async function setChecklist(stepId, itemId, status) {
   if (status === 'todo') delete ch[itemId]; else ch[itemId] = status;
   d.checklist = ch;
   const what = status === 'todo' ? `checklist ${itemId} reopened` : `checklist ${itemId} → ${status === 'skipped' ? 'N/A' : 'Done'}`;
+  // Completing every checklist item does not mark the step done; a person still has to click Mark done (manual steps especially).
   await patchStep(stepId, {detail: d}, what);
 }
 
@@ -1021,7 +1022,7 @@ function nextHtml(M) {
   const bad = s.state === 'failed' || s.state === 'needs';
   const auto = autoRunOf(M.I);
   const what = s.state === 'failed' ? 'Grokbot could not finish: ' : s.state === 'needs' ? 'Needs input: ' : s.state === 'queued' ? 'Waiting for Grokbot to pick up: ' : s.state === 'working' ? 'Grokbot is working on: ' : s.state === 'paused' ? 'Paused: ' : (s.bot && auto && s.state === 'ready') ? 'Grokbot will start this automatically: ' : s.bot ? 'Ready for Grokbot: ' : '';
-  const run = s.bot && ((auto && ['failed', 'needs'].includes(s.state)) || (!auto && ['ready', 'failed', 'needs'].includes(s.state))) && !s.gate ? `<button class="btn small" data-q="one" data-step="${esc(s.id)}">Run Grokbot</button>` : '';
+  const run = s.bot && ['ready', 'failed', 'needs'].includes(s.state) && !s.gate ? `<button class="btn small" data-q="one" data-step="${esc(s.id)}">Run now</button>` : '';
   const extra = (s.id === 'nc-3.handoff' && !bad) ? '<br>' + esc(handoffWait(M.I)) : '';
   return `<div class="next${bad ? ' bad' : ''}"><span><b>Next up · ${st ? `${st.n}. ${esc(st.title)}` : ''}</b><br>${esc(what + s.title)}${extra}</span><span class="acts">${run}<a href="#" class="btn small" data-jump="t-${esc(s.id)}">Go to it</a></span></div>`;
 }
@@ -1032,7 +1033,7 @@ function ateraHtml(M) {
     <form id="linkf" class="acts" style="margin-top:8px"><input id="aid" name="aid" inputmode="numeric" pattern="[0-9]+" placeholder="Existing Atera customer ID" required style="max-width:240px"><button class="pri">Use this Atera customer</button><button type="button" data-arch="1">Archive</button></form></div>`;
   if (a && a.k === 'error') h += `<div class="card pad panel bad"><b>Grokbot could not create the Atera customer.</b> The reason is in the onboarding notes below. Nothing was deleted. <button class="small" data-retry="1">Try again</button></div>`;
   if (a && a.k === 'input') h += `<div class="card pad panel bad"><b>Main contact name and email are required.</b> Nothing was created in Atera. Archive this request and submit it again from + New client, with both the contact name and email filled in.</div>`;
-  if (!M.steps.length) h += `<div class="card pad panel"><b>Onboarding not started.</b> Starting adds the ${I.track === 'new-client' ? '24' : ''} steps to this client. Nothing is sent and nothing is queued for Grokbot. <button class="pri small" data-start="1">Start onboarding</button></div>`;
+  if (!M.steps.length) h += `<div class="card pad panel"><b>Onboarding not started.</b> Starting adds the ${I.track === 'new-client' ? '24' : ''} steps to this client. Grokbot picks up its next step automatically when earlier steps are complete. <button class="pri small" data-start="1">Start onboarding</button></div>`;
   return h;
 }
 function setupHtml(M) {
@@ -1171,8 +1172,8 @@ function stepBody(M, v) {
       if (v.bot && v.botQueue === 'queued') b.push(`<button type="button" class="small" data-pause="${esc(v.id)}">Pause</button>`);
       else if (v.bot && v.state === 'ready') {
         if (autoRunOf(M.I)) b.push(`<button type="button" class="small" data-pause="${esc(v.id)}">Pause</button>`);
-        else b.push(`<button type="button" class="small grok" data-q="one" data-step="${esc(v.id)}"${v.gate && !v.approved ? ' disabled title="Approve it first"' : ''}>Run Grokbot</button>`);
-      } else if (v.bot && ['failed', 'needs'].includes(v.state)) b.push(`<button type="button" class="small grok" data-q="one" data-step="${esc(v.id)}"${v.gate && !v.approved ? ' disabled title="Approve it first"' : ''}>Run Grokbot again</button>`);
+        b.push(`<button type="button" class="small grok" data-q="one" data-step="${esc(v.id)}"${v.gate && !v.approved ? ' disabled title="Approve it first"' : ''}>Run now</button>`);
+      } else if (v.bot && ['failed', 'needs'].includes(v.state)) b.push(`<button type="button" class="small grok" data-q="one" data-step="${esc(v.id)}"${v.gate && !v.approved ? ' disabled title="Approve it first"' : ''}>Run now</button>`);
       if (v.state !== 'needs' && v.state !== 'partial') b.push(`<button type="button" class="small" data-stat="${esc(v.id)}" data-v="needs_input">Needs input</button>`);
     }
     if (mail && v.current) b.push(`<button type="button" class="pri" data-sent="${esc(v.id)}">Mark as sent</button>`);
@@ -1212,13 +1213,13 @@ function stepRow(M, v) {
 }
 function stageHtml(M, s) {
   const v = stageState(s), isCur = M.cur === s && v !== 'done', open = S.open['st-' + s.id] ?? (isCur || v === 'failed');
-  const d = s.steps.filter(x => FINS(x.state, x.id)).length, q = (autoRunOf(M.I) ? s.steps.filter(x => x.bot && ['failed', 'needs'].includes(x.state)) : queueable(s.steps)).filter(x => !x.gate || x.approved).length;
+  const d = s.steps.filter(x => FINS(x.state, x.id)).length, q = queueable(s.steps).filter(x => !x.gate || x.approved).length;
   const who = s.steps.some(x => x.bot) && s.steps.some(x => x.manual) ? 'Team + Grokbot' : s.steps.some(x => x.bot) ? 'Grokbot' : 'Team';
   const b = M.stages.length && s.id === 'billing' && bill(M.prof) ? `<div class="sm" style="padding:10px 0 2px">First invoice <b>${money(bill(M.prof).total)}</b> · then <b>${money(M.prof.fee)}/mo</b> on the 20th from ${esc(bill(M.prof).rec)}</div>` : '';
   return `<details class="card ${v === 'done' || v === 'skip' ? 'done' : v === 'failed' ? 'failed' : isCur ? 'cur' : ''}" id="st-${s.id}" data-key="st-${s.id}"${open ? ' open' : ''}>
     <summary class="chead"><div class="num">${v === 'done' ? '✓' : v === 'skip' ? '–' : s.n}</div>
       <div><h2><span class="caret">▸</span>${s.n}. ${esc(s.title)}</h2>${s.blurb ? `<div class="sm mute">${v === 'skip' ? "Skipped: not in this client's agreement." : esc(s.blurb)}</div>` : ''}</div>
-      <div class="cact"><span class="sm mute">${d}/${s.steps.length}</span>${q ? `<button class="grok small" data-q="stage" data-stage="${s.id}">Run Grokbot (${q})</button>` : `<span class="pill ${who === 'Team' ? '' : 'p-bot'}">${who}</span>`}</div></summary>
+      <div class="cact"><span class="sm mute">${d}/${s.steps.length}</span>${q ? `<button class="grok small" data-q="stage" data-stage="${s.id}">Run now (${q})</button>` : `<span class="pill ${who === 'Team' ? '' : 'p-bot'}">${who}</span>`}</div></summary>
     <div class="cbody">${s.note ? `<div class="snote">${esc(s.note)}</div>` : ''}${b}${s.steps.map(x => stepRow(M, x)).join('')}</div></details>`;
 }
 function pageHtml(M) {
@@ -1227,7 +1228,8 @@ function pageHtml(M) {
   return `<div class="head"><a href="#/" class="sm">← All clients</a>
     <div class="headrow"><div><h1>${esc(I.name)}</h1><div class="sm mute">${sub}</div>${I.track === 'new-client' ? '<div class="sm mute">Sections run in order; the next section starts only when this one is complete.</div>' : ''}</div>
       <div class="acts">${ateraBadge(I)}${ticketBadge(I)}<span class="pill ${STATUS_CLS[M.status] || ''}">${esc(M.status)}</span><span class="bigpct">${M.P.percent}%</span></div></div>
-    <label class="check autorun"><input type="checkbox" data-autorun="1"${autoRunOf(I) ? ' checked' : ''}> Auto-run Grokbot steps</label>
+    <label class="check autorun"><input type="checkbox" data-autorun="1"${autoRunOf(I) ? ' checked' : ''}> Auto-run: ${autoRunOf(I) ? 'On' : 'Paused'}</label>
+    <div class="sm mute" style="margin-top:4px">Grokbot picks up its next step automatically when earlier steps are complete.</div>
     ${I.track === 'new-client' ? `<label class="check autorun">Company / brand <select data-brand="1">${BRANDS.map(b => `<option${b === brandOf(I) ? ' selected' : ''}>${esc(b)}</option>`).join('')}</select>${brandOf(I) === 'Best Fit IT' ? ' <span class="sm mute">QuickBooks and billing steps are N/A</span>' : ''}</label>` : ''}
     ${M.stages.length ? trackerHtml(M, true) : ''}</div>
   ${nextHtml(M)}${ateraHtml(M)}${I.track === 'new-client' ? setupHtml(M) : ''}
@@ -1551,7 +1553,9 @@ async function createInstance(name, track, atera, opts) {
   opts = opts || {};
   let base = slug(name), id = base + '-' + rid();
   const t = nowIso();
-  await S.store.create('instances', {name, id, track, atera: atera || '', notes: opts.note ? appendNote('', opts.note) : '', archived: false, createdBy: S.who, createdAt: t, updatedBy: S.who, updatedAt: t});
+  let notes = opts.note ? appendNote('', opts.note) : '';
+  notes = appendNote(notes, 'Auto-run Grokbot steps: on');
+  await S.store.create('instances', {name, id, track, atera: atera || '', notes, archived: false, createdBy: S.who, createdAt: t, updatedBy: S.who, updatedAt: t});
   if (opts.withSteps !== false) await addSteps(id, track);
   await logEvent(id, '', `created instance (${track})`);
   return id;
@@ -1697,9 +1701,9 @@ function wireAdmin() {
   };
 }
 async function boot() {
-  try { S.catalog = await (await fetch('catalog.json?v=20261203v', {cache: 'no-store'})).json(); }
+  try { S.catalog = await (await fetch('catalog.json?v=20261203w', {cache: 'no-store'})).json(); }
   catch (e) { screen('<h2>Could not load catalog.json</h2><p>' + esc(e.message) + '</p>'); return; }
-  try { const r = await fetch('catalog-legacy.json?v=20261203v', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
+  try { const r = await fetch('catalog-legacy.json?v=20261203w', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
   wireAdmin(); wireEvents();
   if (MOCK) {
     $('#mode').textContent = 'TEST MODE · in memory · nothing is saved'; $('#mode').classList.remove('hide');
