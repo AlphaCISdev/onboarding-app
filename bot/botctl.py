@@ -77,7 +77,8 @@ Commands:
                                             Prints recommended status (waiting / partial / done) and the result line
                                             'Atera x/N' or 'Cynet y/N'. Never writes.
   sync-steps [--instance ID] [--dry-run]   add any catalog steps missing from existing (non-archived, non-legacy)
-                                            onboardings, as todo. Does not change existing rows. --instance limits to one.
+                                            onboardings, as todo. Also repairs Sort (guide_order) and Title from the catalog
+                                            on existing non-custom rows; never changes Status, queue or result. --instance limits to one.
   find-it-document INSTANCE                read-only: list Atera tickets for the instance's customer created after the
                                             instance date whose title contains "IT Information Document" and that have an
                                             attachment. Downloads the newest file to /workspace/onboarding/state/docs/<instance>/
@@ -820,9 +821,11 @@ def agent_rollout_cmd(g, iid, which=None):
 
 
 def sync_catalog_steps(g, iid=None, dry_run=False):
-    """Add catalog steps that are missing from existing non-archived, non-legacy onboardings. Never changes existing rows."""
+    """Add catalog steps missing from existing non-archived, non-legacy onboardings (as todo).
+    Also repairs Sort (guide_order) and Title from the catalog on existing non-custom rows.
+    Never changes Status, BotQueue, or BotResult."""
     cat, leg = catalog(), legacy_catalog()
-    added, skipped = [], []
+    added, updated, skipped = [], [], []
     for i in g.items('instances'):
         inst = i.get('OnbInstanceId')
         if iid and inst != iid:
@@ -845,23 +848,43 @@ def sync_catalog_steps(g, iid=None, dry_run=False):
         rank = {sid: n for n, sid in enumerate(order)}
         for sdef in t['steps']:
             sid = sdef['id']
-            if sid in rows:
+            want_sort = rank.get(sid, sdef.get('sort', 0))
+            want_title = (sdef.get('title') or sid)[:200]
+            if sid not in rows:
+                rec = {'instance': inst, 'step': sid, 'title': want_title, 'sort': want_sort}
+                added.append(rec)
+                if dry_run:
+                    continue
+                ts = now()
+                g.create('steps', {
+                    'Title': want_title, 'OnbInstanceId': inst, 'StepId': sid,
+                    'Sort': want_sort, 'Section': sdef.get('section') or '',
+                    'StepGroup': sdef.get('group'), 'Tag': sdef.get('tag') or 'BOT', 'Auto': sdef.get('auto') or '',
+                    'ApprovalRequired': bool(sdef.get('approval')), 'Approved': False, 'Status': 'todo',
+                    'BotQueue': '', 'BotResult': '', 'Notes': '', 'IsCustom': False,
+                    'UpdatedByName': WHO, 'UpdatedAtIso': ts,
+                })
+                event(g, inst, sid, f'added missing catalog step {sid}')
                 continue
-            rec = {'instance': inst, 'step': sid, 'title': sdef.get('title'), 'sort': rank.get(sid, sdef.get('sort', 0))}
-            added.append(rec)
+            cur = rows[sid]
+            if cur.get('IsCustom'):
+                continue
+            patch = {}
+            if cur.get('Sort') != want_sort:
+                patch['Sort'] = want_sort
+            if (cur.get('Title') or '') != want_title:
+                patch['Title'] = want_title
+            if not patch:
+                continue
+            rec = {'instance': inst, 'step': sid, 'title': want_title, 'sort': want_sort,
+                   'changed': sorted(patch)}
+            updated.append(rec)
             if dry_run:
                 continue
-            ts = now()
-            g.create('steps', {
-                'Title': (sdef.get('title') or sid)[:200], 'OnbInstanceId': inst, 'StepId': sid,
-                'Sort': rank.get(sid, sdef.get('sort', 0)), 'Section': sdef.get('section') or '',
-                'StepGroup': sdef.get('group'), 'Tag': sdef.get('tag') or 'BOT', 'Auto': sdef.get('auto') or '',
-                'ApprovalRequired': bool(sdef.get('approval')), 'Approved': False, 'Status': 'todo',
-                'BotQueue': '', 'BotResult': '', 'Notes': '', 'IsCustom': False,
-                'UpdatedByName': WHO, 'UpdatedAtIso': ts,
-            })
-            event(g, inst, sid, f'added missing catalog step {sid}')
-    return {'ok': True, 'dry_run': dry_run, 'added': added, 'skipped': skipped}
+            patch.update(UpdatedByName=WHO, UpdatedAtIso=now())
+            g.update('steps', cur, patch)
+            event(g, inst, sid, 'repaired catalog ' + ' and '.join(sorted(k.lower() for k in rec['changed'])))
+    return {'ok': True, 'dry_run': dry_run, 'added': added, 'updated': updated, 'skipped': skipped}
 
 
 

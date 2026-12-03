@@ -428,7 +428,9 @@ function waitingOn(inst, v, rows) {
 }
 function waitLabel(inst, rows, waiting) {
   if (!waiting.length) return '';
-  const id = waiting[0];
+  // Nearest unfinished earlier step (the immediate predecessor), not the first incomplete step in the whole guide.
+  // So nc-3.agents (after the Cynet push) waits on nc-3.3, not on an earlier Cynet step like nc-3.1.
+  const id = waiting[waiting.length - 1];
   const n = stepNum(inst, rows, id);
   return 'Waiting on step ' + n + ': ' + stepTitle(inst, id);
 }
@@ -585,10 +587,22 @@ const inScope = (p, id) => (SVC_OF[id] || []).every(s => s === 'provider' ? !!St
 function stagesOf(I, steps) {
   let out;
   if (I.track === 'new-client') {
+    // Fill each stage from catalog guide_order between this stage's first id and the next stage's first id,
+    // so a new catalog step (e.g. nc-3.agents after nc-3.3) shows in the right stage even if NC_STAGES.ids is stale.
+    const have = new Set(steps.map(s => s.id));
+    const order = catalogIds(I.track, new Map(steps.map(s => [s.id, s])));
     const used = new Set();
-    out = NC_STAGES.map(st => { const ss = st.ids.map(id => steps.find(s => s.id === id)).filter(Boolean); ss.forEach(s => used.add(s.id)); return Object.assign({}, st, {steps: ss}); });
+    out = NC_STAGES.map((st, i) => {
+      const next = NC_STAGES[i + 1];
+      const start = order.indexOf(st.ids[0]);
+      const end = next ? order.indexOf(next.ids[0]) : order.length;
+      const ids = (start >= 0 ? order.slice(start, end >= 0 ? end : order.length) : st.ids).filter(id => have.has(id));
+      const ss = ids.map(id => steps.find(s => s.id === id)).filter(Boolean);
+      ss.forEach(s => used.add(s.id));
+      return Object.assign({}, st, {steps: ss});
+    });
     const rest = steps.filter(s => !used.has(s.id));
-    if (rest.length) out.push({id: 'other', title: 'Other steps', blurb: 'Custom steps and steps from the older 39-step checklist.', steps: rest});
+    if (rest.length) out.push({id: 'other', title: 'Other steps', blurb: 'Custom steps added for this client.', steps: rest});
   } else {
     const T = S.catalog.tracks[I.track]; out = [];
     steps.forEach(s => { let x = out.find(z => z.title === s.section); if (!x) out.push(x = {id: 'sec-' + slug(s.section || 'steps'), title: s.section || 'Steps', blurb: '', note: T && T.section_notes && T.section_notes[s.section], steps: []}); x.steps.push(s); });
@@ -1175,9 +1189,9 @@ function wireAdmin() {
   };
 }
 async function boot() {
-  try { S.catalog = await (await fetch('catalog.json', {cache: 'no-store'})).json(); }
+  try { S.catalog = await (await fetch('catalog.json?v=20261203j', {cache: 'no-store'})).json(); }
   catch (e) { screen('<h2>Could not load catalog.json</h2><p>' + esc(e.message) + '</p>'); return; }
-  try { const r = await fetch('catalog-legacy.json', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
+  try { const r = await fetch('catalog-legacy.json?v=20261203j', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
   wireAdmin(); wireEvents();
   if (MOCK) {
     $('#mode').textContent = 'TEST MODE · in memory · nothing is saved'; $('#mode').classList.remove('hide');

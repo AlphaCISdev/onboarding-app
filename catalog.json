@@ -470,7 +470,7 @@
      "id": "nc-3.1",
      "section": "Accounts & tenants",
      "group": null,
-     "title": "Create the Cynet site/group, using the exact Atera customer name",
+     "title": "Create the Cynet group, using the exact Atera customer name",
      "tag": "BOT",
      "auto": "api",
      "approval": true,
