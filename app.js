@@ -496,15 +496,15 @@ const NC_STAGES = [
     note: 'Grokbot checks for duplicates first and stops on a match. Passwords are only ever typed by a person.', ids: ['nc-2.1', 'nc-1.3', 'nc-1.4', 'nc-3.handoff', 'nc-3.6']},
   {id: 'billing', title: 'Billing', blurb: 'First invoice saved as a draft for you to send, then the recurring invoice.',
     note: 'Invoices are saved as drafts and never sent by Grokbot. Recurring invoicing is set up as a normal Grokbot step (monthly on the 20th, auto-send).', ids: ['nc-2.invoice', 'nc-2.5']},
-  {id: 'rollout', title: 'Agent rollout', blurb: 'Send the install link, then Grokbot counts check-ins. One verified agent is enough to continue; the step stays partially complete until every expected endpoint is in Atera and Cynet.', ids: ['nc-4.1', 'nc-4.2', 'nc-4.12']},
-  {id: 'cynet', title: 'Cynet security', blurb: 'Cynet site with the exact Atera name, Microsoft 365 integration, then the agent pushed through Atera.', ids: ['nc-3.1', 'nc-3.2', 'nc-3.3']},
+  {id: 'rollout', title: 'Agent rollout', blurb: 'Send the install link, then Grokbot counts Atera check-ins. One verified Atera agent is enough to continue; the step stays partially complete until every expected endpoint is in Atera.', ids: ['nc-4.1', 'nc-4.2', 'nc-4.12']},
+  {id: 'cynet', title: 'Cynet security', blurb: 'Cynet group with the exact Atera name, Microsoft 365 integration, the agent pushed through Atera, then a Cynet check-in count. One Cynet agent is enough to continue; the step stays partially complete until every expected endpoint is in the Cynet group.', ids: ['nc-3.1', 'nc-3.2', 'nc-3.3', 'nc-3.agents']},
   {id: 'assess', title: 'Assessment', blurb: 'Inventory, network scan and Wi-Fi survey, then the Client Overview, recommendations and network map.', ids: ['nc-4.inventory', 'nc-4.network', 'nc-4.docs']},
   {id: 'migration', title: 'Migration', blurb: 'Pick the equipment for each service. The email to the old provider fills in from the runbook.',
     note: 'Mostly vendor and client actions. Each one can be marked N/A.', ids: ['nc-5.1', 'nc-5.2', 'nc-5.3', 'nc-5.voip']},
   {id: 'reports', title: 'Reporting', blurb: 'Monthly Atera and Cynet reports to the primary contact.', ids: ['nc-6.reports']}
 ];
 // Steps that only apply when a service is in the agreement ('provider' = there is an outgoing IT provider).
-const SVC_OF = {'nc-1.2': ['provider'], 'nc-3.1': ['cynet'], 'nc-3.2': ['cynet', 'm365'], 'nc-3.3': ['cynet'], 'nc-5.1': ['firewall'], 'nc-5.2': ['ubiquiti'], 'nc-5.3': ['m365'], 'nc-5.voip': ['voip']};
+const SVC_OF = {'nc-1.2': ['provider'], 'nc-3.1': ['cynet'], 'nc-3.2': ['cynet', 'm365'], 'nc-3.3': ['cynet'], 'nc-3.agents': ['cynet'], 'nc-5.1': ['firewall'], 'nc-5.2': ['ubiquiti'], 'nc-5.3': ['m365'], 'nc-5.voip': ['voip']};
 const SERVICES = [['atera', 'Workstations & servers (Atera)'], ['cynet', 'Cynet security'], ['m365', 'Microsoft 365'], ['firewall', 'Firewall'], ['ubiquiti', 'Ubiquiti network / Wi-Fi'], ['voip', 'VoIP phones'], ['backup', 'Backup']];
 const AUTO_SKIP = "[auto] Not in this client's agreement", AUTO_BACK = '[auto] Back in the agreement';
 const AUTO_RUN_RE = /Auto-run Grokbot steps:\s*(on|off)\b/gi;
@@ -737,8 +737,13 @@ function ctxHtml(M, v) {
     case 'nc-4.1': { const l = installLink(M); return l ? `<div class="link"><b>Install link</b><code>${esc(l)}</code><button class="small" data-copy="${esc(l)}">Copy</button></div>` : ''; }
     case 'nc-4.2': {
       const counts = rolloutCounts(v), exp = p.machines || counts.n || '';
-      if (!exp && !counts.atera && !counts.cynet) return '<div class="mute">Add the number of machines in Client & agreement so Grokbot can compare the count.</div>';
-      return `<div class="kv"><div><span>Expected machines</span>${esc(exp || '-')}</div><div><span>Atera</span>${esc(counts.atera != null ? counts.atera + '/' + (counts.n || exp) : '—')}</div><div><span>Cynet</span>${esc(counts.cynet != null ? counts.cynet + '/' + (counts.n || exp) : '—')}</div><div><span>Users</span>${esc(p.users || '-')}</div></div>`;
+      if (!exp && !counts.atera) return '<div class="mute">Add the number of machines in Client & agreement so Grokbot can compare the count.</div>';
+      return `<div class="kv"><div><span>Expected machines</span>${esc(exp || '-')}</div><div><span>Atera</span>${esc(counts.atera != null ? counts.atera + '/' + (counts.n || exp) : '—')}</div><div><span>Users</span>${esc(p.users || '-')}</div></div>`;
+    }
+    case 'nc-3.agents': {
+      const counts = rolloutCounts(v), exp = p.machines || counts.n || '';
+      if (!exp && !counts.cynet) return '<div class="mute">Add the number of machines in Client & agreement so Grokbot can compare the count.</div>';
+      return `<div class="kv"><div><span>Expected machines</span>${esc(exp || '-')}</div><div><span>Cynet</span>${esc(counts.cynet != null ? counts.cynet + '/' + (counts.n || exp) : '—')}</div><div><span>Users</span>${esc(p.users || '-')}</div></div>`;
     }
     case 'nc-6.reports': return `<div class="kv"><div><span>Atera</span>System at a Glance, Customer Health, Agent Health</div><div><span>Cynet</span>${svcList(p).includes('cynet') ? 'Monthly security summary' : 'Not in scope'}</div><div><span>Schedule</span>1st of every month</div><div><span>Sent to</span>${esc(p.contact || '-')}<br>${esc(p.email || 'no email on file')}</div></div>`;
     case 'nc-3.handoff': return `<div class="snote">${esc(handoffWait(I))}</div>`;
@@ -839,8 +844,8 @@ function stepBody(M, v) {
     }
     if (mail && v.current) b.push(`<button type="button" class="pri" data-sent="${esc(v.id)}">Mark as sent</button>`);
     else if (!mail) {
-      if (v.state !== 'partial' && v.id === 'nc-4.2') b.push(`<button type="button" class="small" data-stat="${esc(v.id)}" data-v="partial">Partially complete</button>`);
-      b.push(`<button type="button" class="small pri" data-stat="${esc(v.id)}" data-v="done">${v.id === 'nc-4.2' || v.state === 'partial' ? 'Complete' : (v.bot ? 'Mark done (did it by hand)' : 'Mark done')}</button>`);
+      if (v.state !== 'partial' && (v.id === 'nc-4.2' || v.id === 'nc-3.agents')) b.push(`<button type="button" class="small" data-stat="${esc(v.id)}" data-v="partial">Partially complete</button>`);
+      b.push(`<button type="button" class="small pri" data-stat="${esc(v.id)}" data-v="done">${v.id === 'nc-4.2' || v.id === 'nc-3.agents' || v.state === 'partial' ? 'Complete' : (v.bot ? 'Mark done (did it by hand)' : 'Mark done')}</button>`);
     }
   }
   parts.push(`<div class="acts">${b.join('')}<span class="sm mute" style="margin-left:auto">${v.updatedBy ? `Last change: ${esc(v.updatedBy)} · ${fmt(v.updatedAt)}` : ''}</span></div>`);
@@ -1122,7 +1127,7 @@ async function seedMock() {
   set('nc-1.3', {status: 'done', botQueue: 'completed', botResult: 'Atera customer #231 created: rank GOLD, contract MSP [Security + Unlimited], default SLA and threshold profile.', updatedBy: 'Grokbot'});
   set('nc-1.4', {status: 'done', botQueue: 'completed', botResult: 'Install link: https://alphacis.servicedesk.atera.com/GetAgent/Msi/?customerId=231', updatedBy: 'Grokbot'});
   set('nc-2.invoice', {botQueue: 'queued', approvedBy: 'test.user@alphacis.com'});
-  set('nc-4.2', {status: 'partial', botQueue: 'completed', botResult: 'Atera 1/5 (assumed for testing), Cynet 0/5', updatedBy: 'Grokbot'});
+  set('nc-4.2', {status: 'partial', botQueue: 'completed', botResult: 'Atera 1/5 (assumed for testing)', updatedBy: 'Grokbot'});
   ['nc-5.2', 'nc-5.voip'].forEach(s => set(s, {status: 'skipped', notes: appendNote('', AUTO_SKIP)}));
 }
 

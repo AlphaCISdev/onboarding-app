@@ -29,8 +29,8 @@ Rules enforced here (the web app enforces the same):
     (the order the guide lists them) is done, partially complete, or skipped/N-A. This replaces depends for gating; depends is kept as information only.
     auto-queue queues only the single next step, and only if it is a Grokbot step. A Team/manual step blocks later bot steps.
     Steps already marked done or partially complete out of order stay that way. Status `partial` (Partially complete)
-    counts as complete for gating, so the next step can start. auto-queue also re-queues a partial nc-4.2 each cycle
-    so the runner can re-count Atera/Cynet agents.
+    counts as complete for gating, so the next step can start. auto-queue also re-queues a partial nc-4.2 or
+    nc-3.agents each cycle so the runner can re-count Atera or Cynet agents.
 
 Commands:
   health
@@ -55,7 +55,7 @@ Commands:
                                             reaches them; a contact problem is noted but never undoes the customer. --dry-run only reports.
   auto-queue [--dry-run]                   queue the single next Grokbot step per onboarding (every earlier catalog step done,
                                             N/A or partial, status todo, Auto-run on, not paused) on active, non-archived
-                                            onboardings. A partial nc-4.2 is also re-queued each cycle for a quiet recount and
+                                            onboardings. A partial nc-4.2 or nc-3.agents is also re-queued each cycle for a quiet recount and
                                             does not block later steps. The requester is the instance creator (auto-policy).
                                             Never queues manual or email steps, never jumps ahead of a Team step, and never
                                             re-queues failed or needs_input (a person re-queues those). Held steps (purchases,
@@ -69,9 +69,15 @@ Commands:
                                             Run it as a service on the bot's machine (docs/SETUP.md, 6e).
   policy-check EMAIL                        who the auto-approval policy covers (domain / guest); read-only
   catalog-info [--track new-client]        offline: step list (owner, manual, gate, depends) and the old-id -> new-id map; needs no env vars
-  agent-rollout INSTANCE                   read-only: count Atera agents and Cynet endpoints for nc-4.2 against
-                                            Machines supported. Prints recommended status (waiting / partial / done)
-                                            and the result line 'Atera x/N, Cynet y/N'. Never writes.
+  agent-rollout INSTANCE [--step nc-4.2|nc-3.agents]
+                                            read-only: count Atera agents (nc-4.2) and/or Cynet endpoints (nc-3.agents)
+                                            against Machines supported. Cynet is counted in the group named exactly the
+                                            Atera customer name, inside the AlphaCIS Clients site (cynet_api.py
+                                            group_endpoint_count / endpoint_count; 'unknown' if that helper is missing).
+                                            Prints recommended status (waiting / partial / done) and the result line
+                                            'Atera x/N' or 'Cynet y/N'. Never writes.
+  sync-steps [--instance ID] [--dry-run]   add any catalog steps missing from existing (non-archived, non-legacy)
+                                            onboardings, as todo. Does not change existing rows. --instance limits to one.
   find-it-document INSTANCE                read-only: list Atera tickets for the instance's customer created after the
                                             instance date whose title contains "IT Information Document" and that have an
                                             attachment. Downloads the newest file to /workspace/onboarding/state/docs/<instance>/
@@ -336,7 +342,7 @@ NEW_CLIENT_GUIDE_ORDER = [
     'nc-2.1', 'nc-1.3', 'nc-1.4', 'nc-3.handoff', 'nc-3.6',
     'nc-2.invoice', 'nc-2.5',
     'nc-4.1', 'nc-4.2', 'nc-4.12',
-    'nc-3.1', 'nc-3.2', 'nc-3.3',
+    'nc-3.1', 'nc-3.2', 'nc-3.3', 'nc-3.agents',
     'nc-4.inventory', 'nc-4.network', 'nc-4.docs',
     'nc-5.1', 'nc-5.2', 'nc-5.3', 'nc-5.voip',
     'nc-6.reports',
@@ -604,31 +610,35 @@ def _maybe_queue_bot_step(g, cat, leg, i, s, sid, who, dry_run, queued, held):
     _enqueue(g, i, s, sid, who, dry_run, queued, held)
 
 
+PARTIAL_RECHECK_STEPS = ('nc-4.2', 'nc-3.agents')
+
+
 def _requeue_partial_rollout(g, i, rows, who, dry_run, queued):
-    """Re-queue a partial nc-4.2 so the runner can re-count Atera/Cynet agents. Leaves status as partial."""
-    s = rows.get('nc-4.2')
-    if not s or (s.get('Status') or '') != 'partial':
-        return
-    bq = (s.get('BotQueue') or '').strip()
-    if bq in ('queued', 'running', 'paused'):
-        return
-    rec = {'instance': i['OnbInstanceId'], 'name': i.get('Title'), 'step': 'nc-4.2', 'title': s.get('Title'),
-           'requester': who or None, 'outcome': 'queued', 'reason': 'partial nc-4.2 re-check'}
-    queued.append(rec)
-    if dry_run:
-        return
-    def go(iid=i['OnbInstanceId'], who=who):
-        cur = step(g, iid, 'nc-4.2')
-        note = 'Re-queued for an agent-rollout re-check (partial until every expected endpoint is in Atera and Cynet).'
-        g.update('steps', cur, {'BotQueue': 'queued', 'ApprovedBy': who or cur.get('ApprovedBy') or '',
-            'UpdatedByName': WHO, 'UpdatedAtIso': now(),
-            'Notes': ((cur.get('Notes') or '') + '\n' + f'[{now()} {WHO}] {note}').strip()})
-    with_retry(go)
-    event(g, i['OnbInstanceId'], 'nc-4.2', 'auto-queued (partial nc-4.2 re-check)')
+    """Re-queue a partial nc-4.2 or nc-3.agents so the runner can re-count agents. Leaves status as partial."""
+    for sid in PARTIAL_RECHECK_STEPS:
+        s = rows.get(sid)
+        if not s or (s.get('Status') or '') != 'partial':
+            continue
+        bq = (s.get('BotQueue') or '').strip()
+        if bq in ('queued', 'running', 'paused'):
+            continue
+        rec = {'instance': i['OnbInstanceId'], 'name': i.get('Title'), 'step': sid, 'title': s.get('Title'),
+               'requester': who or None, 'outcome': 'queued', 'reason': f'partial {sid} re-check'}
+        queued.append(rec)
+        if dry_run:
+            continue
+        def go(iid=i['OnbInstanceId'], sid=sid, who=who):
+            cur = step(g, iid, sid)
+            note = f'Re-queued for an agent-rollout re-check (partial until every expected endpoint is in for {sid}).'
+            g.update('steps', cur, {'BotQueue': 'queued', 'ApprovedBy': who or cur.get('ApprovedBy') or '',
+                'UpdatedByName': WHO, 'UpdatedAtIso': now(),
+                'Notes': ((cur.get('Notes') or '') + '\n' + f'[{now()} {WHO}] {note}').strip()})
+        with_retry(go)
+        event(g, i['OnbInstanceId'], sid, f'auto-queued (partial {sid} re-check)')
 
 
 def auto_queue_steps(g, dry_run=False):
-    """Set BotQueue=queued on the single next Grokbot step (or needs_input if held / uncovered). Also re-queues a partial nc-4.2 for a recount. Never queues manual/email steps, later steps, or failed/needs_input/paused."""
+    """Set BotQueue=queued on the single next Grokbot step (or needs_input if held / uncovered). Also re-queues a partial nc-4.2 or nc-3.agents for a recount. Never queues manual/email steps, later steps, or failed/needs_input/paused."""
     cat, leg = catalog(), legacy_catalog()
     insts = {i['OnbInstanceId']: i for i in g.items('instances')}
     allrows = {}
@@ -708,30 +718,29 @@ def expected_machines(notes):
     return n
 
 
-def rollout_result_text(atera_n, cynet_n, expected):
-    def fmt(x):
-        return 'unknown' if x is None else str(int(x))
-    return f'Atera {fmt(atera_n)}/{expected}, Cynet {fmt(cynet_n)}/{expected}'
+def agent_result_text(label, count, expected):
+    fmt = 'unknown' if count is None else str(int(count))
+    return f'{label} {fmt}/{expected}'
 
 
-def rollout_verdict(atera_n, cynet_n, expected):
-    """(recommended_status_or_waiting, reason). Zero Atera agents stay waiting (leave the step queued)."""
+def agent_verdict(count, expected):
+    """Single-product check (Atera or Cynet). (recommended_status, reason).
+    Zero agents stay waiting (todo, leave the step queued). Unknown (None) cannot be done: partial with reason unknown."""
     if expected is None or expected < 1:
         return 'needs_input', 'no_expected'
-    if atera_n is None:
-        return 'needs_input', 'atera_error'
-    if atera_n <= 0:
+    if count is None:
+        return 'partial', 'unknown'
+    if count <= 0:
         return 'todo', 'waiting'  # stay todo; quiet re-check
-    atera_ok = atera_n >= expected
-    cynet_ok = cynet_n is not None and cynet_n >= expected
-    if atera_ok and cynet_ok:
+    if count >= expected:
         return 'done', 'complete'
     return 'partial', 'partial'
 
 
 def cynet_endpoint_count(site_name):
     """Read-only count of Cynet endpoints in the AlphaCIS Clients GROUP whose name equals the Atera customer name exactly
-    (bot/cynet_api.py endpoint_count; None when the group does not exist yet). Returns (count or None, reason). Never prints secrets."""
+    (bot/cynet_api.py group_endpoint_count / endpoint_count; None when the group does not exist yet or the helper is missing).
+    Returns (count or None, reason). Never prints secrets."""
     path = pathlib.Path(__file__).resolve().parent / 'cynet_api.py'
     if not path.exists():
         return None, 'cynet_api_missing'
@@ -740,7 +749,9 @@ def cynet_endpoint_count(site_name):
         spec = importlib.util.spec_from_file_location('cynet_api_onb', path)
         m = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(m)
-        fn = getattr(m, 'endpoint_count', None) or getattr(m, 'site_endpoint_count', None) or getattr(m, 'count_endpoints', None) or getattr(m, 'device_count', None)
+        fn = (getattr(m, 'group_endpoint_count', None) or getattr(m, 'endpoint_count', None)
+              or getattr(m, 'site_endpoint_count', None) or getattr(m, 'count_endpoints', None)
+              or getattr(m, 'device_count', None))
         if not callable(fn):
             return None, 'cynet_count_not_implemented'
         n = fn(site_name)
@@ -751,12 +762,11 @@ def cynet_endpoint_count(site_name):
         return None, 'cynet_error'
 
 
-def agent_rollout_cmd(g, iid):
-    """Read-only nc-4.2 check: Atera agent count vs Cynet endpoint count vs Machines supported. Never writes."""
-    i = instance(g, iid)
+def _atera_counts(g, i):
+    """Shared read-only Atera lookup for agent-rollout. Returns a base out dict; may set recommended/reason and skip counts."""
     expected = expected_machines(i.get('Notes'))
     cid, st = atera_info(i)
-    out = {'ok': True, 'instance': i.get('OnbInstanceId'), 'step': 'nc-4.2', 'expected': expected,
+    out = {'ok': True, 'instance': i.get('OnbInstanceId'), 'expected': expected,
            'atera_customer_id': cid, 'atera_status': st, 'atera_count': None, 'cynet_count': None,
            'atera_name': None, 'recommended': None, 'waiting': False, 'reason': '', 'result': ''}
     if st != 'ready' or not str(cid or '').isdigit():
@@ -777,12 +787,81 @@ def agent_rollout_cmd(g, iid):
     cynet_n, cynet_why = cynet_endpoint_count(name) if name else (None, 'no_atera_name')
     out['cynet_count'] = cynet_n
     out['cynet_reason'] = cynet_why
-    rec, why = rollout_verdict(atera_n, cynet_n, expected)
-    out['recommended'] = rec
-    out['waiting'] = why == 'waiting'
-    out['reason'] = why
-    out['result'] = rollout_result_text(atera_n, cynet_n, expected)
     return out
+
+
+def agent_rollout_cmd(g, iid, which=None):
+    """Read-only agent check: Atera (nc-4.2) and/or Cynet (nc-3.agents) vs Machines supported. Never writes."""
+    step_aliases = {'atera': 'nc-4.2', 'cynet': 'nc-3.agents', 'nc-4.2': 'nc-4.2', 'nc-3.agents': 'nc-3.agents'}
+    which = step_aliases.get(which or '') or None
+    i = instance(g, iid)
+    out = _atera_counts(g, i)
+    expected = out.get('expected')
+    if out.get('reason') in ('no_atera_customer', 'no_expected', 'atera_error'):
+        if which:
+            out['step'] = which
+        return out
+    atera_n, cynet_n = out.get('atera_count'), out.get('cynet_count')
+    a_rec, a_why = agent_verdict(atera_n, expected)
+    c_rec, c_why = agent_verdict(cynet_n, expected)
+    steps = {
+        'nc-4.2': {'recommended': a_rec, 'reason': a_why, 'waiting': a_why == 'waiting',
+                   'result': agent_result_text('Atera', atera_n, expected), 'count': atera_n},
+        'nc-3.agents': {'recommended': c_rec, 'reason': c_why, 'waiting': c_why == 'waiting',
+                        'result': agent_result_text('Cynet', cynet_n, expected), 'count': cynet_n,
+                        'cynet_reason': out.get('cynet_reason')},
+    }
+    out['steps'] = steps
+    if which:
+        one = steps[which]
+        out.update(step=which, recommended=one['recommended'], reason=one['reason'],
+                   waiting=one['waiting'], result=one['result'])
+    return out
+
+
+def sync_catalog_steps(g, iid=None, dry_run=False):
+    """Add catalog steps that are missing from existing non-archived, non-legacy onboardings. Never changes existing rows."""
+    cat, leg = catalog(), legacy_catalog()
+    added, skipped = [], []
+    for i in g.items('instances'):
+        inst = i.get('OnbInstanceId')
+        if iid and inst != iid:
+            continue
+        if i.get('Archived'):
+            skipped.append({'instance': inst, 'reason': 'archived'})
+            continue
+        track = i.get('Track')
+        t = (cat.get('tracks') or {}).get(track) or {}
+        if not t.get('steps'):
+            skipped.append({'instance': inst, 'reason': 'unknown_track'})
+            continue
+        rows = {s.get('StepId'): s for s in steps_of(g, inst)}
+        new_ids = [s['id'] for s in t.get('steps', [])]
+        old_ids = [s['id'] for s in ((leg or {}).get('tracks', {}).get(track) or {}).get('steps', [])]
+        if set(rows) & (set(old_ids) - set(new_ids)):
+            skipped.append({'instance': inst, 'reason': 'legacy'})
+            continue
+        order = _catalog_ids(cat, leg, track, {s['id']: {} for s in t['steps']})
+        rank = {sid: n for n, sid in enumerate(order)}
+        for sdef in t['steps']:
+            sid = sdef['id']
+            if sid in rows:
+                continue
+            rec = {'instance': inst, 'step': sid, 'title': sdef.get('title'), 'sort': rank.get(sid, sdef.get('sort', 0))}
+            added.append(rec)
+            if dry_run:
+                continue
+            ts = now()
+            g.create('steps', {
+                'Title': (sdef.get('title') or sid)[:200], 'OnbInstanceId': inst, 'StepId': sid,
+                'Sort': rank.get(sid, sdef.get('sort', 0)), 'Section': sdef.get('section') or '',
+                'StepGroup': sdef.get('group'), 'Tag': sdef.get('tag') or 'BOT', 'Auto': sdef.get('auto') or '',
+                'ApprovalRequired': bool(sdef.get('approval')), 'Approved': False, 'Status': 'todo',
+                'BotQueue': '', 'BotResult': '', 'Notes': '', 'IsCustom': False,
+                'UpdatedByName': WHO, 'UpdatedAtIso': ts,
+            })
+            event(g, inst, sid, f'added missing catalog step {sid}')
+    return {'ok': True, 'dry_run': dry_run, 'added': added, 'skipped': skipped}
 
 
 
@@ -806,7 +885,8 @@ def main():
     a.add_argument('--dry-run', action='store_true'); a.add_argument('--rounds', type=int, default=0, help=argparse.SUPPRESS)
     sp.add_parser('catalog-info').add_argument('--track', default='new-client')
     a = sp.add_parser('find-it-document'); a.add_argument('instance'); a.add_argument('--dest', default='')
-    sp.add_parser('agent-rollout').add_argument('instance')
+    a = sp.add_parser('agent-rollout'); a.add_argument('instance'); a.add_argument('--step', default=None, choices=['nc-4.2', 'nc-3.agents', 'atera', 'cynet'])
+    a = sp.add_parser('sync-steps'); a.add_argument('--instance', default=''); a.add_argument('--dry-run', action='store_true')
     A = ap.parse_args(); out = None
     if A.cmd == 'catalog-info':   # offline: no SharePoint, no env vars
         print(json.dumps(catalog_info(catalog(), legacy_catalog(), A.track), indent=1)); return
@@ -902,7 +982,9 @@ def main():
     elif A.cmd == 'find-it-document':
         out = find_it_document_cmd(g, A.instance, dest=A.dest)
     elif A.cmd == 'agent-rollout':
-        out = agent_rollout_cmd(g, A.instance)
+        out = agent_rollout_cmd(g, A.instance, which=A.step)
+    elif A.cmd == 'sync-steps':
+        out = sync_catalog_steps(g, iid=(A.instance or None), dry_run=A.dry_run)
     elif A.cmd == 'archive':
         def go():
             i = instance(g, A.instance)
