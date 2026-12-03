@@ -45,7 +45,9 @@ Commands:
   checklist INSTANCE_ID STEP_ID ITEM_ID --status done|skipped|todo
                                             set one checklist sub-item (stored in the step's Detail JSON). skipped = N/A.
   note INSTANCE_ID STEP_ID|- TEXT           append a timestamped note ("-" = instance notes)
-  create-instance --name NAME --track new-client|new-employee|software-setup|custom [--atera ID]
+  create-instance --name NAME --track new-client|new-employee|software-setup|custom [--atera ID] [--brand "Alpha CIS"|"Best Fit IT"]
+                                            --brand stores 'Company / brand: <name>' in the instance notes (default Alpha CIS). A Best Fit IT client has its QuickBooks
+                                            and billing steps (nc-2.1, nc-2.invoice, nc-2.5) marked N/A by auto-queue, and its ticket goes under Best Fit IT (#263) with Daniel.
   archive INSTANCE                          mark an onboarding archived (not deleted); list-queue skips it
   process-customer-requests [--dry-run] [--max N]
                                             'New customer' requests made in the app (instance AteraCustomerId = pending_atera): for each one,
@@ -74,6 +76,14 @@ Commands:
                                             Grokbot steps are queued promptly (it only sets flags). Prints one JSON line per run that
                                             found work, and keeps going after errors (logged, retried next round).
                                             Run it as a service on the bot's machine (docs/SETUP.md, 6e).
+  ticket-sync [INSTANCE] [--dry-run]       Atera onboarding ticket (bot/atera_ticket.py). For each active new-client onboarding whose Atera customer exists
+                                            (or just INSTANCE): create ONE internal ticket 'Onboarding - <Client name>' on that customer (idempotent: the ticket id
+                                            is kept in the instance Notes, and an existing ticket with that title is adopted), post an INTERNAL comment for every
+                                            step status change since the last sync ('[Step 7/25] <title>: Done by Grok Bot'), and resolve the ticket with a summary
+                                            comment once every step is Done or N/A. Never e-mails the client: comments are technician-only (IsInternal=true) and
+                                            the ticket's requester is an internal @alphacis.com contact on the customer, never a client contact; with no such
+                                            contact it waits (action waiting_internal_contact). auto-queue runs this on every pass and set-status runs it for the
+                                            changed onboarding. --dry-run reads Atera, writes nothing, and prints the exact payloads. ONB_ATERA_TICKETS=off disables it.
   policy-check EMAIL                        who the auto-approval policy covers (domain / guest); read-only
   catalog-info [--track new-client]        offline: step list (owner, manual, gate, depends) and the old-id -> new-id map; needs no env vars
   agent-rollout INSTANCE [--step nc-4.2|nc-3.agents] [--write-detail]
@@ -765,6 +775,116 @@ def _requeue_partial_rollout(g, i, rows, who, dry_run, queued):
         event(g, i['OnbInstanceId'], sid, f'auto-queued (partial {sid} re-check)')
 
 
+# ---------- Company / brand (Alpha CIS or Best Fit IT) ----------
+# Stored on the instance as a note line 'Company / brand: <name>' (latest wins, default Alpha CIS): no SharePoint schema change needed.
+BRAND_RE = re.compile(r'Company / brand:\s*(Alpha CIS|Best Fit IT)\b', re.I)
+BRAND_NA_STEPS = {'Best Fit IT': ('nc-2.1', 'nc-2.invoice', 'nc-2.5')}   # QuickBooks customer, first invoice, recurring invoicing
+BRAND_NA_MARK = '[auto] Best Fit IT'
+
+
+def brand_of(i):
+    last = 'Alpha CIS'
+    for m in BRAND_RE.finditer((i or {}).get('Notes') or ''):
+        last = 'Best Fit IT' if m.group(1).lower() == 'best fit it' else 'Alpha CIS'
+    return last
+
+
+def brand_na_apply(g, i, rows, dry_run=False):
+    """Best Fit IT clients are not billed through Alpha CIS QuickBooks: mark the QuickBooks / billing steps N/A, once.
+    A step that is already done or N/A is left alone, and a step someone reopens afterwards is not N/A'd again (the mark stays in its notes)."""
+    out = []
+    for sid in BRAND_NA_STEPS.get(brand_of(i), ()):
+        s = rows.get(sid)
+        if not s or (s.get('Status') or 'todo') in COMPLETE or BRAND_NA_MARK in (s.get('Notes') or ''): continue
+        out.append({'instance': i['OnbInstanceId'], 'step': sid, 'outcome': 'N/A (Best Fit IT: QuickBooks and billing are not used)'})
+        if dry_run: continue
+        def go(iid=i['OnbInstanceId'], sid=sid):
+            cur = step(g, iid, sid)
+            g.update('steps', cur, {'Status': 'skipped', 'StatusBy': WHO, 'StatusAtIso': now(), 'BotQueue': '', 'UpdatedByName': WHO, 'UpdatedAtIso': now(),
+                'BotResult': 'N/A: Best Fit IT clients are not billed through Alpha CIS QuickBooks.',
+                'Notes': ((cur.get('Notes') or '') + '\n' + f'[{now()} {WHO}] {BRAND_NA_MARK} client: QuickBooks and billing steps are N/A (not billed through Alpha CIS QuickBooks).').strip()})
+            return cur
+        with_retry(go); s['Status'] = 'skipped'; s['Notes'] = (s.get('Notes') or '') + BRAND_NA_MARK
+        event(g, i['OnbInstanceId'], sid, 'status → skipped (Best Fit IT: no QuickBooks / billing)')
+    return out
+
+
+# ---------- Atera onboarding ticket (see atera_ticket.py) ----------
+_TICKET_AT = {}
+
+
+def _ticket_mod():
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent)); import atera_ticket as T; return T
+
+
+def ticket_client(dry_run=False, request=None):
+    T = _ticket_mod()
+    if request is not None: return T.Atera(request=request, dry_run=dry_run, audit=False)
+    if dry_run: return T.Atera(dry_run=True)
+    if 'live' not in _TICKET_AT: _TICKET_AT['live'] = T.Atera()   # kept for the watcher loop: its contacts cache is reused
+    return _TICKET_AT['live']
+
+
+def ticket_eligible(i, T=None):
+    """New-client onboardings that are not archived, not skipped, and whose Atera customer id is a real number."""
+    T = T or _ticket_mod()
+    cid, st = atera_info(i)
+    if i.get('Archived'): return False, 'archived'
+    if i.get('Track') != 'new-client': return False, 'not a new-client onboarding'
+    if i.get('OnbInstanceId') in T.skip_ids(): return False, 'skipped (ONB_TICKET_SKIP)'
+    if st != 'ready' or not str(cid).isdigit(): return False, 'no Atera customer yet'
+    return True, ''
+
+
+def ticket_rows(cat, leg, i, rows):
+    """Ordered step dicts for atera_ticket.sync_instance (guide order, same as the numbering shown in the guide)."""
+    out = []
+    for sid in ordered_step_ids(cat, leg, i.get('Track'), rows):
+        s = rows[sid]; d = detail(cat, i.get('Track'), s, leg)
+        man = (s.get('Tag') not in BOT_TAGS) if s.get('IsCustom') else is_manual(s, d)
+        out.append({'sid': sid, 'title': (s.get('Title') or d.get('title') or sid), 'code': _ticket_mod().code_of(s.get('Status')),
+                    'who': (s.get('StatusBy') or s.get('UpdatedByName') or WHO), 'result': s.get('BotResult') or '', 'owner': 'Team' if man else 'Grokbot'})
+    return out
+
+
+def ticket_sync_all(g, iid=None, dry_run=False, insts=None, allrows=None, request=None):
+    """Create / update / resolve the Atera onboarding ticket of every eligible onboarding (or just iid). Never raises."""
+    T = _ticket_mod(); out = []
+    if not T.enabled(): return {'ok': True, 'enabled': False, 'results': []}
+    try:
+        cat, leg = catalog(), legacy_catalog()
+        insts = insts if insts is not None else {x['OnbInstanceId']: x for x in g.items('instances')}
+        if iid and iid not in insts: raise SystemExit(f'no instance {iid}')
+        if allrows is None:
+            allrows = {}
+            for r in g.items('steps'): allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
+        at = ticket_client(dry_run=dry_run, request=request)
+        for k, i in insts.items():
+            if iid and k != iid: continue
+            ok, why = ticket_eligible(i, T)
+            if not ok:
+                if iid: out.append({'instance': k, 'name': i.get('Title'), 'action': 'skipped', 'reason': why})
+                continue
+            rows = allrows.get(k, {})
+            if not rows:
+                if iid: out.append({'instance': k, 'name': i.get('Title'), 'action': 'skipped', 'reason': 'no steps yet'})
+                continue
+            def save(st, k=k):
+                def go():
+                    cur = instance(g, k)
+                    g.update('instances', cur, {'Notes': T.write_state(cur.get('Notes'), st, now(), WHO), 'UpdatedByName': WHO, 'UpdatedAtIso': now()})
+                with_retry(go)
+            inst = {'iid': k, 'name': (i.get('Title') or '').strip(), 'cid': int(atera_info(i)[0]), 'notes': i.get('Notes') or '',
+                    'brand': T.brand_of(i.get('Notes')), 'created': i.get('CreatedAtIso')}
+            r = T.sync_instance(at, inst, ticket_rows(cat, leg, i, rows), save)
+            if r.get('action') in ('created_ticket', 'synced') and not dry_run:
+                event(g, k, '', f"atera ticket #{r.get('ticket_id')}: " + ('opened' if r['action'] == 'created_ticket' else f"{r.get('comments', 0)} update(s)" + (', resolved' if r.get('resolved') else '')))
+            if r.get('action') != 'no_change' or iid or r.get('adopted_existing_ticket'): out.append(r)
+    except (Exception, SystemExit) as e:
+        out.append({'action': 'error', 'reason': str(e)[:300]})
+    return {'ok': not any(r.get('action') == 'error' for r in out), 'dry_run': dry_run, 'results': out}
+
+
 def auto_queue_steps(g, dry_run=False):
     """Set BotQueue=queued on the single next Grokbot step (or needs_input if held / uncovered).
     The next section is never queued until every step in the current section is done, N/A, or a
@@ -775,7 +895,7 @@ def auto_queue_steps(g, dry_run=False):
     allrows = {}
     for r in g.items('steps'):
         allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
-    queued, held, skipped = [], [], []
+    queued, held, skipped, brand_all = [], [], [], []
     for iid, i in insts.items():
         if i.get('Archived'):
             continue
@@ -784,13 +904,19 @@ def auto_queue_steps(g, dry_run=False):
             continue
         rows = allrows.get(iid, {})
         who = requester(i, None)
+        brand_na = brand_na_apply(g, i, rows, dry_run)   # Best Fit IT: QuickBooks / billing steps become N/A before anything is queued
+        brand_all += brand_na
         sid = next_open_step(cat, leg, i.get('Track'), rows)
         # Section gate: do not queue a step in a later section while any earlier-section step is incomplete.
         # (next_open_step already walks guide order; this is an explicit check in case order and stages drift.)
         if sid and not earlier_section_incomplete(sid, rows, i.get('Track')):
             _maybe_queue_bot_step(g, cat, leg, i, rows[sid], sid, who, dry_run, queued, held)
         _requeue_partial_rollout(g, i, rows, who, dry_run, queued)
-    return {'ok': True, 'dry_run': dry_run, 'queued': queued, 'needs_input': held, 'skipped_instances': skipped}
+    res = {'ok': True, 'dry_run': dry_run, 'queued': queued, 'needs_input': held, 'skipped_instances': skipped}
+    if brand_all: res['brand_na'] = brand_all
+    ts = ticket_sync_all(g, dry_run=dry_run, insts=insts, allrows=allrows)   # Atera onboarding ticket: never breaks queueing
+    if ts.get('results'): res['ticket_sync'] = ts['results']
+    return res
 
 
 def watch_customer_requests(A):
@@ -810,7 +936,7 @@ def watch_customer_requests(A):
         try:
             g = g or Graph()
             aq = auto_queue_steps(g, dry_run=A.dry_run)
-            if aq.get('queued') or aq.get('needs_input'):
+            if aq.get('queued') or aq.get('needs_input') or aq.get('ticket_sync'):
                 print(json.dumps(dict(aq, ts=now(), watching='auto-queue')), flush=True)
         except (Exception, SystemExit) as e:
             g = None
@@ -1250,9 +1376,10 @@ def main():
     a = sp.add_parser('checklist'); a.add_argument('instance'); a.add_argument('step'); a.add_argument('item')
     a.add_argument('--status', required=True, choices=['done', 'skipped', 'todo'])
     a = sp.add_parser('note'); a.add_argument('instance'); a.add_argument('step'); a.add_argument('text')
-    a = sp.add_parser('create-instance'); a.add_argument('--name', required=True); a.add_argument('--track', required=True); a.add_argument('--atera', default='')
+    a = sp.add_parser('create-instance'); a.add_argument('--name', required=True); a.add_argument('--track', required=True); a.add_argument('--atera', default=''); a.add_argument('--brand', default='Alpha CIS', choices=['Alpha CIS', 'Best Fit IT'])
     sp.add_parser('archive').add_argument('instance')
     sp.add_parser('policy-check').add_argument('email')
+    a = sp.add_parser('ticket-sync'); a.add_argument('instance', nargs='?', default=''); a.add_argument('--dry-run', action='store_true')
     a = sp.add_parser('auto-queue'); a.add_argument('--dry-run', action='store_true')
     a = sp.add_parser('process-customer-requests'); a.add_argument('--dry-run', action='store_true'); a.add_argument('--max', type=int, default=5)
     a = sp.add_parser('watch-customer-requests'); a.add_argument('--every', type=int, default=60); a.add_argument('--max', type=int, default=5)
@@ -1364,6 +1491,9 @@ def main():
         if f.get('_policy_event'): event(g, A.instance, A.step, f['_policy_event'])
         event(g, A.instance, A.step, ', '.join(x for x in (f"status → {A.status}" if A.status else '', f"bot {A.queue}" if A.queue else '', 'result updated' if res is not None else '') if x))
         out = {'ok': True, 'set': {k: v for k, v in f.items() if k not in ('BotResult', 'Notes', '_policy_event')}}
+        if A.status:   # step status changed: add the Atera ticket comment now (a failure never undoes the status change)
+            ts = ticket_sync_all(g, iid=A.instance)
+            out['ticket_sync'] = [{k: v for k, v in r.items() if k in ('action', 'ticket_id', 'comments', 'resolved', 'reason')} for r in ts['results']]
     elif A.cmd == 'checklist':
         def go():
             i = instance(g, A.instance)
@@ -1391,6 +1521,8 @@ def main():
         with_retry(go); event(g, A.instance, '' if A.step == '-' else A.step, 'notes updated'); out = {'ok': True}
     elif A.cmd == 'policy-check':
         out = dict(policy(A.email, g), email=A.email)
+    elif A.cmd == 'ticket-sync':
+        out = ticket_sync_all(g, iid=(A.instance or None), dry_run=A.dry_run)
     elif A.cmd == 'auto-queue':
         out = auto_queue_steps(g, dry_run=A.dry_run)
     elif A.cmd == 'process-customer-requests':
@@ -1411,7 +1543,7 @@ def main():
         if not t: raise SystemExit('unknown track; choose ' + ', '.join(cat['tracks']))
         base = re.sub(r'[^a-z0-9]+', '-', A.name.lower()).strip('-')[:50] or 'onboarding'
         iid = base + '-' + ''.join(random.choice(string.ascii_lowercase + string.digits) for _ in range(5)); ts = now()
-        g.create('instances', {'Title': A.name[:200], 'OnbInstanceId': iid, 'Track': A.track, 'AteraCustomerId': A.atera, 'Notes': '', 'Archived': False,
+        g.create('instances', {'Title': A.name[:200], 'OnbInstanceId': iid, 'Track': A.track, 'AteraCustomerId': A.atera, 'Notes': (f'[{ts} {WHO}] Company / brand: {A.brand}' if A.brand != 'Alpha CIS' else ''), 'Archived': False,
                                'CreatedByName': WHO, 'CreatedAtIso': ts, 'UpdatedByName': WHO, 'UpdatedAtIso': ts})
         custom = A.track == 'custom'
         reqs = []

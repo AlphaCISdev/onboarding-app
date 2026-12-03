@@ -481,6 +481,17 @@ function ateraState(i) {
   return {k: 'ready', cls: 'ok', text: /^\d+$/.test(a) ? `Ready (Atera #${a})` : `Atera ${a}`};
 }
 const ateraBadge = i => { const s = ateraState(i); return s ? `<span class="pill ${s.cls}" data-atera="${s.k}">${esc(s.text)}</span>` : ''; };
+// The Atera onboarding ticket (botctl ticket-sync) is recorded in the instance notes as 'Atera onboarding ticket: #<id> (...)'.
+const ateraTicketOf = i => { const m = String((i && i.notes) || '').match(/Atera onboarding ticket:\s*#(\d+)/); return m ? m[1] : ''; };
+// Company / brand (Alpha CIS or Best Fit IT): a note line 'Company / brand: <name>' on the instance (latest wins, default Alpha CIS).
+// Best Fit IT clients are not billed through Alpha CIS QuickBooks: Grokbot marks their QuickBooks and billing steps N/A, and files the Atera ticket under Best Fit IT.
+const BRANDS = ['Alpha CIS', 'Best Fit IT'];
+function brandOf(I) {
+  let last = BRANDS[0]; const re = /Company \/ brand:\s*(Alpha CIS|Best Fit IT)\b/gi; let m; const notes = String((I && I.notes) || '');
+  while ((m = re.exec(notes))) last = BRANDS.find(b => b.toLowerCase() === m[1].toLowerCase()) || last;
+  return last;
+}
+const ticketBadge = i => { const t = ateraTicketOf(i); return t ? `<a class="pill ok" data-ticket="${esc(t)}" href="https://app.atera.com/#/ticket/${esc(t)}" target="_blank" rel="noopener" title="Open the Atera onboarding ticket">Ticket #${esc(t)}</a>` : ''; };
 const normName = s => String(s || '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\b(inc|llc|ltd|llp|corp|corporation|co|company|pc|pllc|the)\b/g, ' ').split(/\s+/).filter(Boolean).join(' ');
 function catStep(track, id) { const t = S.catalog.tracks[track]; return t ? t.steps.find(s => s.id === id) : null; }
 function legStep(track, id) { const t = S.legacy && S.legacy.tracks && S.legacy.tracks[track]; return t ? t.steps.find(s => s.id === id) : null; }
@@ -1133,8 +1144,9 @@ function pageHtml(M) {
   const sub = I.track === 'new-client' ? `MSP [${esc(p.type)}] · Atera rank ${rank(p)}${p.start ? ' · starts ' + esc(p.start) : ''}${p.machines ? ' · ' + esc(p.machines) + ' machines' : ''}` : esc(T ? T.title : I.track);
   return `<div class="head"><a href="#/" class="sm">← All clients</a>
     <div class="headrow"><div><h1>${esc(I.name)}</h1><div class="sm mute">${sub}</div>${I.track === 'new-client' ? '<div class="sm mute">Sections run in order; the next section starts only when this one is complete.</div>' : ''}</div>
-      <div class="acts">${ateraBadge(I)}<span class="pill ${STATUS_CLS[M.status] || ''}">${esc(M.status)}</span><span class="bigpct">${M.P.percent}%</span></div></div>
+      <div class="acts">${ateraBadge(I)}${ticketBadge(I)}<span class="pill ${STATUS_CLS[M.status] || ''}">${esc(M.status)}</span><span class="bigpct">${M.P.percent}%</span></div></div>
     <label class="check autorun"><input type="checkbox" data-autorun="1"${autoRunOf(I) ? ' checked' : ''}> Auto-run Grokbot steps</label>
+    ${I.track === 'new-client' ? `<label class="check autorun">Company / brand <select data-brand="1">${BRANDS.map(b => `<option${b === brandOf(I) ? ' selected' : ''}>${esc(b)}</option>`).join('')}</select>${brandOf(I) === 'Best Fit IT' ? ' <span class="sm mute">QuickBooks and billing steps are N/A</span>' : ''}</label>` : ''}
     ${M.stages.length ? trackerHtml(M, true) : ''}</div>
   ${nextHtml(M)}${ateraHtml(M)}${I.track === 'new-client' ? setupHtml(M) : ''}
   ${M.stages.map(s => stageHtml(M, s)).join('')}
@@ -1298,6 +1310,11 @@ function wireEvents() {
       act(() => patchInst({notes: appendNote(I.notes, 'Auto-run Grokbot steps: ' + (on ? 'on' : 'off'))}, on ? 'auto-run Grokbot steps turned on' : 'auto-run Grokbot steps turned off'));
       return;
     }
+    if (el && el.dataset && el.dataset.brand && I) {
+      const b = BRANDS.includes(el.value) ? el.value : BRANDS[0];
+      if (b !== brandOf(I)) act(() => patchInst({notes: appendNote(I.notes, 'Company / brand: ' + b)}, 'company / brand set to ' + b));
+      return;
+    }
     if (!I) return;
     if (el.dataset.f === 'type' || el.dataset.svc) { el.dispatchEvent(new Event('input', {bubbles: true})); }
     if (el.dataset.equip) { const rb = RUNBOOK[el.dataset.equip], p = Object.assign({}, profileOf(I), {['eq_' + rb.k]: el.value}); S.open['t-' + el.dataset.equip] = true; act(() => saveProfile(I, p, `${rb.what}: ${el.value || 'cleared'}`)); }
@@ -1376,8 +1393,9 @@ async function createCustomerRequest(d) {
   const name = oneLine(d.name), domain = oneLine(d.domain).toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
   const cname = oneLine(d.cname), cemail = oneLine(d.cemail).toLowerCase(), notes = oneLine(d.notes);
   if (S.instances.some(i => !i.archived && normName(i.name) === normName(name))) throw new Error('A customer with that name already exists in this tool. Open it from the list instead.');
+  const brand = BRANDS.includes(d.brand) ? d.brand : BRANDS[0];
   const note = ['New customer request (pending Atera)', `Customer: ${name}`, domain && `Domain: ${domain}`, `Contact: ${cname} <${cemail}>`,
-    `Requested by: ${S.email || S.who}`, notes && `Notes: ${notes}`].filter(Boolean).join('\n');
+    `Company / brand: ${brand}`, `Requested by: ${S.email || S.who}`, notes && `Notes: ${notes}`].filter(Boolean).join('\n');
   return createInstance(name, 'new-client', AT_PENDING, {withSteps: d.start === 'on' || d.start === true, note});
 }
 
