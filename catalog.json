@@ -225,24 +225,26 @@
      "group": null,
      "title": "Create the Cynet site/group, using the exact Atera customer name",
      "tag": "BOT",
-     "auto": "browser",
+     "auto": "api",
      "approval": true,
      "method": [
-      "Works in the signed-in Cynet console session on the box (browser).",
-      "Look up the official customer name in Atera (the onboarding's Atera customer ID from nc-1.3). The Cynet site/group name must be identical to that Atera customer name. Never invent, shorten or otherwise change it.",
-      "Search Cynet for an existing site/group with that exact name first. Never create a duplicate.",
-      "Write that exact Atera name in the result, then create the site with exactly that name. If the name cannot be read from Atera, or a Cynet site already has it, stop with needs_input. No approval is needed for @alphacis.com or guest requesters; any other requester needs the Approved tick.",
-      "Store the site token in Atera (customer field \"Cynet Token\"), never in the app, notes or chat."
+      "Uses the Cynet API, not the browser: python3 /workspace/onboarding-site/bot/cynet_api.py (API user credentials are read from /home/box/.config/cynet and are never printed).",
+      "Look up the official customer name in Atera (the onboarding's Atera customer ID from nc-1.3, python3 /workspace/onboarding/atera_check.py customer <id>). The Cynet site name must be identical to that Atera customer name. Never invent, shorten or otherwise change it.",
+      "Search first: cynet_api.py find-site --name \"<Atera name>\". Never create a duplicate (create-site repeats the exact, case-insensitive duplicate check and refuses).",
+      "Create: run cynet_api.py create-site --name \"<exact Atera name>\" --instance <instance> --step nc-3.1 as a dry run, read its checks, then repeat with --execute. It refuses unless the name equals the Atera name exactly, the requester is covered by the auto-approval policy (or the step is ticked), and no site has that name. Every write is logged in state/cynet-write-audit.jsonl. Write the Atera name in the result.",
+      "Token: cynet_api.py get-site-token --name \"<Atera name>\" --instance <instance> saves the site token to a box-only file (chmod 600) and prints only its path. Put the token in Atera (customer field \"Cynet Token\"), never in the app, notes or chat.",
+      "If the API cannot be used (parent site GUID not configured, 401/403, or an error), do not guess: set needs_input with the error. The browser guide below is the manual fallback."
      ],
      "inputs": [],
      "done": "Cynet site/group exists with a name identical to the Atera customer name.",
-     "human": "Sign in to Cynet on the box once (MFA) if needed.",
+     "human": "Only if the API cannot be used: sign in to Cynet on the box (MFA) and use the browser guide.",
      "guide": [
-      "Open https://app.atera.com/new/kb/article/158.",
+      "API (preferred): cynet_api.py find-site, then create-site (dry run, then --execute), then get-site-token.",
+      "Browser fallback: open https://app.atera.com/new/kb/article/158.",
       "Cynet console > Settings > Groups > Add group > client name > Save."
      ],
      "template_note": "Follow the steps in this KB to create a new Group (aka company) inside Cynet\nhttps://app.atera.com/new/kb/article/158",
-     "gate_label": "Runs without approval when the requester is on @alphacis.com or is a guest. Any other requester must tick here first. The Cynet site name must still equal the Atera customer name exactly (Grokbot reads it from Atera).",
+     "gate_label": "Runs without approval when the requester is on @alphacis.com or is a guest. Any other requester must tick here first. The Cynet site name must still equal the Atera customer name exactly (cynet_api.py reads it from Atera and refuses otherwise).",
      "depends": [
       "nc-1.3"
      ],
