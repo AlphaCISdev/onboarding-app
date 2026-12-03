@@ -850,17 +850,20 @@ function stepRow(M, v) {
   const key = 't-' + v.id, cls = STEP_CLS[v.state] || '', mail = isMailStep(v);
   const auto = v.state === 'na' && String(v.notes || '').includes(AUTO_SKIP);
   const sent = mail && v.state === 'done' ? (sentInfo(v) || (v.statusBy || v.statusAt ? {by: v.statusBy || 'someone', at: v.statusAt} : null)) : null;
-  const sub = v.state === 'na' ? (auto ? "Not in this client's agreement" : 'Marked N/A') : v.state === 'blocked' ? waitLabel(M.I, new Map(M.steps.map(s => [s.id, s])), v.waiting)
+  let sub = v.state === 'na' ? (auto ? "Not in this client's agreement" : 'Marked N/A') : v.state === 'blocked' ? waitLabel(M.I, new Map(M.steps.map(s => [s.id, s])), v.waiting)
     : v.state === 'paused' ? 'Paused — Grokbot will not start this until you resume it' : v.state === 'queued' ? 'Queued for Grokbot' : v.state === 'working' ? 'Grokbot is working on it' : v.state === 'failed' ? 'Grokbot could not finish: open for the result'
     : v.state === 'needs' ? 'Needs input' + (parseNotes(v.notes).slice(-1)[0] ? ': ' + parseNotes(v.notes).slice(-1)[0].text.split('\n')[0] : '')
-    : v.state === 'partial' ? ('Partially complete' + (String(v.botResult || '').trim() ? ' · ' + String(v.botResult).split('\n')[0] : ''))
+    : v.state === 'partial' ? (String(v.botResult || '').trim().split('\n')[0] || '')
     : v.state === 'done' && sent ? sentLabel(sent)
     : v.state === 'done' ? (String(v.botResult || '').split('\n')[0] || (v.statusBy ? `Done by ${v.statusBy} ${fmt(v.statusAt)}` : 'Done'))
     : v.gate && !v.approved ? 'Waiting for approval' : mail || v.email || mailOf(M, v) ? 'Email ready to send' : v.bot && autoRunOf(M.I) ? 'Grokbot will start this automatically' : v.bot ? 'Ready for Grokbot' : 'Ready';
   if (v.id === 'nc-3.handoff' && !['done', 'na', 'blocked', 'failed', 'needs', 'paused'].includes(v.state)) sub = handoffWait(M.I);
   const mark = mail && v.current && v.state !== 'done' ? ` <button type="button" class="small pri" data-sent="${esc(v.id)}">Mark as sent</button>` : '';
   const open = S.open[key] ?? (mail && v.state !== 'done');
-  return `<details class="task ${cls}" data-key="${key}" id="${key}"${open ? ' open' : ''}><summary><span class="dot">${v.state === 'done' ? '✓' : v.state === 'partial' ? '◑' : cls === 'failed' ? '!' : ''}</span><span><span class="caret">▸</span>${esc(v.title)}</span>${owner(v)}${v.state === 'partial' ? ' <span class="pill partial">Partially complete</span>' : ''}<span class="sub">${esc(sub)}${mark}</span></summary>
+  const subInner = v.state === 'partial'
+    ? `<span class="pill partial">Partially complete</span>${sub ? ` <span class="part-counts">${esc(sub)}</span>` : ''}`
+    : esc(sub);
+  return `<details class="task ${cls}" data-key="${key}" id="${key}"${open ? ' open' : ''}><summary><span class="dot">${v.state === 'done' ? '✓' : v.state === 'partial' ? '◑' : cls === 'failed' ? '!' : ''}</span><span><span class="caret">▸</span>${esc(v.title)}</span>${owner(v)}<span class="sub">${subInner}${mark}</span></summary>
     <div class="tbody">${stepBody(M, v)}</div></details>`;
 }
 function stageHtml(M, s) {
@@ -1119,6 +1122,7 @@ async function seedMock() {
   set('nc-1.3', {status: 'done', botQueue: 'completed', botResult: 'Atera customer #231 created: rank GOLD, contract MSP [Security + Unlimited], default SLA and threshold profile.', updatedBy: 'Grokbot'});
   set('nc-1.4', {status: 'done', botQueue: 'completed', botResult: 'Install link: https://alphacis.servicedesk.atera.com/GetAgent/Msi/?customerId=231', updatedBy: 'Grokbot'});
   set('nc-2.invoice', {botQueue: 'queued', approvedBy: 'test.user@alphacis.com'});
+  set('nc-4.2', {status: 'partial', botQueue: 'completed', botResult: 'Atera 1/5 (assumed for testing), Cynet 0/5', updatedBy: 'Grokbot'});
   ['nc-5.2', 'nc-5.voip'].forEach(s => set(s, {status: 'skipped', notes: appendNote('', AUTO_SKIP)}));
 }
 

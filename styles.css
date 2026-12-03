@@ -130,8 +130,10 @@ details[open] > summary .caret { transform: rotate(90deg); }
 .task.partial .dot { background: var(--part-s); border-color: var(--part); color: var(--part); font-size: 12px; }
 .task.partial .sub { color: var(--part); font-weight: 600; }
 .task.na > summary, .task.blocked > summary { color: var(--mute); }
-.task .sub { grid-column: 2 / -1; font-size: 14px; color: var(--mute); font-weight: 400; overflow-wrap: anywhere; }
-.task .sub button { margin-left: 8px; vertical-align: middle; }
+.task .sub { grid-column: 2 / -1; font-size: 14px; color: var(--mute); font-weight: 400; display: flex; flex-wrap: wrap; align-items: center; column-gap: 8px; row-gap: 4px; min-width: 0; }
+.task .sub .pill { flex: 0 0 auto; margin: 0; vertical-align: middle; }
+.task .sub .part-counts { flex: 1 1 12em; min-width: 0; overflow-wrap: break-word; }
+.task .sub button { margin-left: 0; vertical-align: middle; }
 .sent-by { font-size: 14px; color: var(--ok); font-weight: 600; }
 .mail .ma .sent-by { margin-right: 8px; }
 
