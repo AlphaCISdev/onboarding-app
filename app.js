@@ -796,6 +796,65 @@ function rolloutCounts(v) {
   const c = t.match(/Cynet\s+(\d+|unknown)\s*\/\s*(\d+)/i);
   return {atera: a ? a[1] : null, cynet: c ? c[1] : null, n: (a && a[2]) || (c && c[2]) || null};
 }
+function fmtSeen(t) {
+  if (!t) return '';
+  const d = new Date(t);
+  return Number.isNaN(d.getTime()) ? String(t) : fmt(t);
+}
+function machinesFrom(s) {
+  const d = detailObj(s);
+  if (!d || !Array.isArray(d.machines)) return null;
+  return {machines: d.machines, checked_at: d.checked_at || null};
+}
+function instMachines(M, v) {
+  const mine = v ? machinesFrom(v) : null;
+  if (mine && mine.machines.length) return mine;
+  if (v && v.id === 'nc-3.3' && M && M.steps) {
+    for (const sid of ['nc-4.2', 'nc-3.agents']) {
+      const s = M.steps.find(x => x.id === sid);
+      const got = s && machinesFrom(s);
+      if (got && got.machines.length) return got;
+    }
+  }
+  return mine;
+}
+function ynPill(v) {
+  if (v === true) return '<span class="pill ok">Yes</span>';
+  if (v === false) return '<span class="pill">No</span>';
+  return '<span class="mute">—</span>';
+}
+function machinesHtml(M, v) {
+  const got = instMachines(M, v);
+  const list = (got && got.machines) || [];
+  const p = (M && M.prof) || {};
+  const counts = rolloutCounts(v);
+  const aFromList = list.filter(m => m.atera === true).length;
+  const cFromList = list.filter(m => m.cynet === true).length;
+  const aN = list.length ? aFromList : (counts.atera != null && counts.atera !== 'unknown' ? Number(counts.atera) : null);
+  const cN = list.length ? cFromList : (counts.cynet != null && counts.cynet !== 'unknown' ? Number(counts.cynet) : null);
+  const den = p.machines || counts.n || (list.length ? String(list.length) : '');
+  const missC = list.filter(m => m.missing === 'cynet').length;
+  const missA = list.filter(m => m.missing === 'atera').length;
+  const bits = [];
+  if (aN != null && den !== '') bits.push('Atera ' + aN + '/' + den);
+  else if (aN != null) bits.push('Atera ' + aN);
+  if (cN != null && den !== '') bits.push('Cynet ' + cN + '/' + den);
+  else if (cN != null) bits.push('Cynet ' + cN);
+  if (missC) bits.push(missC + ' missing Cynet');
+  if (missA) bits.push(missA + ' missing Atera');
+  const when = got && got.checked_at ? `<span class="when">Checked ${esc(fmtSeen(got.checked_at))}</span>` : '';
+  const head = (bits.length || when) ? `<div class="mach-sum">${esc(bits.join(' · '))}${when ? (bits.length ? ' · ' : '') + when : ''}</div>` : '';
+  if (!list.length) {
+    if (!den && aN == null && cN == null) return '';
+    return `${head}<div class="kv"><div><span>Expected machines</span>${esc(den || '-')}</div>${aN != null ? `<div><span>Atera</span>${esc(aN + '/' + (den || ''))}</div>` : ''}${cN != null ? `<div><span>Cynet</span>${esc(cN + '/' + (den || ''))}</div>` : ''}</div>`;
+  }
+  const rows = list.map(m => {
+    const flag = m.missing === 'cynet' ? 'missing Cynet' : (m.missing === 'atera' ? 'missing Atera' : '');
+    const on = m.online === true ? 'Online' : (m.online === false ? 'Offline' : '—');
+    return `<tr${flag ? ' class="miss"' : ''}><td class="name">${esc(m.machine || '')}</td><td>${ynPill(m.atera)}</td><td>${ynPill(m.cynet)}</td><td>${esc(on)}</td><td>${esc(fmtSeen(m.last_seen) || '—')}</td><td>${flag ? `<span class="pill warn">${esc(flag)}</span>` : ''}</td></tr>`;
+  }).join('');
+  return `<div class="mach">${head}<div class="mach-scroll"><table class="mini mach-tbl"><thead><tr><th>Machine</th><th>Atera</th><th>Cynet</th><th>Online</th><th>Last seen</th><th></th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
+}
 
 // ---------- data refresh ----------
 function routeId() { const h = decodeURIComponent(location.hash.slice(1)); return (h && h !== '/') ? h : null; }
@@ -915,15 +974,12 @@ function ctxHtml(M, v) {
       <tr><td><b>Total</b> · Net 10 · saved as a draft, you send it</td><td class="r"><b>${money(b.total)}</b></td></tr></tbody></table>` : '<div class="mute">Add the start date and fees in Client & agreement to see the invoice.</div>';
     case 'nc-2.5': return b ? `<div class="kv"><div><span>Amount</span><b>${money(p.fee)}</b> per month</div><div><span>Schedule</span>Monthly on the 20th</div><div><span>First run</span>${esc(b.rec)}</div><div><span>Terms</span>Net 10, emailed automatically</div></div>` : '';
     case 'nc-4.1': { const l = installLink(M); return l ? `<div class="link"><b>Install link</b><code>${esc(l)}</code><button class="small" data-copy="${esc(l)}">Copy</button></div>` : ''; }
-    case 'nc-4.2': {
-      const counts = rolloutCounts(v), exp = p.machines || counts.n || '';
-      if (!exp && !counts.atera) return '<div class="mute">Add the number of machines in Client & agreement so Grokbot can compare the count.</div>';
-      return `<div class="kv"><div><span>Expected machines</span>${esc(exp || '-')}</div><div><span>Atera</span>${esc(counts.atera != null ? counts.atera + '/' + (counts.n || exp) : '—')}</div><div><span>Users</span>${esc(p.users || '-')}</div></div>`;
-    }
-    case 'nc-3.agents': {
-      const counts = rolloutCounts(v), exp = p.machines || counts.n || '';
-      if (!exp && !counts.cynet) return '<div class="mute">Add the number of machines in Client & agreement so Grokbot can compare the count.</div>';
-      return `<div class="kv"><div><span>Expected machines</span>${esc(exp || '-')}</div><div><span>Cynet</span>${esc(counts.cynet != null ? counts.cynet + '/' + (counts.n || exp) : '—')}</div><div><span>Users</span>${esc(p.users || '-')}</div></div>`;
+    case 'nc-4.2':
+    case 'nc-3.agents':
+    case 'nc-3.3': {
+      const html = machinesHtml(M, v);
+      if (html) return html;
+      return '<div class="mute">Add the number of machines in Client & agreement so Grokbot can compare the count. The machine list appears here after the next agent check.</div>';
     }
     case 'nc-6.reports': return `<div class="kv"><div><span>Atera</span>System at a Glance, Customer Health, Agent Health</div><div><span>Cynet</span>${svcList(p).includes('cynet') ? 'Monthly security summary' : 'Not in scope'}</div><div><span>Schedule</span>1st of every month</div><div><span>Sent to</span>${esc(p.contact || '-')}<br>${esc(p.email || 'no email on file')}</div></div>`;
     case 'nc-3.handoff': return `<div class="snote">${esc(handoffWait(I))}</div>`;
@@ -1339,13 +1395,31 @@ async function seedMock() {
   set('nc-1.3', {status: 'done', botQueue: 'completed', botResult: 'Atera customer #231 created: rank GOLD, contract MSP [Security + Unlimited], default SLA and threshold profile.', updatedBy: 'Grokbot'});
   set('nc-1.4', {status: 'done', botQueue: 'completed', botResult: 'Install link: https://alphacis.servicedesk.atera.com/GetAgent/Msi/?customerId=231', updatedBy: 'Grokbot'});
   set('nc-2.invoice', {botQueue: 'queued', approvedBy: 'test.user@alphacis.com'});
-  set('nc-4.2', {status: 'partial', botQueue: 'completed', botResult: 'Atera 1/5 (assumed for testing)', updatedBy: 'Grokbot'});
+  const sampleMachines = {
+    checked_at: '2026-12-03T16:10:00Z',
+    machines: [
+      {machine: 'BW-FRONTDESK', atera: true, cynet: true, online: true, last_seen: '2026-12-03T16:05:00Z', missing: ''},
+      {machine: 'BW-DRMAYA', atera: true, cynet: true, online: true, last_seen: '2026-12-03T16:02:00Z', missing: ''},
+      {machine: 'BW-SERVER01', atera: true, cynet: false, online: true, last_seen: '2026-12-03T15:58:00Z', missing: 'cynet'},
+      {machine: 'BW-LAB-PC', atera: true, cynet: false, online: false, last_seen: '2026-12-02T18:40:00Z', missing: 'cynet'},
+      {machine: 'BW-OLD-LAPTOP', atera: false, cynet: true, online: false, last_seen: '2026-12-03T11:12:00Z', missing: 'atera'}
+    ]
+  };
+  set('nc-4.2', {status: 'partial', botQueue: 'completed', botResult: 'Atera 4/11', detail: sampleMachines, updatedBy: 'Grokbot'});
+  set('nc-3.agents', {status: 'partial', botQueue: 'completed', botResult: 'Cynet 3/11', detail: sampleMachines, updatedBy: 'Grokbot'});
   ['nc-5.2', 'nc-5.voip'].forEach(s => set(s, {status: 'skipped', notes: appendNote('', AUTO_SKIP)}));
   const shot = new URLSearchParams(location.search).get('shot');
   if (shot === 'checklist') {
     set('nc-4.access', {status: 'todo', detail: {checklist: {'readout-firewall': 'done', 'intake-hipaa': 'skipped'}}});
     S.open['st-intake'] = true;
     S.open['t-nc-4.access'] = true;
+    history.replaceState(null, '', location.pathname + location.search + '#' + id);
+  }
+  if (shot === 'machines') {
+    set('nc-4.2', {status: 'partial', botQueue: 'completed', botResult: 'Atera 4/11', detail: sampleMachines, updatedBy: 'Grokbot'});
+    set('nc-3.agents', {status: 'partial', botQueue: 'completed', botResult: 'Cynet 3/11', detail: sampleMachines, updatedBy: 'Grokbot'});
+    S.open['st-rollout'] = true;
+    S.open['t-nc-4.2'] = true;
     history.replaceState(null, '', location.pathname + location.search + '#' + id);
   }
   if (shot === 'cynet-na') {
@@ -1407,9 +1481,9 @@ function wireAdmin() {
   };
 }
 async function boot() {
-  try { S.catalog = await (await fetch('catalog.json?v=20261203s', {cache: 'no-store'})).json(); }
+  try { S.catalog = await (await fetch('catalog.json?v=20261203t', {cache: 'no-store'})).json(); }
   catch (e) { screen('<h2>Could not load catalog.json</h2><p>' + esc(e.message) + '</p>'); return; }
-  try { const r = await fetch('catalog-legacy.json?v=20261203s', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
+  try { const r = await fetch('catalog-legacy.json?v=20261203t', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
   wireAdmin(); wireEvents();
   if (MOCK) {
     $('#mode').textContent = 'TEST MODE · in memory · nothing is saved'; $('#mode').classList.remove('hide');

@@ -81,6 +81,17 @@ tr.row { cursor: pointer; } tr.row:hover td { background: var(--soft); }
 table.mini td, table.mini th { padding: 6px 8px; font-size: 14px; }
 table.mini .r { white-space: nowrap; font-variant-numeric: tabular-nums; }
 
+/* per-machine Atera / Cynet checklist on the agent-check steps */
+.mach { margin-top: 4px; }
+.mach-sum { font-size: 14px; margin: 0 0 8px; font-weight: 650; }
+.mach-sum .when { font-weight: 400; color: var(--mute); }
+.mach-scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+table.mach-tbl { margin: 0; }
+table.mach-tbl th, table.mach-tbl td { white-space: nowrap; }
+table.mach-tbl td:first-child { font-weight: 650; }
+table.mach-tbl tr.miss td { background: var(--warn-s); }
+table.mach-tbl .pill { padding: 1px 8px; font-size: 12px; }
+
 /* stage tracker */
 .track { display: grid; gap: 3px; min-width: 200px; }
 .track i { height: 22px; border-radius: 3px; background: var(--line); font-style: normal; font-size: 11px; font-weight: 700; display: grid; place-items: center; color: var(--mute); }

@@ -76,14 +76,20 @@ Commands:
                                             Run it as a service on the bot's machine (docs/SETUP.md, 6e).
   policy-check EMAIL                        who the auto-approval policy covers (domain / guest); read-only
   catalog-info [--track new-client]        offline: step list (owner, manual, gate, depends) and the old-id -> new-id map; needs no env vars
-  agent-rollout INSTANCE [--step nc-4.2|nc-3.agents]
-                                            read-only: count Atera agents (nc-4.2) and/or Cynet endpoints (nc-3.agents)
-                                            against Machines supported. Cynet is counted in the group named exactly the
-                                            Atera customer name, inside the AlphaCIS Clients site (cynet_api.py
-                                            group_endpoint_count / endpoint_count; 'unknown' if that helper is missing).
-                                            Prints recommended status (waiting / partial / done) and the result line
-                                            'Atera x/N' or 'Cynet y/N'. Honors /workspace/onboarding/state/test-proxies.json
-                                            (TEST only, read-only stand-in agents; never moves or retags them). Never writes.
+  agent-rollout INSTANCE [--step nc-4.2|nc-3.agents] [--write-detail]
+                                            by default read-only: count Atera agents (nc-4.2) and/or Cynet endpoints
+                                            (nc-3.agents) against Machines supported, and collect a per-machine list
+                                            (Atera + Cynet, matched by normalized hostname). Cynet hosts come from the
+                                            group named exactly the Atera customer name, inside the AlphaCIS Clients
+                                            site (cynet_api.py group_hosts / group_endpoint_count; 'unknown' if missing).
+                                            Prints recommended status (waiting / partial / done), the result line
+                                            'Atera x/N' or 'Cynet y/N', and machines[] (name, atera, cynet, online,
+                                            last_seen; no secrets, tokens, or IPs). Honors
+                                            /workspace/onboarding/state/test-proxies.json (TEST only, read-only stand-in
+                                            agents; never moves or retags them). Does not change Status, queue, or
+                                            BotResult. --write-detail merges machines and checked_at into the Detail
+                                            JSON of both nc-4.2 and nc-3.agents (preserving any checklist), even when
+                                            the recommended status has not changed, so the guide table stays current.
   inventory INSTANCE                       read-only: inventory table from Atera (or a TEST proxy agent). No scripts, no secrets.
   network INSTANCE                         read-only: network facts visible on the Atera (or TEST proxy) agent. No scans, no installs.
   sync-steps [--instance ID] [--dry-run]   add any catalog steps missing from existing (non-archived, non-legacy)
@@ -889,44 +895,258 @@ def cynet_endpoint_count(site_name):
         return None, 'cynet_error'
 
 
+MACHINE_KEYS = ('machine', 'atera', 'cynet', 'online', 'last_seen', 'missing', 'os')
+
+
+def norm_hostname(name):
+    """Case-insensitive hostname with the DNS domain stripped (ALLEN-LAPTOP.corp.local -> allen-laptop)."""
+    s = str(name or '').strip().rstrip('.')
+    if not s:
+        return ''
+    if '.' in s:
+        s = s.split('.', 1)[0]
+    return s.casefold()
+
+
+def _parse_seen(s):
+    if not s:
+        return None
+    t = str(s).strip()
+    if t.endswith('Z'):
+        t = t[:-1] + '+00:00'
+    try:
+        d = datetime.datetime.fromisoformat(t)
+    except ValueError:
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=datetime.timezone.utc)
+    return d.astimezone(datetime.timezone.utc)
+
+
+def slim_atera_agents(info):
+    """Safe Atera agent rows: machine, online, last_seen, os. Drops IPs, ids, serials, and users."""
+    rows = []
+    for a in (info or {}).get('agents') or []:
+        name = (a.get('MachineName') or '').strip()
+        if not name:
+            continue
+        online = a.get('Online')
+        rows.append({
+            'machine': name,
+            'online': None if online is None else bool(online),
+            'last_seen': a.get('LastSeen'),
+            'os': a.get('OS') or a.get('OSType') or None,
+        })
+    return rows
+
+
+def slim_cynet_hosts(hosts):
+    """Safe Cynet host rows: machine, last_seen, status. Accepts group_hosts() or raw HostName dicts."""
+    rows = []
+    for h in hosts or []:
+        name = (h.get('name') or h.get('HostName') or h.get('Name') or '').strip()
+        if not name:
+            continue
+        rows.append({
+            'machine': name,
+            'last_seen': h.get('last_seen') or h.get('LastSeen'),
+            'status': h.get('status') or h.get('Status') or None,
+        })
+    return rows
+
+
+def merge_machine_list(atera_rows, cynet_rows, cynet_known=True):
+    """Union of Atera and Cynet hosts, matched by norm_hostname. No IPs, tokens, or secrets."""
+    buckets, order = {}, []
+
+    def bucket(name):
+        key = norm_hostname(name)
+        if not key:
+            return None
+        if key not in buckets:
+            buckets[key] = {
+                'machine': name, 'atera': False, 'cynet': False,
+                'online': None, 'last_seen': None, 'os': None, '_seen': None,
+            }
+            order.append(key)
+        return buckets[key]
+
+    def take_seen(b, raw):
+        seen = _parse_seen(raw)
+        if seen and (b['_seen'] is None or seen > b['_seen']):
+            b['_seen'] = seen
+            b['last_seen'] = raw
+        elif not b['last_seen'] and raw:
+            b['last_seen'] = raw
+
+    for a in atera_rows or []:
+        b = bucket(a.get('machine'))
+        if not b:
+            continue
+        b['atera'] = True
+        if a.get('online') is not None:
+            b['online'] = bool(a.get('online'))
+        if a.get('os'):
+            b['os'] = a.get('os')
+        take_seen(b, a.get('last_seen'))
+    for c in cynet_rows or []:
+        b = bucket(c.get('machine') or c.get('name') or c.get('HostName'))
+        if not b:
+            continue
+        b['cynet'] = True
+        if b['online'] is None and c.get('status') not in (None, ''):
+            st = str(c.get('status')).strip().casefold()
+            if st in ('online', 'active', 'connected', 'true', '1'):
+                b['online'] = True
+            elif st in ('offline', 'disconnected', 'inactive', 'false', '0'):
+                b['online'] = False
+        take_seen(b, c.get('last_seen'))
+    machines = []
+    for key in order:
+        b = buckets[key]
+        b.pop('_seen', None)
+        if b['atera'] and not b['cynet'] and cynet_known:
+            b['missing'] = 'cynet'
+        elif b['cynet'] and not b['atera']:
+            b['missing'] = 'atera'
+        else:
+            b['missing'] = ''
+        if not b.get('os'):
+            b.pop('os', None)
+        machines.append({k: b[k] for k in MACHINE_KEYS if k in b})
+    return machines
+
+
+def cynet_group_hosts(site_name):
+    """Read-only host list for the AlphaCIS Clients group named exactly site_name.
+    Returns (rows or None, reason). rows is None when the group is missing or the helper cannot be used."""
+    path = pathlib.Path(__file__).resolve().parent / 'cynet_api.py'
+    if not path.exists():
+        return None, 'cynet_api_missing'
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('cynet_api_hosts_onb', path)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        fn = getattr(m, 'group_hosts', None)
+        if not callable(fn):
+            return None, 'cynet_hosts_not_implemented'
+        hs = fn(site_name)
+        if hs is None:
+            return None, 'cynet_unknown'
+        return slim_cynet_hosts(hs), 'ok'
+    except Exception:
+        return None, 'cynet_error'
+
+
+def sanitize_machines(machines):
+    """Keep only the safe per-machine fields. Drop anything else (IPs, ids, tokens)."""
+    out = []
+    for m in machines or []:
+        if not isinstance(m, dict):
+            continue
+        row = {k: m.get(k) for k in MACHINE_KEYS if k in m}
+        row['machine'] = str(row.get('machine') or '')
+        if not row['machine']:
+            continue
+        for flag in ('atera', 'cynet', 'online'):
+            if flag in row and row[flag] is not None:
+                row[flag] = bool(row[flag])
+        if row.get('missing') not in ('atera', 'cynet', ''):
+            row['missing'] = ''
+        for k in ('last_seen', 'os', 'status'):
+            if k in row and isinstance(row[k], (dict, list)):
+                row.pop(k, None)
+            elif k in row and row[k] is not None:
+                row[k] = str(row[k])
+        if not row.get('os'):
+            row.pop('os', None)
+        out.append(row)
+    return out
+
+
+def apply_machine_detail(s, machines, checked_at):
+    """Merge machines + checked_at into a step's Detail JSON, preserving checklist and other keys."""
+    obj = parse_detail_obj(s)
+    obj['machines'] = sanitize_machines(machines)
+    obj['checked_at'] = checked_at
+    return json.dumps(obj, ensure_ascii=False)
+
+
+def write_machine_detail(g, i, machines, checked_at, steps=None):
+    """Write the machine list onto nc-4.2 and nc-3.agents. Does not change Status, queue, or BotResult."""
+    written = []
+    want = tuple(steps) if steps else PARTIAL_OK_STEPS
+    have = {s.get('StepId'): s for s in steps_of(g, i.get('OnbInstanceId'))}
+    for sid in want:
+        s = have.get(sid)
+        if not s:
+            continue
+        detail_json = apply_machine_detail(s, machines, checked_at)
+        g.update('steps', s, {'Detail': detail_json, 'UpdatedByName': WHO, 'UpdatedAtIso': now()})
+        written.append(sid)
+    return written
+
+
 def _atera_counts(g, i):
     """Shared read-only Atera lookup for agent-rollout. Returns a base out dict; may set recommended/reason and skip counts."""
     expected = expected_machines(i.get('Notes'))
     cid, st = atera_info(i)
     out = {'ok': True, 'instance': i.get('OnbInstanceId'), 'expected': expected,
            'atera_customer_id': cid, 'atera_status': st, 'atera_count': None, 'cynet_count': None,
-           'atera_name': None, 'recommended': None, 'waiting': False, 'reason': '', 'result': ''}
+           'atera_name': None, 'recommended': None, 'waiting': False, 'reason': '', 'result': '',
+           'machines': [], 'checked_at': now(), 'writes': False}
     if st != 'ready' or not str(cid or '').isdigit():
         out.update(recommended=None, reason='no_atera_customer')
         return out
-    if expected is None:
-        out.update(recommended='needs_input', reason='no_expected',
-                   result='Add Machines supported in Client & agreement so the agent count can be compared.')
-        return out
     try:
         info = atera().cmd_customer(str(cid))
-        atera_n = int(info.get('agent_count') or 0)
+        atera_rows = slim_atera_agents(info)
+        atera_n = int(info.get('agent_count') if info.get('agent_count') is not None else len(atera_rows) or 0)
         name = ((info.get('customer') or {}).get('CustomerName') or '').strip()
         out.update(atera_count=atera_n, atera_name=name or None, atera_online=info.get('online'))
     except Exception:
         out.update(recommended='needs_input', reason='atera_error', result='Could not read Atera agents.')
         return out
-    cynet_n, cynet_why = cynet_endpoint_count(name) if name else (None, 'no_atera_name')
+    cynet_rows, cynet_why = cynet_group_hosts(name) if name else (None, 'no_atera_name')
+    # Fall back to the count-only hook when the host list helper is missing (tests stub this).
+    if cynet_why in ('cynet_hosts_not_implemented', 'cynet_api_missing', 'cynet_error'):
+        cynet_n, count_why = cynet_endpoint_count(name) if name else (None, cynet_why)
+        cynet_why = count_why
+        cynet_rows = []
+        cynet_known = count_why == 'ok'
+    else:
+        cynet_n = None if cynet_rows is None else len(cynet_rows)
+        cynet_known = cynet_why == 'ok'
+        cynet_rows = slim_cynet_hosts(cynet_rows or [])
     out['cynet_count'] = cynet_n
     out['cynet_reason'] = cynet_why
+    out['machines'] = merge_machine_list(atera_rows, cynet_rows, cynet_known=cynet_known)
+    out['checked_at'] = now()
+    if expected is None:
+        out.update(recommended='needs_input', reason='no_expected',
+                   result='Add Machines supported in Client & agreement so the agent count can be compared.')
     return out
 
 
-def agent_rollout_cmd(g, iid, which=None):
-    """Read-only agent check: Atera (nc-4.2) and/or Cynet (nc-3.agents) vs Machines supported. Never writes."""
+def agent_rollout_cmd(g, iid, which=None, write_detail=False):
+    """Agent check: Atera (nc-4.2) and/or Cynet (nc-3.agents) vs Machines supported, plus a per-machine list.
+    Never changes Status, BotQueue, or BotResult. --write-detail only updates Detail.machines / checked_at."""
     step_aliases = {'atera': 'nc-4.2', 'cynet': 'nc-3.agents', 'nc-4.2': 'nc-4.2', 'nc-3.agents': 'nc-3.agents'}
     which = step_aliases.get(which or '') or None
     i = instance(g, iid)
     out = _atera_counts(g, i)
     expected = out.get('expected')
-    if out.get('reason') in ('no_atera_customer', 'no_expected', 'atera_error'):
+    if out.get('reason') in ('no_atera_customer', 'atera_error'):
         if which:
             out['step'] = which
+        return out
+    if out.get('reason') == 'no_expected':
+        if which:
+            out['step'] = which
+        if write_detail:
+            out['detail_written'] = write_machine_detail(g, i, out.get('machines') or [], out.get('checked_at'))
+            out['writes'] = bool(out['detail_written'])
         return out
     atera_n, cynet_n = out.get('atera_count'), out.get('cynet_count')
     a_rec, a_why = agent_verdict(atera_n, expected)
@@ -943,6 +1163,9 @@ def agent_rollout_cmd(g, iid, which=None):
         one = steps[which]
         out.update(step=which, recommended=one['recommended'], reason=one['reason'],
                    waiting=one['waiting'], result=one['result'])
+    if write_detail:
+        out['detail_written'] = write_machine_detail(g, i, out.get('machines') or [], out.get('checked_at'))
+        out['writes'] = bool(out['detail_written'])
     return out
 
 
@@ -1037,6 +1260,7 @@ def main():
     sp.add_parser('catalog-info').add_argument('--track', default='new-client')
     a = sp.add_parser('find-it-document'); a.add_argument('instance'); a.add_argument('--dest', default='')
     a = sp.add_parser('agent-rollout'); a.add_argument('instance'); a.add_argument('--step', default=None, choices=['nc-4.2', 'nc-3.agents', 'atera', 'cynet'])
+    a.add_argument('--write-detail', action='store_true', help='save the machine list to Detail of nc-4.2 and nc-3.agents; does not change Status')
     a = sp.add_parser('sync-steps'); a.add_argument('--instance', default=''); a.add_argument('--dry-run', action='store_true')
     A = ap.parse_args(); out = None
     if A.cmd == 'catalog-info':   # offline: no SharePoint, no env vars
@@ -1096,6 +1320,10 @@ def main():
             if ck:
                 rec['checklist'] = ck['items']
                 rec['checklist_open'] = ck['open']
+            det = parse_detail_obj(s)
+            if det.get('machines') is not None:
+                rec['machines'] = det.get('machines') or []
+                rec['checked_at'] = det.get('checked_at')
             steps.append(rec)
         out = {'id': i['OnbInstanceId'], 'name': i.get('Title'), 'track': i.get('Track'), 'atera_customer_id': atera_info(i)[0], 'atera_status': atera_info(i)[1], 'notes': i.get('Notes'),
                'archived': bool(i.get('Archived')), 'auto_run': auto_run_enabled(i), 'progress': progress(st), 'steps': steps}
@@ -1170,7 +1398,7 @@ def main():
     elif A.cmd == 'find-it-document':
         out = find_it_document_cmd(g, A.instance, dest=A.dest)
     elif A.cmd == 'agent-rollout':
-        out = agent_rollout_cmd(g, A.instance, which=A.step)
+        out = agent_rollout_cmd(g, A.instance, which=A.step, write_detail=bool(getattr(A, 'write_detail', False)))
     elif A.cmd == 'sync-steps':
         out = sync_catalog_steps(g, iid=(A.instance or None), dry_run=A.dry_run)
     elif A.cmd == 'archive':

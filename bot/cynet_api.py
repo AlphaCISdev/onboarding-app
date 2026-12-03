@@ -22,6 +22,7 @@ Usage (global flags BEFORE the sub-command):
   cynet_api.py list-groups                         read-only: groups of AlphaCIS Clients
   cynet_api.py find-group --name NAME              read-only: exact (case-insensitive) match
   cynet_api.py group-endpoint-count --name NAME    read-only: hosts whose group is NAME (used by botctl agent-rollout for nc-4.2)
+  cynet_api.py group-hosts --name NAME             read-only: name, last seen, status for hosts in that group (no IPs)
   cynet_api.py [--execute] create-group --name NAME --instance ID --step nc-3.1
         DRY RUN by default. --execute needs ALL of: name EXACTLY equal to the Atera customer name (atera_check.py customer <id>, id = the onboarding's
         AteraCustomerId); step approval (Approved tick, or the auto-policy: requester on @alphacis.com / guest) read through botctl; no existing group
@@ -176,6 +177,50 @@ def group_endpoint_count(name, A=None):
     return sum(1 for h in hosts(A) if _eq((h.get('ScanGroupInfo') or {}).get('ScanGroupName'), name))
 
 
+def _host_name(h):
+    return (h.get('HostName') or h.get('Name') or h.get('Hostname') or h.get('hostName') or '').strip()
+
+
+def _host_last_seen(h):
+    return (h.get('LastSeen') or h.get('LastSeenUtc') or h.get('lastSeen') or h.get('LastSeenDate')
+            or h.get('LastScanUTC') or h.get('LastScan') or h.get('LastUpdate') or h.get('DateIn') or None)
+
+
+def _plain(v):
+    """String status only. Cynet State is often a dict ({IsPaused}), which must not be stored."""
+    if v is None or isinstance(v, (dict, list)):
+        return None
+    s = str(v).strip()
+    return s or None
+
+
+def _host_status(h):
+    for k in ('Status', 'HostStatus'):
+        t = _plain(h.get(k))
+        if t: return t
+    st = h.get('State')
+    if isinstance(st, dict):
+        return 'Paused' if st.get('IsPaused') is True else None
+    t = _plain(st)
+    if t: return t
+    if h.get('Online') is True: return 'Online'
+    if h.get('Online') is False: return 'Offline'
+    return None
+
+
+def slim_host(h):
+    """Safe host summary for the onboarding guide: name, last seen, status. Never includes IPs, tokens, or ids."""
+    return {'name': _host_name(h), 'last_seen': _host_last_seen(h), 'status': _host_status(h)}
+
+
+def group_hosts(name, A=None):
+    """Hosts in the AlphaCIS Clients group named `name` (exact, case-insensitive); None when the group does not exist.
+    Each item is {name, last_seen, status}. Never includes IPs, tokens, or ids."""
+    A = A or argparse.Namespace(parent_guid=None, clients_guid=None)
+    if not exact_matches(name, list_groups(A), 'Name'): return None
+    return [slim_host(h) for h in hosts(A) if _eq((h.get('ScanGroupInfo') or {}).get('ScanGroupName'), name)]
+
+
 def endpoint_count(name):      # the name botctl agent-rollout looks for
     try: return group_endpoint_count(name)
     except SystemExit: return None
@@ -312,6 +357,7 @@ def main(argv=None):
     sp.add_parser('auth-check'); sp.add_parser('list-sites'); sp.add_parser('list-groups')
     a = sp.add_parser('find-group'); a.add_argument('--name', required=True)
     a = sp.add_parser('group-endpoint-count'); a.add_argument('--name', required=True)
+    a = sp.add_parser('group-hosts'); a.add_argument('--name', required=True)
     a = sp.add_parser('create-group'); a.add_argument('--name', required=True); a.add_argument('--instance', required=True); a.add_argument('--step', required=True)
     a = sp.add_parser('get-site-token'); a.add_argument('--instance', required=True)
     a = sp.add_parser('get-install-script'); a.add_argument('--group-name', required=True); a.add_argument('--instance', required=True)
@@ -326,6 +372,9 @@ def main(argv=None):
         m = exact_matches(A.name, list_groups(A), 'Name'); print(json.dumps({'found': bool(m), 'matches': [gslim(x) for x in m]}, indent=1)); return 0
     if A.cmd == 'group-endpoint-count':
         n = group_endpoint_count(A.name, A); print(json.dumps({'group': A.name, 'found': n is not None, 'endpoint_count': n}, indent=1)); return 0
+    if A.cmd == 'group-hosts':
+        hs = group_hosts(A.name, A)
+        print(json.dumps({'group': A.name, 'found': hs is not None, 'count': None if hs is None else len(hs), 'hosts': hs or []}, indent=1)); return 0
     if A.cmd == 'create-group': return cmd_create(A)
     if A.cmd == 'get-site-token': return cmd_token(A)
     if A.cmd == 'get-install-script': return cmd_script(A)
