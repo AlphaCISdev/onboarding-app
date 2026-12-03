@@ -493,7 +493,12 @@ function waitingOn(inst, v, rows) {
   const order = orderedIds(inst, rows);
   const i = order.indexOf(v.id);
   if (i <= 0) return [];
-  return order.slice(0, i).filter(id => !FIN((rows.get(id) || {}).status));
+  return order.slice(0, i).filter(id => {
+    const row = rows.get(id) || {};
+    if (FIN(row.status)) return false;
+    if (outOfScope(inst, row) && row.botQueue !== 'running') return false;
+    return true;
+  });
 }
 function waitLabel(inst, rows, waiting) {
   if (!waiting.length) return '';
@@ -503,11 +508,17 @@ function waitLabel(inst, rows, waiting) {
   const n = stepNum(inst, rows, id);
   return 'Waiting on step ' + n + ': ' + stepTitle(inst, id);
 }
+function outOfScope(inst, v) {
+  if (!inst || inst.track !== 'new-client' || !SVC_OF[v.id]) return false;
+  const p = profileOf(inst);
+  if (!p.confirmed) return false;
+  return !inScope(p, v.id);
+}
 function stateOf(inst, v, rows) {
   const waiting = waitingOn(inst, v, rows);
   let state;
   if (v.status === 'done') state = 'done';
-  else if (v.status === 'skipped') state = 'na';
+  else if (v.status === 'skipped' || (outOfScope(inst, v) && v.botQueue !== 'running')) state = 'na';
   else if (v.status === 'partial') state = 'partial';
   else if (waiting.length) {
     if (v.status === 'in_progress' || v.botQueue === 'running') state = 'working';
@@ -719,6 +730,16 @@ async function refresh(force) {
     const d = await S.store.load(S.cur);
     S.instances = d.instances; S.steps = d.steps; S.events = d.events;
     if (S.cur && !S.instances.some(i => i.id === S.cur)) S.cur = null;
+    const I = curInst();
+    if (I && I.track === 'new-client' && !S.syncingScope) {
+      S.syncingScope = true;
+      try {
+        if (await syncAgreement(I)) {
+          const d2 = await S.store.load(S.cur);
+          S.instances = d2.instances; S.steps = d2.steps; S.events = d2.events;
+        }
+      } finally { S.syncingScope = false; }
+    }
     render();
     setSync((MOCK ? 'test mode · ' : 'synced ') + new Date().toLocaleTimeString([], {hour: 'numeric', minute: '2-digit', second: '2-digit'}));
   } catch (e) {
@@ -928,7 +949,6 @@ function stepBody(M, v) {
         else b.push(`<button type="button" class="small grok" data-q="one" data-step="${esc(v.id)}"${v.gate && !v.approved ? ' disabled title="Approve it first"' : ''}>Run Grokbot</button>`);
       } else if (v.bot && ['failed', 'needs'].includes(v.state)) b.push(`<button type="button" class="small grok" data-q="one" data-step="${esc(v.id)}"${v.gate && !v.approved ? ' disabled title="Approve it first"' : ''}>Run Grokbot again</button>`);
       if (v.state !== 'needs' && v.state !== 'partial') b.push(`<button type="button" class="small" data-stat="${esc(v.id)}" data-v="needs_input">Needs input</button>`);
-      b.push(`<button type="button" class="small" data-stat="${esc(v.id)}" data-v="skipped">N/A</button>`);
     }
     if (mail && v.current) b.push(`<button type="button" class="pri" data-sent="${esc(v.id)}">Mark as sent</button>`);
     else if (!mail) {
@@ -936,6 +956,7 @@ function stepBody(M, v) {
       b.push(`<button type="button" class="small pri" data-stat="${esc(v.id)}" data-v="done">${v.id === 'nc-4.2' || v.id === 'nc-3.agents' || v.state === 'partial' ? 'Complete' : (v.bot ? 'Mark done (did it by hand)' : 'Mark done')}</button>`);
     }
   }
+  if (v.state !== 'done' && v.state !== 'na') b.push(`<button type="button" class="small" data-stat="${esc(v.id)}" data-v="skipped" title="N/A or skip if this is not available or not required">N/A / Skip</button>`);
   parts.push(`<div class="acts">${b.join('')}<span class="sm mute" style="margin-left:auto">${v.updatedBy ? `Last change: ${esc(v.updatedBy)} · ${fmt(v.updatedAt)}` : ''}</span></div>`);
   return parts.join('');
 }
@@ -951,14 +972,17 @@ function stepRow(M, v) {
     : v.state === 'done' ? (String(v.botResult || '').split('\n')[0] || (v.statusBy ? `Done by ${v.statusBy} ${fmt(v.statusAt)}` : 'Done'))
     : v.gate && !v.approved ? 'Waiting for approval' : mail || v.email || mailOf(M, v) ? 'Email ready to send' : v.bot && autoRunOf(M.I) ? 'Grokbot will start this automatically' : v.bot ? 'Ready for Grokbot' : 'Ready';
   if (v.id === 'nc-3.handoff' && !['done', 'na', 'blocked', 'failed', 'needs', 'paused'].includes(v.state)) sub = handoffWait(M.I);
-  const mark = mail && v.current && v.state !== 'done' ? ` <button type="button" class="small pri" data-sent="${esc(v.id)}">Mark as sent</button>` : '';
-  const open = S.open[key] ?? (mail && v.state !== 'done');
+  const mark = mail && v.current && v.state !== 'done' && v.state !== 'na' ? ` <button type="button" class="small pri" data-sent="${esc(v.id)}">Mark as sent</button>` : '';
+  const naBtn = (v.state !== 'done' && v.state !== 'na') ? ` <button type="button" class="small" data-stat="${esc(v.id)}" data-v="skipped" title="N/A or skip if this is not available or not required">N/A / Skip</button>` : '';
+  const open = S.open[key] ?? (mail && v.state !== 'done' && v.state !== 'na');
   const ckProg = checklistProgress(v);
-  const ckBit = ckProg && ckProg.open ? ` <span class="pill p-warn">${ckProg.open} checklist ${ckProg.open === 1 ? 'item' : 'items'} left</span>` : '';
+  const ckBit = ckProg && ckProg.open && v.state !== 'na' ? ` <span class="pill p-warn">${ckProg.open} checklist ${ckProg.open === 1 ? 'item' : 'items'} left</span>` : '';
+  const naPill = v.state === 'na' ? '<span class="pill">N/A</span> ' : '';
   const subInner = (v.state === 'partial'
     ? `<span class="pill partial">Partially complete</span>${sub ? ` <span class="part-counts">${esc(sub)}</span>` : ''}`
-    : esc(sub)) + ckBit;
-  return `<details class="task ${cls}" data-key="${key}" id="${key}"${open ? ' open' : ''}><summary><span class="dot">${v.state === 'done' ? '✓' : v.state === 'partial' ? '◑' : cls === 'failed' ? '!' : ''}</span><span><span class="caret">▸</span>${esc(v.title)}</span>${owner(v)}<span class="sub">${subInner}${mark}</span></summary>
+    : (naPill + esc(sub))) + ckBit;
+  const dot = v.state === 'done' ? '✓' : v.state === 'na' ? '–' : v.state === 'partial' ? '◑' : cls === 'failed' ? '!' : '';
+  return `<details class="task ${cls}" data-key="${key}" id="${key}"${open ? ' open' : ''}><summary><span class="dot">${dot}</span><span><span class="caret">▸</span>${esc(v.title)}</span>${owner(v)}<span class="sub">${subInner}${mark}${naBtn}</span></summary>
     <div class="tbody">${stepBody(M, v)}</div></details>`;
 }
 function stageHtml(M, s) {
@@ -1048,12 +1072,26 @@ async function saveProfile(I, p, what) {
   const clean = Object.assign({}, p); delete clean.confirmed; delete clean.by; delete clean.at;
   await patchInst({notes: appendNote(I.notes, profileText(clean))}, what);
   if (I.track !== 'new-client') return;
+  await syncAgreement(I, p);
+}
+async function syncAgreement(I, p) {
+  p = p || profileOf(I);
+  if (!I || I.track !== 'new-client' || !p.confirmed) return 0;
+  let n = 0;
   for (const row of instSteps(I.id)) {                           // N/A the steps for services outside the agreement, and bring them back when added
     if (!SVC_OF[row.id]) continue;
-    const ok = inScope(p, row.id), n = String(row.notes || ''), autoSkipped = row.status === 'skipped' && n.lastIndexOf(AUTO_SKIP) > n.lastIndexOf(AUTO_BACK);
-    if (!ok && ['todo', 'needs_input'].includes(row.status) && !row.botQueue) await patchStep(row.id, {status: 'skipped', statusBy: S.who, statusAt: nowIso(), notes: appendNote(row.notes, AUTO_SKIP)}, 'N/A: not in the agreement');
-    if (ok && autoSkipped) await patchStep(row.id, {status: 'todo', statusBy: S.who, statusAt: nowIso(), notes: appendNote(row.notes, AUTO_BACK)}, 'back in the agreement');
+    const ok = inScope(p, row.id), notes = String(row.notes || ''), autoSkipped = row.status === 'skipped' && notes.lastIndexOf(AUTO_SKIP) > notes.lastIndexOf(AUTO_BACK);
+    const running = row.botQueue === 'running';
+    if (!ok && !running && row.status !== 'skipped' && row.status !== 'done') {
+      await patchStep(row.id, {status: 'skipped', statusBy: S.who, statusAt: nowIso(), botQueue: '', notes: appendNote(row.notes, AUTO_SKIP)}, 'N/A: not in the agreement');
+      n++;
+    }
+    if (ok && autoSkipped) {
+      await patchStep(row.id, {status: 'todo', statusBy: S.who, statusAt: nowIso(), notes: appendNote(row.notes, AUTO_BACK)}, 'back in the agreement');
+      n++;
+    }
   }
+  return n;
 }
 async function copyText(t) {
   try { await navigator.clipboard.writeText(t); return true; }
@@ -1098,7 +1136,7 @@ function wireEvents() {
     if (d.sent) { e.preventDefault(); const st = buildSteps(I).find(x => x.id === d.sent); if (st && !st.current) { toast('Finish the earlier step first'); return; } markEmailSent(d.sent); return; }
     if (d.unsent) { e.preventDefault(); undoEmailSent(d.unsent); return; }
     if (d.ck) { e.preventDefault(); S.open['t-' + d.ck] = true; const labels = {done: 'Marked done', skipped: 'Marked N/A', todo: 'Reopened'}; act(async () => { await setChecklist(d.ck, d.item, d.v); toast(labels[d.v] || 'Updated'); }); return; }
-    if (d.stat) { const id = d.stat; const st = buildSteps(I).find(x => x.id === id); const allow = !st || st.current || d.v === 'todo' || (st.state === 'partial' && (d.v === 'done' || d.v === 'partial')); if (!allow) { toast('Finish the earlier step first'); return; } setStatus(id, d.v); if (d.v === 'needs_input') { S.open['t-' + id] = true; setTimeout(() => { const n = document.getElementById('n-' + id); if (n) n.focus(); }, 600); toast('Write what is missing in the notes'); } return; }
+    if (d.stat) { const id = d.stat; const st = buildSteps(I).find(x => x.id === id); const allow = !st || st.current || d.v === 'todo' || d.v === 'skipped' || (st.state === 'partial' && (d.v === 'done' || d.v === 'partial')); if (!allow) { toast('Finish the earlier step first'); return; } setStatus(id, d.v); if (d.v === 'needs_input') { S.open['t-' + id] = true; setTimeout(() => { const n = document.getElementById('n-' + id); if (n) n.focus(); }, 600); toast('Write what is missing in the notes'); } return; }
     if (d.appr) { act(() => patchStep(d.appr, {approved: d.v === '1', approvedBy: d.v === '1' ? S.who : ''}, d.v === '1' ? 'approved' : 'approval withdrawn')); return; }
     if (d.unq) { act(() => patchStep(d.unq, {botQueue: autoRunOf(curInst()) ? 'paused' : ''}, autoRunOf(curInst()) ? 'paused auto-run' : 'taken back from Grokbot')); return; }
     if (d.pause) { act(() => patchStep(d.pause, {botQueue: 'paused'}, 'paused auto-run')); return; }
@@ -1227,10 +1265,24 @@ async function seedMock() {
   set('nc-2.invoice', {botQueue: 'queued', approvedBy: 'test.user@alphacis.com'});
   set('nc-4.2', {status: 'partial', botQueue: 'completed', botResult: 'Atera 1/5 (assumed for testing)', updatedBy: 'Grokbot'});
   ['nc-5.2', 'nc-5.voip'].forEach(s => set(s, {status: 'skipped', notes: appendNote('', AUTO_SKIP)}));
-  if (new URLSearchParams(location.search).get('shot') === 'checklist') {
+  const shot = new URLSearchParams(location.search).get('shot');
+  if (shot === 'checklist') {
     set('nc-4.access', {status: 'todo', detail: {checklist: {'readout-firewall': 'done', 'intake-hipaa': 'skipped'}}});
     S.open['st-intake'] = true;
     S.open['t-nc-4.access'] = true;
+    history.replaceState(null, '', location.pathname + location.search + '#' + id);
+  }
+  if (shot === 'cynet-na') {
+    I.notes = appendNote(I.notes, profileText({contact: 'Dr. Maya Chen', email: 'maya@brightwatervet.example', type: 'Security + Unlimited',
+      users: '12', machines: '11', fee: '1850', onb: '1200', start: '2026-12-14', term: '24 months',
+      services: 'Workstations & servers (Atera); Cynet security; Firewall'}));
+    ['nc-1.1', 'nc-1.2', 'nc-4.access', 'nc-2.1', 'nc-1.3', 'nc-1.4', 'nc-3.handoff', 'nc-3.6', 'nc-2.invoice', 'nc-2.5', 'nc-4.1'].forEach(s => set(s, {status: 'done'}));
+    set('nc-4.2', {status: 'partial', botQueue: 'completed', botResult: 'Atera 1/11', updatedBy: 'Grokbot'});
+    set('nc-3.1', {status: 'done', botQueue: 'completed', botResult: 'Cynet group created in AlphaCIS Clients.', updatedBy: 'Grokbot'});
+    set('nc-3.2', {status: 'skipped', notes: appendNote('', AUTO_SKIP)});
+    set('nc-3.3', {status: 'todo', botQueue: 'queued'});
+    S.open['st-cynet'] = true;
+    S.open['t-nc-3.2'] = true;
     history.replaceState(null, '', location.pathname + location.search + '#' + id);
   }
 }
@@ -1279,9 +1331,9 @@ function wireAdmin() {
   };
 }
 async function boot() {
-  try { S.catalog = await (await fetch('catalog.json?v=20261203k', {cache: 'no-store'})).json(); }
+  try { S.catalog = await (await fetch('catalog.json?v=20261203l', {cache: 'no-store'})).json(); }
   catch (e) { screen('<h2>Could not load catalog.json</h2><p>' + esc(e.message) + '</p>'); return; }
-  try { const r = await fetch('catalog-legacy.json?v=20261203k', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
+  try { const r = await fetch('catalog-legacy.json?v=20261203l', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
   wireAdmin(); wireEvents();
   if (MOCK) {
     $('#mode').textContent = 'TEST MODE · in memory · nothing is saved'; $('#mode').classList.remove('hide');
