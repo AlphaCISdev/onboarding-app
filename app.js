@@ -630,7 +630,7 @@ function nextHtml(M) {
 }
 function ateraHtml(M) {
   const I = M.I, a = ateraState(I); let h = '';
-  if (a && a.k === 'pending') h += `<div class="card pad panel"><b>Atera customer: on its way.</b> Grokbot creates it within about 30 minutes, after checking for an existing customer with the same name or domain. This page updates by itself.</div>`;
+  if (a && a.k === 'pending') h += `<div class="card pad panel"><b>Atera customer: on its way.</b> It is created in Atera within about a minute, after a check for an existing customer with the same name or domain. This page updates by itself.</div>`;
   if (a && a.k === 'review') h += `<div class="card pad panel bad"><b>Possible duplicate in Atera.</b> Nothing was created or changed. The matches are in the onboarding notes below. If one of them is this client, enter its Atera ID; otherwise archive this client.
     <form id="linkf" class="acts" style="margin-top:8px"><input id="aid" name="aid" inputmode="numeric" pattern="[0-9]+" placeholder="Existing Atera customer ID" required style="max-width:240px"><button class="pri">Use this Atera customer</button><button type="button" data-arch="1">Archive</button></form></div>`;
   if (a && a.k === 'error') h += `<div class="card pad panel bad"><b>Grokbot could not create the Atera customer.</b> The reason is in the onboarding notes below. Nothing was deleted. <button class="small" data-retry="1">Try again</button></div>`;
