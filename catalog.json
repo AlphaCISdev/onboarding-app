@@ -4,6 +4,7 @@
   "new-client": {
    "title": "New Client (MSP)",
    "desc": "New Client onboarding in 24 steps and 6 phases. Team sends the client emails by hand (Grokbot never emails); Grokbot does the system work after that, with no approval needed for @alphacis.com or guest requesters (held: purchases, report recipients). Replaces the 39-step template: old step ids are kept in merged_from, and catalog-legacy.json holds the old definitions for existing onboardings.",
+   "guide_order": ["nc-1.1", "nc-1.2", "nc-4.access", "nc-2.1", "nc-1.3", "nc-1.4", "nc-3.handoff", "nc-3.6", "nc-2.invoice", "nc-2.5", "nc-4.1", "nc-4.2", "nc-4.12", "nc-3.1", "nc-3.2", "nc-3.3", "nc-4.inventory", "nc-4.network", "nc-4.docs", "nc-5.1", "nc-5.2", "nc-5.3", "nc-5.voip", "nc-6.reports"],
    "section_notes": {
     "Client communication (manual: Team sends, Grokbot never emails)": "Team sends these emails by hand from their own mailbox. Grokbot never drafts, queues or sends email. Use Copy text or Open in mail app on each step.",
     "Accounts & tenants": "Grokbot starts here, after the manual emails are ticked. Customer and Cynet steps need no approval when the requester is on @alphacis.com or a guest; duplicates always stop the write.",
