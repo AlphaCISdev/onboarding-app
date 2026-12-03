@@ -193,3 +193,19 @@ pre#adminlog { white-space: pre-wrap; font-size: 12px; }
   td { padding: 10px 4px; } .track { min-width: 120px; } .track.big { grid-template-columns: repeat(4, minmax(0, 1fr)) !important; }
   .bigpct { font-size: 34px; } .tbody { padding-left: 0; } .addnote { flex-direction: column; align-items: stretch; }
 }
+
+/* per-step detail checklist (Done or N/A / Skip; N/A does not block the parent step) */
+.ck-wrap { display: grid; gap: 8px; }
+.ck-summary { margin: 0; }
+.checklist { border: 1px solid var(--line); border-radius: 10px; background: var(--card); overflow: hidden; }
+.checklist h3 { margin: 0; padding: 8px 14px; font-size: 13px; font-weight: 750; background: var(--soft); border-bottom: 1px solid var(--line); color: var(--ink); }
+.checklist + .checklist { margin-top: 8px; }
+.check-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 12px; align-items: start; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.check-item:last-child { border-bottom: 0; }
+.check-item .ck-label { display: block; }
+.check-item .hint { display: block; color: var(--mute); font-size: 13px; font-weight: 400; margin-top: 2px; }
+.check-item .ck-acts { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; align-items: center; }
+.check-item.ck-done { background: var(--ok-s); }
+.check-item.ck-na { background: var(--soft); }
+.check-item.ck-na .ck-label { color: var(--mute); }
+@media (max-width: 700px) { .check-item { grid-template-columns: 1fr; } .check-item .ck-acts { justify-content: flex-start; } }

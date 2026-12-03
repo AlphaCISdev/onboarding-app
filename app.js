@@ -329,6 +329,75 @@ async function addNoteFrom(el) {
 
 // ---------- catalog lookups (new catalog first, then the frozen legacy catalog for onboardings made from the old 39 steps) ----------
 const FIN = st => st === 'done' || st === 'skipped' || st === 'partial';  // partial unblocks the next step
+
+function detailObj(s) {
+  const d = s && s.detail;
+  if (!d) return {};
+  if (typeof d === 'object') return Object.assign({}, d);
+  try { return JSON.parse(d) || {}; } catch { return {}; }
+}
+function checklistItems(v) {
+  const list = (v && (v.checklist || (v.def && v.def.checklist))) || [];
+  return Array.isArray(list) ? list.filter(it => it && it.id && it.label) : [];
+}
+function checklistState(s) {
+  const ch = detailObj(s).checklist;
+  return (ch && typeof ch === 'object' && !Array.isArray(ch)) ? ch : {};
+}
+function checklistProgress(v, s) {
+  const items = checklistItems(v);
+  if (!items.length) return null;
+  const st = checklistState(s || v);
+  let done = 0, na = 0, open = 0;
+  for (const it of items) {
+    if (st[it.id] === 'done') done++;
+    else if (st[it.id] === 'skipped') na++;
+    else open++;
+  }
+  return {total: items.length, done, na, open, items, state: st};
+}
+function checklistOpen(v, s) { const p = checklistProgress(v, s); return p ? p.items.filter(it => p.state[it.id] !== 'done' && p.state[it.id] !== 'skipped') : []; }
+function checklistHtml(v) {
+  const prog = checklistProgress(v);
+  if (!prog) return '';
+  const groups = [];
+  for (const it of prog.items) {
+    const g = it.group || 'Checklist';
+    if (!groups.length || groups[groups.length - 1].title !== g) groups.push({title: g, items: []});
+    groups[groups.length - 1].items.push(it);
+  }
+  const mid = groups.map(g => {
+    const rows = g.items.map(it => {
+      const st = prog.state[it.id] || '';
+      const cls = st === 'done' ? 'ck-done' : st === 'skipped' ? 'ck-na' : '';
+      const pill = st === 'done' ? '<span class="pill p-ok">Done</span>' : st === 'skipped' ? '<span class="pill">N/A</span>' : '';
+      const acts = st === 'done' || st === 'skipped'
+        ? `${pill}<button type="button" class="small" data-ck="${esc(v.id)}" data-item="${esc(it.id)}" data-v="todo">Reopen</button>`
+        : `<button type="button" class="small pri" data-ck="${esc(v.id)}" data-item="${esc(it.id)}" data-v="done">Done</button>`
+          + `<button type="button" class="small" data-ck="${esc(v.id)}" data-item="${esc(it.id)}" data-v="skipped" title="N/A or skip if this is not available or not required">N/A / Skip</button>`;
+      return `<div class="check-item ${cls}"><div><span class="ck-label">${esc(it.label)}</span>${it.na_hint ? `<span class="hint">${esc(it.na_hint)}</span>` : ''}</div><div class="ck-acts">${acts}</div></div>`;
+    }).join('');
+    return `<div class="checklist"><h3>${esc(g.title)}</h3>${rows}</div>`;
+  }).join('');
+  const left = prog.open ? `${prog.open} left — mark each Done or N/A. N/A items do not block this step.` : 'All items are Done or N/A.';
+  return `<div class="ck-wrap"><b class="lbl">Checklist</b><p class="sm mute ck-summary">${esc(left)}</p>${mid}</div>`;
+}
+async function setChecklist(stepId, itemId, status) {
+  const s = findStep(stepId); if (!s) throw new Error('step not found');
+  const I = curInst();
+  const v = I ? stepView(I, s) : null;
+  const items = v ? checklistItems(v) : [];
+  if (!items.some(it => it.id === itemId)) throw new Error('unknown checklist item');
+  if (!['done', 'skipped', 'todo'].includes(status)) throw new Error('invalid checklist status');
+  S.open['t-' + stepId] = true;
+  const d = detailObj(s);
+  const ch = Object.assign({}, d.checklist || {});
+  if (status === 'todo') delete ch[itemId]; else ch[itemId] = status;
+  d.checklist = ch;
+  const what = status === 'todo' ? `checklist ${itemId} reopened` : `checklist ${itemId} → ${status === 'skipped' ? 'N/A' : 'Done'}`;
+  await patchStep(stepId, {detail: d}, what);
+}
+
 const TAG_LABEL = {BOT: 'Grokbot', 'BOT+CLIENT': 'Grokbot', CLIENT: 'Client', MANUAL: 'Team'};
 const TAG_CLS = {BOT: 'owner-bot', 'BOT+CLIENT': 'owner-bot', CLIENT: 'owner-client', MANUAL: 'owner-team'};
 const TAG_OPT = {BOT: 'Grokbot', 'BOT+CLIENT': 'Grokbot + client', CLIENT: 'Client', MANUAL: 'Team'};
@@ -783,6 +852,10 @@ function markEmailSent(id) {
   const s = findStep(id); if (!s) return;
   const I = curInst();
   if (I && !(buildSteps(I).find(x => x.id === id) || {}).current) { toast('Finish the earlier step first'); return; }
+  if (I) {
+    const open = checklistOpen(stepView(I, s), s);
+    if (open.length) { S.open['t-' + id] = true; render(); toast('Finish or N/A the checklist first (' + open.length + ' item' + (open.length === 1 ? '' : 's') + ' left). N/A items do not block this step.'); return; }
+  }
   const at = nowIso();
   const line = `Email sent by hand. sent_by: ${S.who}; sent_at: ${at}`;
   setStatus(id, 'done', {notes: appendNote(s.notes, line), what: `email marked as sent. sent_by: ${S.who}; sent_at: ${at}`});
@@ -833,6 +906,7 @@ function stepBody(M, v) {
   if (how) parts.push(`<div class="how">${how}</div>`);
   if (v.human) parts.push(`<div class="sm"><b>You or the client:</b> ${esc(v.human)}</div>`);
   if (v.done) parts.push(`<div class="doneline"><b>Done when:</b> ${esc(v.done)}</div>`);
+  const ck = checklistHtml(v); if (ck) parts.push(ck);
   parts.push(`<div><b class="lbl">Notes</b>${notesHtml(v.notes || '', `data-key="${esc(v.id)}" id="n-${esc(v.id)}"`)}</div>`);
   const b = [];
   if (v.state === 'blocked') parts.push(`<div class="sm mute">${esc(waitLabel(M.I, new Map(M.steps.map(s => [s.id, s])), v.waiting))}</div>`);
@@ -879,9 +953,11 @@ function stepRow(M, v) {
   if (v.id === 'nc-3.handoff' && !['done', 'na', 'blocked', 'failed', 'needs', 'paused'].includes(v.state)) sub = handoffWait(M.I);
   const mark = mail && v.current && v.state !== 'done' ? ` <button type="button" class="small pri" data-sent="${esc(v.id)}">Mark as sent</button>` : '';
   const open = S.open[key] ?? (mail && v.state !== 'done');
-  const subInner = v.state === 'partial'
+  const ckProg = checklistProgress(v);
+  const ckBit = ckProg && ckProg.open ? ` <span class="pill p-warn">${ckProg.open} checklist ${ckProg.open === 1 ? 'item' : 'items'} left</span>` : '';
+  const subInner = (v.state === 'partial'
     ? `<span class="pill partial">Partially complete</span>${sub ? ` <span class="part-counts">${esc(sub)}</span>` : ''}`
-    : esc(sub);
+    : esc(sub)) + ckBit;
   return `<details class="task ${cls}" data-key="${key}" id="${key}"${open ? ' open' : ''}><summary><span class="dot">${v.state === 'done' ? '✓' : v.state === 'partial' ? '◑' : cls === 'failed' ? '!' : ''}</span><span><span class="caret">▸</span>${esc(v.title)}</span>${owner(v)}<span class="sub">${subInner}${mark}</span></summary>
     <div class="tbody">${stepBody(M, v)}</div></details>`;
 }
@@ -941,6 +1017,13 @@ const STATUS_WHAT = {done: 'marked done', todo: 'reopened', skipped: 'marked N/A
 const setStatus = (k, st, extra) => act(async () => {
   const I = curInst(), s = findStep(k), v = s && stepView(I, s);
   if (v && st === 'done' && v.gate && !s.approved) throw new Error(v.hold ? 'This step is held: approve it first, then mark it done.' : 'Your account is not on @alphacis.com or a guest, so approve it first, then mark it done.');
+  if (v && st === 'done') {
+    const open = checklistOpen(v, s);
+    if (open.length) {
+      S.open['t-' + k] = true;
+      throw new Error('Finish or N/A the checklist first (' + open.length + ' item' + (open.length === 1 ? '' : 's') + ' left). N/A items do not block this step.');
+    }
+  }
   const patch = Object.assign({status: st, statusBy: S.who, statusAt: nowIso()}, st === 'todo' ? {botQueue: ''} : {}, extra || {});
   const what = patch.what; delete patch.what;
   await patchStep(k, patch, what || STATUS_WHAT[st] || 'status → ' + st);
@@ -1014,6 +1097,7 @@ function wireEvents() {
     }
     if (d.sent) { e.preventDefault(); const st = buildSteps(I).find(x => x.id === d.sent); if (st && !st.current) { toast('Finish the earlier step first'); return; } markEmailSent(d.sent); return; }
     if (d.unsent) { e.preventDefault(); undoEmailSent(d.unsent); return; }
+    if (d.ck) { e.preventDefault(); S.open['t-' + d.ck] = true; const labels = {done: 'Marked done', skipped: 'Marked N/A', todo: 'Reopened'}; act(async () => { await setChecklist(d.ck, d.item, d.v); toast(labels[d.v] || 'Updated'); }); return; }
     if (d.stat) { const id = d.stat; const st = buildSteps(I).find(x => x.id === id); const allow = !st || st.current || d.v === 'todo' || (st.state === 'partial' && (d.v === 'done' || d.v === 'partial')); if (!allow) { toast('Finish the earlier step first'); return; } setStatus(id, d.v); if (d.v === 'needs_input') { S.open['t-' + id] = true; setTimeout(() => { const n = document.getElementById('n-' + id); if (n) n.focus(); }, 600); toast('Write what is missing in the notes'); } return; }
     if (d.appr) { act(() => patchStep(d.appr, {approved: d.v === '1', approvedBy: d.v === '1' ? S.who : ''}, d.v === '1' ? 'approved' : 'approval withdrawn')); return; }
     if (d.unq) { act(() => patchStep(d.unq, {botQueue: autoRunOf(curInst()) ? 'paused' : ''}, autoRunOf(curInst()) ? 'paused auto-run' : 'taken back from Grokbot')); return; }
@@ -1143,6 +1227,12 @@ async function seedMock() {
   set('nc-2.invoice', {botQueue: 'queued', approvedBy: 'test.user@alphacis.com'});
   set('nc-4.2', {status: 'partial', botQueue: 'completed', botResult: 'Atera 1/5 (assumed for testing)', updatedBy: 'Grokbot'});
   ['nc-5.2', 'nc-5.voip'].forEach(s => set(s, {status: 'skipped', notes: appendNote('', AUTO_SKIP)}));
+  if (new URLSearchParams(location.search).get('shot') === 'checklist') {
+    set('nc-4.access', {status: 'todo', detail: {checklist: {'readout-firewall': 'done', 'intake-hipaa': 'skipped'}}});
+    S.open['st-intake'] = true;
+    S.open['t-nc-4.access'] = true;
+    history.replaceState(null, '', location.pathname + location.search + '#' + id);
+  }
 }
 
 // ---------- boot ----------
@@ -1189,9 +1279,9 @@ function wireAdmin() {
   };
 }
 async function boot() {
-  try { S.catalog = await (await fetch('catalog.json?v=20261203j', {cache: 'no-store'})).json(); }
+  try { S.catalog = await (await fetch('catalog.json?v=20261203k', {cache: 'no-store'})).json(); }
   catch (e) { screen('<h2>Could not load catalog.json</h2><p>' + esc(e.message) + '</p>'); return; }
-  try { const r = await fetch('catalog-legacy.json?v=20261203j', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
+  try { const r = await fetch('catalog-legacy.json?v=20261203k', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
   wireAdmin(); wireEvents();
   if (MOCK) {
     $('#mode').textContent = 'TEST MODE · in memory · nothing is saved'; $('#mode').classList.remove('hide');

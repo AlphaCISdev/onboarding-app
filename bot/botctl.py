@@ -39,6 +39,10 @@ Commands:
   show INSTANCE_ID
   set-status INSTANCE_ID STEP_ID [--status todo|in_progress|needs_input|partial|done|skipped]
              [--queue queued|running|completed|failed|none] [--result TEXT | --result-file PATH]
+                                            done is refused while any catalog checklist item is still open (neither Done
+                                            nor N/A). N/A (skipped) items are satisfied and do not block the parent step.
+  checklist INSTANCE_ID STEP_ID ITEM_ID --status done|skipped|todo
+                                            set one checklist sub-item (stored in the step's Detail JSON). skipped = N/A.
   note INSTANCE_ID STEP_ID|- TEXT           append a timestamped note ("-" = instance notes)
   create-instance --name NAME --track new-client|new-employee|software-setup|custom [--atera ID]
   archive INSTANCE                          mark an onboarding archived (not deleted); list-queue skips it
@@ -285,6 +289,57 @@ def detail(cat, track, s, leg=None):
     return find_def(cat, leg, track, s.get('StepId'))[0]
 
 
+def parse_detail_obj(s):
+    raw = s.get('Detail') if isinstance(s, dict) else None
+    if raw is None or raw == '':
+        return {}
+    if isinstance(raw, dict):
+        return dict(raw)
+    try:
+        obj = json.loads(raw)
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def checklist_def(d):
+    items = (d or {}).get('checklist') or []
+    if not isinstance(items, list):
+        return []
+    return [it for it in items if isinstance(it, dict) and it.get('id') and it.get('label')]
+
+
+def checklist_state_map(s):
+    ch = parse_detail_obj(s).get('checklist') or {}
+    return ch if isinstance(ch, dict) else {}
+
+
+def checklist_open_items(d, s):
+    st = checklist_state_map(s)
+    return [it for it in checklist_def(d) if st.get(it['id']) not in ('done', 'skipped')]
+
+
+def checklist_info(d, s):
+    items = checklist_def(d)
+    if not items:
+        return None
+    st = checklist_state_map(s)
+    open_ids = [it['id'] for it in items if st.get(it['id']) not in ('done', 'skipped')]
+    return {'items': [{'id': it['id'], 'label': it['label'], 'group': it.get('group') or '', 'status': st.get(it['id']) or 'todo'} for it in items],
+            'open': open_ids, 'satisfied': len(items) - len(open_ids), 'total': len(items)}
+
+
+def apply_checklist_status(s, item_id, status):
+    obj = parse_detail_obj(s)
+    ch = dict(obj['checklist']) if isinstance(obj.get('checklist'), dict) else {}
+    if status == 'todo':
+        ch.pop(item_id, None)
+    else:
+        ch[item_id] = status
+    obj['checklist'] = ch
+    return json.dumps(obj, ensure_ascii=False)
+
+
 def is_manual(s, d):
     """True for steps a person must do (all client emails): catalog says manual_only/lock_tag, or the effective tag is not a bot tag."""
     if d.get('manual_only'): return True
@@ -405,10 +460,12 @@ def catalog_info(cat, leg, track):
     steps = []
     for s in t['steps']:
         man = is_manual({'Tag': s.get('tag')}, s)
+        ck = checklist_def(s)
         steps.append({'id': s['id'], 'title': s['title'], 'owner': 'Team' if man else ('Grokbot + client' if s.get('tag') == 'BOT+CLIENT' else 'Grokbot'),
                       'manual': man, 'gate': needs_gate({}, s, man), 'hold': bool(s.get('hold')), 'auto_approved_for_policy_requesters': needs_gate({}, s, man) and not s.get('hold'),
                       'gate_label': s.get('gate_label', ''), 'auto': s.get('auto'),
-                      'depends': s.get('depends', []), 'merged_from': s.get('merged_from', [])})
+                      'depends': s.get('depends', []), 'merged_from': s.get('merged_from', []),
+                      'checklist': [{'id': it['id'], 'label': it['label'], 'group': it.get('group') or ''} for it in ck]})
     old = {x['id']: x.get('merged_into') for x in ((leg or {}).get('tracks', {}).get(track, {}).get('steps', []))}
     for s in t['steps']:
         for m in s.get('merged_from', []): old.setdefault(m, s['id'])
@@ -898,6 +955,8 @@ def main():
     a = sp.add_parser('set-status'); a.add_argument('instance'); a.add_argument('step')
     a.add_argument('--status', choices=STATUSES); a.add_argument('--queue', choices=QSTATES + ['none'])
     a.add_argument('--result'); a.add_argument('--result-file')
+    a = sp.add_parser('checklist'); a.add_argument('instance'); a.add_argument('step'); a.add_argument('item')
+    a.add_argument('--status', required=True, choices=['done', 'skipped', 'todo'])
     a = sp.add_parser('note'); a.add_argument('instance'); a.add_argument('step'); a.add_argument('text')
     a = sp.add_parser('create-instance'); a.add_argument('--name', required=True); a.add_argument('--track', required=True); a.add_argument('--atera', default='')
     sp.add_parser('archive').add_argument('instance')
@@ -936,11 +995,16 @@ def main():
                 print(f"skipped manual step {s.get('StepId')} in {i['OnbInstanceId']}: a person does this one. Unqueue it in the app.", file=sys.stderr); continue
             wait = waiting_on(cat, leg, i.get('Track'), d, allrows.get(i['OnbInstanceId'], {}), s.get('StepId'))
             gi = gate_info(g, i, s, d, man, cat); gate = gi['gate']
-            out.append(dict(slim(s), instance=i['OnbInstanceId'], instance_name=i.get('Title'), track=i.get('Track'), atera_customer_id=atera_info(i)[0], atera_status=atera_info(i)[1],
+            ck = checklist_info(d, s)
+            row = dict(slim(s), instance=i['OnbInstanceId'], instance_name=i.get('Title'), track=i.get('Track'), atera_customer_id=atera_info(i)[0], atera_status=atera_info(i)[1],
                             instance_notes=i.get('Notes'), method=d.get('method', []), inputs=d.get('inputs', []), done=d.get('done', ''), human=d.get('human', ''),
                             blocked=bool(wait), waiting_on=wait, gate_required=gate, hold=gi['hold'], gate_label=d.get('gate_label', '') if gate else '',
                             requester=gi['requester'], auto_policy=gi['auto_policy'],   # auto_policy non-empty = no approval needed (record it as approved_by)
-                            approved_ok=(not gate) or bool(s.get('Approved'))))
+                            approved_ok=(not gate) or bool(s.get('Approved')))
+            if ck:
+                row['checklist'] = ck['items']
+                row['checklist_open'] = ck['open']
+            out.append(row)
         out.sort(key=lambda x: (x['instance'], x.get('UpdatedAtIso') or ''))
     elif A.cmd == 'list-instances':
         st = g.items('steps'); out = []
@@ -957,8 +1021,13 @@ def main():
             d, src = find_def(cat, leg, i.get('Track'), s.get('StepId')); d = detail(cat, i.get('Track'), s, leg) if s.get('IsCustom') else d
             man = is_manual(s, d) if not s.get('IsCustom') else s.get('Tag') not in BOT_TAGS
             gi = gate_info(g, i, s, d, man, cat); gate = gi['gate']
-            steps.append(dict(slim(s), manual=man, gate_required=gate, hold=gi['hold'], requester=gi['requester'], auto_policy=gi['auto_policy'], gate_label=d.get('gate_label', '') if gate else '', depends=d.get('depends', []), waiting_on=waiting_on(cat, leg, i.get('Track'), d, rows, s.get('StepId')),
-                              definition=src, new_id=(legmap.get(s.get('StepId')) if src == 'legacy' else None)))
+            rec = dict(slim(s), manual=man, gate_required=gate, hold=gi['hold'], requester=gi['requester'], auto_policy=gi['auto_policy'], gate_label=d.get('gate_label', '') if gate else '', depends=d.get('depends', []), waiting_on=waiting_on(cat, leg, i.get('Track'), d, rows, s.get('StepId')),
+                              definition=src, new_id=(legmap.get(s.get('StepId')) if src == 'legacy' else None))
+            ck = checklist_info(d, s)
+            if ck:
+                rec['checklist'] = ck['items']
+                rec['checklist_open'] = ck['open']
+            steps.append(rec)
         out = {'id': i['OnbInstanceId'], 'name': i.get('Title'), 'track': i.get('Track'), 'atera_customer_id': atera_info(i)[0], 'atera_status': atera_info(i)[1], 'notes': i.get('Notes'),
                'archived': bool(i.get('Archived')), 'auto_run': auto_run_enabled(i), 'progress': progress(st), 'steps': steps}
     elif A.cmd == 'set-status':
@@ -971,6 +1040,15 @@ def main():
             if man and A.queue in ('queued', 'running'):
                 raise SystemExit(f"refused: {A.step} is a manual step (a person does it; all client emails are sent by hand). The bot never queues or starts it.")
             gi = gate_info(g, i, s, d, man, catalog()); gated = gi['gate'] and not s.get('Approved')
+            if A.status == 'done':
+                open_ck = checklist_open_items(d, s)
+                if open_ck:
+                    ids = ', '.join(it['id'] for it in open_ck)
+                    raise SystemExit(
+                        f"refused: {A.step} has {len(open_ck)} open checklist item(s) ({ids}). "
+                        f"Mark each Done or N/A first: botctl checklist {A.instance} {A.step} ITEM --status done|skipped. "
+                        f"N/A (skipped) items are satisfied and do not block the parent step."
+                    )
             if gated and (A.status == 'done' or A.queue == 'completed'):
                 why = 'it is a held step (purchase / report recipients / contact creation)' if gi['hold'] else \
                       (f"the requester ({gi['requester'] or 'unknown'}) is not covered by the auto-approval policy (@alphacis.com or guest)")
@@ -987,6 +1065,22 @@ def main():
         if f.get('_policy_event'): event(g, A.instance, A.step, f['_policy_event'])
         event(g, A.instance, A.step, ', '.join(x for x in (f"status → {A.status}" if A.status else '', f"bot {A.queue}" if A.queue else '', 'result updated' if res is not None else '') if x))
         out = {'ok': True, 'set': {k: v for k, v in f.items() if k not in ('BotResult', 'Notes', '_policy_event')}}
+    elif A.cmd == 'checklist':
+        def go():
+            i = instance(g, A.instance)
+            s = step(g, A.instance, A.step)
+            d = detail(catalog(), i.get('Track'), s, legacy_catalog())
+            items = checklist_def(d)
+            if not any(it['id'] == A.item for it in items):
+                known = ', '.join(it['id'] for it in items) or '(none on this step)'
+                raise SystemExit(f"unknown checklist item {A.item} on {A.step}; known: {known}")
+            detail_json = apply_checklist_status(s, A.item, A.status)
+            label = 'N/A' if A.status == 'skipped' else ('reopened' if A.status == 'todo' else 'Done')
+            g.update('steps', s, {'Detail': detail_json, 'UpdatedByName': WHO, 'UpdatedAtIso': now()})
+            return label
+        label = with_retry(go)
+        event(g, A.instance, A.step, f'checklist {A.item} → {label}')
+        out = {'ok': True, 'step': A.step, 'item': A.item, 'status': A.status}
     elif A.cmd == 'note':
         stamp = f"[{now()} {WHO}] {A.text}"
 

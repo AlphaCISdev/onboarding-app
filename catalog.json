@@ -128,7 +128,7 @@
       "portals in scope (M365, firewall, backup, ISP, VoIP, domain registrar)",
       "client contact"
      ],
-     "done": "Request sent; admin access granted for each portal in scope; questionnaire returned. The IT Information Document is returned by a reply to support@bestit.help with that subject. Credentials are never written to the app, notes or logs.",
+     "done": "Request sent; admin access granted for each portal in scope; questionnaire returned. The IT Information Document is returned by a reply to support@bestit.help with that subject. Credentials are never written to the app, notes or logs. Every checklist item is Done or N/A.",
      "human": "Send the email by hand. Client accepts the admin invites and returns the questionnaire. If Grokbot should read a portal, sign in on the box once (MFA).",
      "guide": [
       "Click Copy text, attach the intake questionnaire, fill in the placeholders and send it yourself.",
@@ -139,7 +139,93 @@
      ],
      "section": "Client communication (manual: Team sends, Grokbot never emails)",
      "group": null,
-     "sort": 2
+     "sort": 2,
+     "checklist": [
+      {
+       "id": "readout-firewall",
+       "group": "Post-access readout",
+       "label": "Record firewall model, firmware, licenses and VPN",
+       "na_hint": "N/A if there is no firewall, or this information is not available"
+      },
+      {
+       "id": "readout-mfa",
+       "group": "Post-access readout",
+       "label": "Record MFA status",
+       "na_hint": "N/A if MFA status is not available or not required"
+      },
+      {
+       "id": "readout-licenses",
+       "group": "Post-access readout",
+       "label": "Record license counts",
+       "na_hint": "N/A if license counts are not available or not required"
+      },
+      {
+       "id": "readout-backup",
+       "group": "Post-access readout",
+       "label": "Record backup schedule and retention from the backup console",
+       "na_hint": "N/A if there is no backup console, or this is not required"
+      },
+      {
+       "id": "intake-business",
+       "group": "Intake questionnaire",
+       "label": "Business information",
+       "na_hint": "N/A if this is already on file or not required"
+      },
+      {
+       "id": "intake-locations",
+       "group": "Intake questionnaire",
+       "label": "Locations and headcount",
+       "na_hint": "N/A if this is already on file or not required"
+      },
+      {
+       "id": "intake-hipaa",
+       "group": "Intake questionnaire",
+       "label": "Compliance (HIPAA/PCI)",
+       "na_hint": "N/A if no compliance requirements apply"
+      },
+      {
+       "id": "intake-it",
+       "group": "Intake questionnaire",
+       "label": "Current IT arrangement",
+       "na_hint": "N/A if this is already on file or not required"
+      },
+      {
+       "id": "intake-vendors",
+       "group": "Intake questionnaire",
+       "label": "LOB vendor contacts",
+       "na_hint": "N/A if there are no line-of-business vendors, or this is not required"
+      },
+      {
+       "id": "intake-faxvideo",
+       "group": "Intake questionnaire",
+       "label": "VOIP provider, lines, fax and video conferencing",
+       "na_hint": "N/A if the client has no phones, fax or video conferencing"
+      },
+      {
+       "id": "intake-bills",
+       "group": "Intake questionnaire",
+       "label": "Latest ISP and phone bills",
+       "na_hint": "N/A if the bills are already on file or not required"
+      },
+      {
+       "id": "intake-remote",
+       "group": "Intake questionnaire",
+       "label": "Remote access methods",
+       "na_hint": "N/A if not required"
+      },
+      {
+       "id": "intake-byod",
+       "group": "Intake questionnaire",
+       "label": "Policies / BYOD",
+       "na_hint": "N/A if not required"
+      },
+      {
+       "id": "intake-ticketing",
+       "group": "Intake questionnaire",
+       "label": "Existing documentation and ticketing system",
+       "na_hint": "N/A if not required"
+      }
+     ]
     },
     {
      "id": "nc-2.1",
@@ -359,7 +445,7 @@
       "contract start date",
       "billing email"
      ],
-     "done": "Recurring invoice template saved (Manage IT Services, monthly on the 20th, auto-send). No duplicate created.",
+     "done": "Recurring invoice template saved (Manage IT Services, monthly on the 20th, auto-send). No duplicate created. Every checklist item is Done or N/A.",
      "human": "Sign in to QuickBooks on the box once if the connector is not available.",
      "guide": [
       "Search Recurring transactions for this customer first. If a template already exists, stop and record it.",
@@ -373,7 +459,15 @@
       "nc-2.1"
      ],
      "merged_from": [],
-     "sort": 9
+     "sort": 9,
+     "checklist": [
+      {
+       "id": "backdate-bill",
+       "group": "Backdated service",
+       "label": "If the customer needs to be backdated, send a separate bill calculating the backdated amount",
+       "na_hint": "N/A if the customer does not need to be backdated"
+      }
+     ]
     },
     {
      "id": "nc-4.1",
@@ -398,7 +492,7 @@
       "install link (from the install-link step)",
       "who installs: office manager, outgoing provider, or a tech"
      ],
-     "done": "Instructions sent and the first agent has checked in (the next step confirms).",
+     "done": "Instructions sent and the first agent has checked in (the next step confirms). Every checklist item is Done or N/A (tick the path you used; N/A the others).",
      "human": "Send the email yourself. The client, outgoing provider or a tech runs the installer.",
      "guide": [
       "Copy the install link from the install-link step into the draft text.",
@@ -408,7 +502,27 @@
      ],
      "section": "Deployment & assessment",
      "group": "Agents & Cynet",
-     "sort": 10
+     "sort": 10,
+     "checklist": [
+      {
+       "id": "deploy-office",
+       "group": "Deployment path (tick the path you used; N/A the others)",
+       "label": "The client's office manager runs the install link on each PC",
+       "na_hint": "N/A if you used a different path"
+      },
+      {
+       "id": "deploy-intune",
+       "group": "Deployment path (tick the path you used; N/A the others)",
+       "label": "Push it through the outgoing provider's RMM, Intune or GPO",
+       "na_hint": "N/A if you used a different path"
+      },
+      {
+       "id": "deploy-atera",
+       "group": "Deployment path (tick the path you used; N/A the others)",
+       "label": "Run it on one PC and deploy the rest from Atera",
+       "na_hint": "N/A if you used a different path"
+      }
+     ]
     },
     {
      "id": "nc-4.2",
@@ -649,7 +763,7 @@
       "an online Windows agent",
       "laptop agents"
      ],
-     "done": "Subnet, gateway, DNS, DHCP, public IP/ISP and speed recorded; Discovery results captured on this step; Wi-Fi findings recorded.",
+     "done": "Subnet, gateway, DNS, DHCP, public IP/ISP and speed recorded; Discovery results captured on this step; Wi-Fi findings recorded. Every checklist item is Done or N/A.",
      "human": "Check the Discovery results.",
      "guide": [
       "[Network basics] Atera > Devices > pick an online PC > Run script.",
@@ -670,7 +784,15 @@
      ],
      "section": "Deployment & assessment",
      "group": "Digital assessment",
-     "sort": 18
+     "sort": 18,
+     "checklist": [
+      {
+       "id": "isp-bill-confirm",
+       "group": "ISP bill confirmation",
+       "label": "Static IP block and connection type still need confirmation from the ISP bill",
+       "na_hint": "N/A if there is no ISP bill, no static IP, or this is not required"
+      }
+     ]
     },
     {
      "id": "nc-4.docs",
@@ -694,7 +816,7 @@
       "nc-4.5",
       "nc-4.6"
      ],
-     "done": "Atera KB article exists, the recommendations summary is written and the network map draft is made; a tech reviewed them.",
+     "done": "Atera KB article exists, the recommendations summary is written and the network map draft is made; a tech reviewed them. Every Immediate Concerns checklist item is Done or N/A.",
      "human": "A tech reviews the summary and finalizes the network map. If the questionnaire is back, Grokbot summarizes it too.",
      "guide": [
       "[Atera KB] Atera > Knowledge base > + New article > \"Client Overview - <client>\".",
@@ -715,7 +837,33 @@
      ],
      "section": "Deployment & assessment",
      "group": "Handoff & documentation",
-     "sort": 19
+     "sort": 19,
+     "checklist": [
+      {
+       "id": "concerns-gaps",
+       "group": "Immediate Concerns & Recommendations",
+       "label": "Critical gaps",
+       "na_hint": "N/A if none were found"
+      },
+      {
+       "id": "concerns-performance",
+       "group": "Immediate Concerns & Recommendations",
+       "label": "Performance issues",
+       "na_hint": "N/A if none were found"
+      },
+      {
+       "id": "concerns-eol",
+       "group": "Immediate Concerns & Recommendations",
+       "label": "EOL hardware",
+       "na_hint": "N/A if none were found"
+      },
+      {
+       "id": "concerns-next",
+       "group": "Immediate Concerns & Recommendations",
+       "label": "Suggested next steps from 4.2–4.12",
+       "na_hint": "N/A if none are needed"
+      }
+     ]
     },
     {
      "id": "nc-5.1",
