@@ -64,9 +64,10 @@ Commands:
                                             A partial nc-4.2 or nc-3.agents is also re-queued each cycle for a quiet recount and
                                             does not block later steps. The requester is the instance creator (auto-policy).
                                             Never queues manual or email steps, never jumps ahead of a Team step, and never
-                                            re-queues failed or needs_input (a person re-queues those). Held steps (purchases,
-                                            report recipients, contact writes) and requesters the policy does not cover are
-                                            set to needs_input, not queued. --dry-run reports and changes nothing.
+                                            re-queues failed steps. Held steps (purchases, report recipients, contact writes)
+                                            and requesters the policy does not cover are set to needs_input until Approved is
+                                            ticked in the app (or the step is marked N/A); auto-queue then starts the step on
+                                            its own — a person does not re-queue it. --dry-run reports and changes nothing.
   watch-customer-requests [--every 60] [--max 5] [--dry-run]
                                             keep running: do process-customer-requests, then auto-queue, every N seconds (minimum 30),
                                             so a customer made with "+ New client" is created in Atera within about a minute and ready
@@ -665,7 +666,8 @@ def auto_run_enabled(i):
 
 
 def _enqueue(g, i, s, sid, who, dry_run, queued, held):
-    """Queue one ready Grokbot step, or set needs_input if held / uncovered. Caller has already filtered manual/status/queue."""
+    """Queue one ready Grokbot step, or set needs_input if held / uncovered and not yet Approved.
+    Once Approved is ticked in the app, auto-queue starts the step; a person does not re-queue it."""
     d = detail(catalog(), i.get('Track'), s, legacy_catalog())
     man = is_manual(s, d) if not s.get('IsCustom') else s.get('Tag') not in BOT_TAGS
     s2 = dict(s)
@@ -673,7 +675,8 @@ def _enqueue(g, i, s, sid, who, dry_run, queued, held):
         s2['ApprovedBy'] = who
     gi = gate_info(g, i, s2, d, man, catalog())
     rec = {'instance': i['OnbInstanceId'], 'name': i.get('Title'), 'step': sid, 'title': s.get('Title'), 'requester': who or None}
-    if gi['hold'] or gi['gate']:
+    needs_tick = (gi['hold'] or gi['gate']) and not s.get('Approved')
+    if needs_tick:
         why = ('it is a held step (purchase / report recipients / contact creation)' if gi['hold']
                else f"the requester ({who or 'unknown'}) is not covered by the auto-approval policy")
         rec.update(outcome='needs_input', reason=why)
@@ -682,7 +685,7 @@ def _enqueue(g, i, s, sid, who, dry_run, queued, held):
             return
         def go(iid=i['OnbInstanceId'], sid=sid, who=who, why=why):
             cur = step(g, iid, sid)
-            note = f'Auto-run did not queue this step: {why}. Approve it in the app; a person then re-queues it.'
+            note = f'Auto-run did not queue this step: {why}. Approve it in the app; auto-queue will start it once it is approved or marked N/A.'
             g.update('steps', cur, {'Status': 'needs_input', 'StatusBy': WHO, 'StatusAtIso': now(), 'BotQueue': '',
                 'ApprovedBy': who or cur.get('ApprovedBy') or '', 'BotResult': 'approve: ' + why,
                 'UpdatedByName': WHO, 'UpdatedAtIso': now(),
@@ -697,9 +700,12 @@ def _enqueue(g, i, s, sid, who, dry_run, queued, held):
         def go(iid=i['OnbInstanceId'], sid=sid, who=who):
             cur = step(g, iid, sid)
             note = f'Auto-queued for Grokbot. Requester: {who or "(none)"} (instance creator).'
-            g.update('steps', cur, {'BotQueue': 'queued', 'ApprovedBy': who or cur.get('ApprovedBy') or '',
+            f = {'BotQueue': 'queued', 'ApprovedBy': who or cur.get('ApprovedBy') or '',
                 'UpdatedByName': WHO, 'UpdatedAtIso': now(),
-                'Notes': ((cur.get('Notes') or '') + '\n' + f'[{now()} {WHO}] {note}').strip()})
+                'Notes': ((cur.get('Notes') or '') + '\n' + f'[{now()} {WHO}] {note}').strip()}
+            if (cur.get('Status') or '') == 'needs_input':
+                f.update(Status='todo', StatusBy=WHO, StatusAtIso=now())
+            g.update('steps', cur, f)
         with_retry(go)
         event(g, i['OnbInstanceId'], sid, f'auto-queued (requester {who})')
 
@@ -716,6 +722,9 @@ def _maybe_queue_bot_step(g, cat, leg, i, s, sid, who, dry_run, queued, held):
         return
     st = (s.get('Status') or 'todo').strip()
     bq = (s.get('BotQueue') or '').strip()
+    # Held/gated steps left in needs_input become queueable once Approved is ticked in the app.
+    if st == 'needs_input' and s.get('Approved'):
+        st = 'todo'
     if st != 'todo':
         return
     if bq in ('queued', 'running', 'completed', 'failed', 'paused'):
