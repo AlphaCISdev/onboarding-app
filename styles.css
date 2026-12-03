@@ -46,6 +46,8 @@ label { display: block; font-size: 13px; color: var(--mute); }
 label > input, label > select, label > textarea { margin-top: 3px; }
 label.check { display: flex; gap: 8px; align-items: flex-start; color: var(--ink); font-size: 14px; }
 label.check input { width: 18px; height: 18px; margin: 2px 0 0; flex: none; }
+label.check.autorun { margin: 10px 0 0; max-width: 28em; }
+
 .acts { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .err, .err-text { color: var(--bad); }
 input.invalid, input[aria-invalid="true"] { border-color: var(--bad); }

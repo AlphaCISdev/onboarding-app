@@ -403,6 +403,7 @@ function stateOf(inst, v, rows) {
   else if (v.botQueue === 'failed') state = 'failed';
   else if (v.status === 'needs_input') state = 'needs';
   else if (v.status === 'in_progress' || v.botQueue === 'running') state = 'working';
+  else if (v.botQueue === 'paused') state = 'paused';
   else if (v.botQueue === 'queued') state = 'queued';
   else if (waiting.length) state = 'blocked';
   else state = 'ready';
@@ -460,6 +461,15 @@ const NC_STAGES = [
 const SVC_OF = {'nc-1.2': ['provider'], 'nc-3.1': ['cynet'], 'nc-3.2': ['cynet', 'm365'], 'nc-3.3': ['cynet'], 'nc-5.1': ['firewall'], 'nc-5.2': ['ubiquiti'], 'nc-5.3': ['m365'], 'nc-5.voip': ['voip']};
 const SERVICES = [['atera', 'Workstations & servers (Atera)'], ['cynet', 'Cynet security'], ['m365', 'Microsoft 365'], ['firewall', 'Firewall'], ['ubiquiti', 'Ubiquiti network / Wi-Fi'], ['voip', 'VoIP phones'], ['backup', 'Backup']];
 const AUTO_SKIP = "[auto] Not in this client's agreement", AUTO_BACK = '[auto] Back in the agreement';
+const AUTO_RUN_RE = /Auto-run Grokbot steps:\s*(on|off)\b/gi;
+function autoRunOf(I) {
+  let last = 'on';
+  const re = new RegExp(AUTO_RUN_RE.source, 'gi');
+  let m; const notes = String((I && I.notes) || '');
+  while ((m = re.exec(notes))) last = m[1].toLowerCase();
+  return last !== 'off';
+}
+
 
 // ---------- runbook: what to ask the old provider for, by equipment ----------
 const RUNBOOK = {
@@ -560,7 +570,7 @@ function model(I) {
   return {I, steps, stages, P, prof, needDetails, status, next, cur};
 }
 const STATUS_CLS = {'Complete': 'p-ok', 'Needs attention': 'p-bad', 'In progress': 'p-blue', 'With Grokbot': 'p-bot', 'Waiting on details': 'p-warn', 'Not started': ''};
-const STEP_CLS = {done: 'done', na: 'na', failed: 'failed', needs: 'failed', working: 'queued', queued: 'queued', blocked: 'blocked', ready: 'ready'};
+const STEP_CLS = {done: 'done', na: 'na', failed: 'failed', needs: 'failed', working: 'queued', queued: 'queued', paused: 'na', blocked: 'blocked', ready: 'ready'};
 const owner = v => v.bot ? `<span class="pill p-bot">Grokbot${v.withClient ? ' + client' : ''}</span>` : `<span class="pill">${v.tag === 'CLIENT' ? 'Client' : 'Team'}</span>`;
 const stepTitle = (I, id) => ((catStep(I.track, id) || legStep(I.track, id) || {}).title || id).split(' (')[0];
 const firstUrl = t => (String(t || '').match(/https?:\/\/[^\s<>"')\]]+/) || [])[0] || '';
@@ -625,8 +635,9 @@ function nextHtml(M) {
   const s = M.next; if (!s) return '';
   const st = M.stages.find(x => x.steps.includes(s));
   const bad = s.state === 'failed' || s.state === 'needs';
-  const what = s.state === 'failed' ? 'Grokbot could not finish: ' : s.state === 'needs' ? 'Needs input: ' : s.state === 'queued' ? 'Waiting for Grokbot to pick up: ' : s.state === 'working' ? 'Grokbot is working on: ' : s.bot ? 'Ready for Grokbot: ' : '';
-  const run = s.bot && ['ready', 'failed', 'needs'].includes(s.state) && !s.gate ? `<button class="btn small" data-q="one" data-step="${esc(s.id)}">Run Grokbot</button>` : '';
+  const auto = autoRunOf(M.I);
+  const what = s.state === 'failed' ? 'Grokbot could not finish: ' : s.state === 'needs' ? 'Needs input: ' : s.state === 'queued' ? 'Waiting for Grokbot to pick up: ' : s.state === 'working' ? 'Grokbot is working on: ' : s.state === 'paused' ? 'Paused: ' : (s.bot && auto && s.state === 'ready') ? 'Grokbot will start this automatically: ' : s.bot ? 'Ready for Grokbot: ' : '';
+  const run = s.bot && ((auto && ['failed', 'needs'].includes(s.state)) || (!auto && ['ready', 'failed', 'needs'].includes(s.state))) && !s.gate ? `<button class="btn small" data-q="one" data-step="${esc(s.id)}">Run Grokbot</button>` : '';
   return `<div class="next${bad ? ' bad' : ''}"><span><b>Next up · ${st ? `${st.n}. ${esc(st.title)}` : ''}</b><br>${esc(what + s.title)}</span><span class="acts">${run}<a href="#" class="btn small" data-jump="t-${esc(s.id)}">Go to it</a></span></div>`;
 }
 function ateraHtml(M) {
@@ -752,9 +763,14 @@ function stepBody(M, v) {
     b.push(`<button type="button" class="small" data-stat="${esc(v.id)}" data-v="todo">Reopen</button>`);
   } else {
     if (v.state === 'na') b.push(`<button type="button" class="small" data-stat="${esc(v.id)}" data-v="todo">Reopen</button>`);
-    if (v.state !== 'na') {
-      if (v.bot && v.botQueue === 'queued') b.push(`<button type="button" class="small" data-unq="${esc(v.id)}">Take back from Grokbot</button>`);
-      else if (v.bot && ['ready', 'failed', 'needs'].includes(v.state)) b.push(`<button type="button" class="small grok" data-q="one" data-step="${esc(v.id)}"${v.gate && !v.approved ? ' disabled title="Approve it first"' : ''}>${v.state === 'ready' ? 'Run Grokbot' : 'Run Grokbot again'}</button>`);
+    if (v.state === 'paused') {
+      b.push(`<button type="button" class="small" data-resume="${esc(v.id)}">Resume</button>`);
+    } else if (v.state !== 'na') {
+      if (v.bot && v.botQueue === 'queued') b.push(`<button type="button" class="small" data-pause="${esc(v.id)}">Pause</button>`);
+      else if (v.bot && v.state === 'ready') {
+        if (autoRunOf(M.I)) b.push(`<button type="button" class="small" data-pause="${esc(v.id)}">Pause</button>`);
+        else b.push(`<button type="button" class="small grok" data-q="one" data-step="${esc(v.id)}"${v.gate && !v.approved ? ' disabled title="Approve it first"' : ''}>Run Grokbot</button>`);
+      } else if (v.bot && ['failed', 'needs'].includes(v.state)) b.push(`<button type="button" class="small grok" data-q="one" data-step="${esc(v.id)}"${v.gate && !v.approved ? ' disabled title="Approve it first"' : ''}>Run Grokbot again</button>`);
       if (v.state !== 'needs') b.push(`<button type="button" class="small" data-stat="${esc(v.id)}" data-v="needs_input">Needs input</button>`);
       b.push(`<button type="button" class="small" data-stat="${esc(v.id)}" data-v="skipped">N/A</button>`);
     }
@@ -769,11 +785,11 @@ function stepRow(M, v) {
   const auto = v.state === 'na' && String(v.notes || '').includes(AUTO_SKIP);
   const sent = mail && v.state === 'done' ? (sentInfo(v) || (v.statusBy || v.statusAt ? {by: v.statusBy || 'someone', at: v.statusAt} : null)) : null;
   const sub = v.state === 'na' ? (auto ? "Not in this client's agreement" : 'Marked N/A') : v.state === 'blocked' ? 'Waiting on: ' + v.waiting.map(w => stepTitle(M.I, w)).join(', ')
-    : v.state === 'queued' ? 'Queued for Grokbot' : v.state === 'working' ? 'Grokbot is working on it' : v.state === 'failed' ? 'Grokbot could not finish: open for the result'
+    : v.state === 'paused' ? 'Paused — Grokbot will not start this until you resume it' : v.state === 'queued' ? 'Queued for Grokbot' : v.state === 'working' ? 'Grokbot is working on it' : v.state === 'failed' ? 'Grokbot could not finish: open for the result'
     : v.state === 'needs' ? 'Needs input' + (parseNotes(v.notes).slice(-1)[0] ? ': ' + parseNotes(v.notes).slice(-1)[0].text.split('\n')[0] : '')
     : v.state === 'done' && sent ? sentLabel(sent)
     : v.state === 'done' ? (String(v.botResult || '').split('\n')[0] || (v.statusBy ? `Done by ${v.statusBy} ${fmt(v.statusAt)}` : 'Done'))
-    : v.gate && !v.approved ? 'Waiting for approval' : mail || v.email || mailOf(M, v) ? 'Email ready to send' : v.bot ? 'Ready for Grokbot' : 'Ready';
+    : v.gate && !v.approved ? 'Waiting for approval' : mail || v.email || mailOf(M, v) ? 'Email ready to send' : v.bot && autoRunOf(M.I) ? 'Grokbot will start this automatically' : v.bot ? 'Ready for Grokbot' : 'Ready';
   const mark = mail && v.state !== 'done' ? ` <button type="button" class="small pri" data-sent="${esc(v.id)}">Mark as sent</button>` : '';
   const open = S.open[key] ?? (mail && v.state !== 'done');
   return `<details class="task ${cls}" data-key="${key}" id="${key}"${open ? ' open' : ''}><summary><span class="dot">${v.state === 'done' ? '✓' : cls === 'failed' ? '!' : ''}</span><span><span class="caret">▸</span>${esc(v.title)}</span>${owner(v)}<span class="sub">${esc(sub)}${mark}</span></summary>
@@ -781,7 +797,7 @@ function stepRow(M, v) {
 }
 function stageHtml(M, s) {
   const v = stageState(s), isCur = M.cur === s && v !== 'done', open = S.open['st-' + s.id] ?? (isCur || v === 'failed');
-  const d = s.steps.filter(x => FINS(x.state)).length, q = queueable(s.steps).filter(x => !x.gate || x.approved).length;
+  const d = s.steps.filter(x => FINS(x.state)).length, q = (autoRunOf(M.I) ? s.steps.filter(x => x.bot && ['failed', 'needs'].includes(x.state)) : queueable(s.steps)).filter(x => !x.gate || x.approved).length;
   const who = s.steps.some(x => x.bot) && s.steps.some(x => x.manual) ? 'Team + Grokbot' : s.steps.some(x => x.bot) ? 'Grokbot' : 'Team';
   const b = M.stages.length && s.id === 'billing' && bill(M.prof) ? `<div class="sm" style="padding:10px 0 2px">First invoice <b>${money(bill(M.prof).total)}</b> · then <b>${money(M.prof.fee)}/mo</b> on the 20th from ${esc(bill(M.prof).rec)}</div>` : '';
   return `<details class="card ${v === 'done' || v === 'skip' ? 'done' : v === 'failed' ? 'failed' : isCur ? 'cur' : ''}" id="st-${s.id}" data-key="st-${s.id}"${open ? ' open' : ''}>
@@ -796,6 +812,7 @@ function pageHtml(M) {
   return `<div class="head"><a href="#/" class="sm">← All clients</a>
     <div class="headrow"><div><h1>${esc(I.name)}</h1><div class="sm mute">${sub}</div></div>
       <div class="acts">${ateraBadge(I)}<span class="pill ${STATUS_CLS[M.status] || ''}">${esc(M.status)}</span><span class="bigpct">${M.P.percent}%</span></div></div>
+    <label class="check autorun"><input type="checkbox" data-autorun="1"${autoRunOf(I) ? ' checked' : ''}> Auto-run Grokbot steps</label>
     ${M.stages.length ? trackerHtml(M, true) : ''}</div>
   ${nextHtml(M)}${ateraHtml(M)}${I.track === 'new-client' ? setupHtml(M) : ''}
   ${M.stages.map(s => stageHtml(M, s)).join('')}
@@ -909,7 +926,9 @@ function wireEvents() {
     if (d.unsent) { e.preventDefault(); undoEmailSent(d.unsent); return; }
     if (d.stat) { const id = d.stat; setStatus(id, d.v); if (d.v === 'needs_input') { S.open['t-' + id] = true; setTimeout(() => { const n = document.getElementById('n-' + id); if (n) n.focus(); }, 600); toast('Write what is missing in the notes'); } return; }
     if (d.appr) { act(() => patchStep(d.appr, {approved: d.v === '1', approvedBy: d.v === '1' ? S.who : ''}, d.v === '1' ? 'approved' : 'approval withdrawn')); return; }
-    if (d.unq) { act(() => patchStep(d.unq, {botQueue: ''}, 'taken back from Grokbot')); return; }
+    if (d.unq) { act(() => patchStep(d.unq, {botQueue: autoRunOf(curInst()) ? 'paused' : ''}, autoRunOf(curInst()) ? 'paused auto-run' : 'taken back from Grokbot')); return; }
+    if (d.pause) { act(() => patchStep(d.pause, {botQueue: 'paused'}, 'paused auto-run')); return; }
+    if (d.resume) { act(() => patchStep(d.resume, {botQueue: ''}, 'resumed auto-run')); return; }
     if (d.q) {
       const M = model(I); let list = queueable(M.steps).filter(x => !x.gate || x.approved);
       if (d.q === 'one') list = M.steps.filter(s => s.id === d.step && s.bot && ['ready', 'failed', 'needs'].includes(s.state));
@@ -929,7 +948,13 @@ function wireEvents() {
     if (el.dataset.svc) { const cur = svcList(S.draft.p); const next = el.checked ? cur.concat(el.dataset.svc) : cur.filter(x => x !== el.dataset.svc); S.draft.p.services = SERVICES.filter(s => next.includes(s[0])).map(s => s[1]).join('; '); }
   });
   document.addEventListener('change', e => {
-    const el = e.target, I = curInst(); if (!I) return;
+    const el = e.target, I = curInst();
+    if (el && el.dataset && el.dataset.autorun && I) {
+      const on = !!el.checked;
+      act(() => patchInst({notes: appendNote(I.notes, 'Auto-run Grokbot steps: ' + (on ? 'on' : 'off'))}, on ? 'auto-run Grokbot steps turned on' : 'auto-run Grokbot steps turned off'));
+      return;
+    }
+    if (!I) return;
     if (el.dataset.f === 'type' || el.dataset.svc) { el.dispatchEvent(new Event('input', {bubbles: true})); }
     if (el.dataset.equip) { const rb = RUNBOOK[el.dataset.equip], p = Object.assign({}, profileOf(I), {['eq_' + rb.k]: el.value}); S.open['t-' + el.dataset.equip] = true; act(() => saveProfile(I, p, `${rb.what}: ${el.value || 'cleared'}`)); }
   });
