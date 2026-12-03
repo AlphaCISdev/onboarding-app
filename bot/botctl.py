@@ -15,14 +15,14 @@ Approval policy (NB-7, Allen's decision): a step proceeds with NO approval when 
 comma-separated, default alphacis.com) or is a guest in the tenant ('#EXT#' UPN, or Graph userType Guest when the bot app may read users).
 The requester is, in order: the e-mail the app stored in the step's ApprovedBy when someone queued it, the instance creator's e-mail (SharePoint created-by),
 the 'Requested by:' line of a New customer request. An unknown or other requester keeps the old gate (the Approved tick). Steps marked `hold` in the
-catalog (purchases, recurring invoicing, report recipients, contact creation) always keep the tick. Duplicate checks, no deletes, no address/ZIP/phone,
+catalog (purchases, report recipients, contact creation) always keep the tick. Duplicate checks, no deletes, no address/ZIP/phone,
 manual (client e-mail) steps and the Cynet name rule are NOT part of the policy and are never relaxed. When the policy lets a gated step run, the
 decision (requester + reason) is written to the step notes and the activity log.
 
 Rules enforced here (the web app enforces the same):
   * Manual steps (every client email: nc-1.1, nc-1.2, nc-4.access, nc-4.1, and the old nc-4.9/nc-4.10) are never queued and never
     started by the bot, even if an old row still says BOT. list-queue skips them; set-status refuses to queue them.
-  * A gate still applies (gate_required=true) only for held steps (purchases, recurring invoicing, report recipients, contact creation) and for requesters the
+  * A gate still applies (gate_required=true) only for held steps (purchases, report recipients, contact creation) and for requesters the
     policy does not cover. Such a step cannot be set to done/completed unless Approved is ticked on the row.
   * list-queue flags blocked steps (waiting_on lists the steps they depend on). Do not start a blocked step.
 
@@ -50,7 +50,7 @@ Commands:
   auto-queue [--dry-run]                   queue ready Grokbot steps (waiting_on satisfied, status todo, Auto-run on, not paused)
                                             on active, non-archived onboardings. The requester is the instance creator (auto-policy).
                                             Never queues manual or email steps, and never re-queues failed or needs_input (a person
-                                            re-queues those). Held steps (purchases, recurring invoicing, report recipients, contact
+                                            re-queues those). Held steps (purchases, report recipients, contact
                                             writes) and requesters the policy does not cover are set to needs_input, not queued.
                                             --dry-run reports and changes nothing.
   watch-customer-requests [--every 60] [--max 5] [--dry-run]
@@ -516,7 +516,7 @@ def auto_queue_steps(g, dry_run=False):
             gi = gate_info(g, i, s2, d, man, cat)
             rec = {'instance': iid, 'name': i.get('Title'), 'step': sid, 'title': s.get('Title'), 'requester': who or None}
             if gi['hold'] or gi['gate']:
-                why = ('it is a held step (purchase / recurring invoicing / report recipients / contact creation)' if gi['hold']
+                why = ('it is a held step (purchase / report recipients / contact creation)' if gi['hold']
                        else f"the requester ({who or 'unknown'}) is not covered by the auto-approval policy")
                 rec.update(outcome='needs_input', reason=why)
                 held.append(rec)
@@ -655,7 +655,7 @@ def main():
                 raise SystemExit(f"refused: {A.step} is a manual step (a person does it; all client emails are sent by hand). The bot never queues or starts it.")
             gi = gate_info(g, i, s, d, man, catalog()); gated = gi['gate'] and not s.get('Approved')
             if gated and (A.status == 'done' or A.queue == 'completed'):
-                why = 'it is a held step (purchase / recurring invoicing / report recipients / contact creation)' if gi['hold'] else \
+                why = 'it is a held step (purchase / report recipients / contact creation)' if gi['hold'] else \
                       (f"the requester ({gi['requester'] or 'unknown'}) is not covered by the auto-approval policy (@alphacis.com or guest)")
                 raise SystemExit(f"refused: {A.step} still needs the approval tick in the app because {why}. Set needs_input with what must be approved.")
             if gi['gated'] and not gi['gate'] and not s.get('Approved') and (A.queue in ('running', 'completed') or A.status == 'done') and 'auto-policy: no approval needed' not in (s.get('Notes') or ''):

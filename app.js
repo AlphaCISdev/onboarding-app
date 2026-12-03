@@ -356,7 +356,7 @@ function legStep(track, id) { const t = S.legacy && S.legacy.tracks && S.legacy.
 function defOf(inst, s) { return s.custom ? null : (catStep(inst.track, s.id) || legStep(inst.track, s.id)); }
 
 // Approval policy (NB-7): a requester on @alphacis.com or a guest in the tenant needs no approval. Anyone else keeps the old tick.
-// Steps marked `hold` in the catalog (purchases, recurring invoicing, report recipients, contact creation) always keep the tick.
+// Steps marked `hold` in the catalog (purchases, report recipients, contact creation) always keep the tick.
 // the bot scripts re-check the same policy from the requester's e-mail; this client check only decides what the page shows.
 const POLICY_DOMAINS = (CFG.policyDomains || ['alphacis.com']).map(x => String(x).toLowerCase());
 function requesterPolicy(email, acct) {
@@ -449,7 +449,7 @@ const NC_STAGES = [
   {id: 'accounts', title: 'Accounts', blurb: 'QuickBooks customer, Atera customer, install link, and the IT Information Document filed in Atera.',
     note: 'Grokbot checks for duplicates first and stops on a match. Passwords are only ever typed by a person.', ids: ['nc-2.1', 'nc-1.3', 'nc-1.4', 'nc-3.handoff', 'nc-3.6']},
   {id: 'billing', title: 'Billing', blurb: 'First invoice saved as a draft for you to send, then the recurring invoice.',
-    note: 'Invoices are saved as drafts and never sent by Grokbot. Recurring invoicing is held until someone approves it.', ids: ['nc-2.invoice', 'nc-2.5']},
+    note: 'Invoices are saved as drafts and never sent by Grokbot. Recurring invoicing is set up as a normal Grokbot step (monthly on the 20th, auto-send).', ids: ['nc-2.invoice', 'nc-2.5']},
   {id: 'rollout', title: 'Agent rollout', blurb: 'Send the install link, then Grokbot counts the machines that check in to Atera.', ids: ['nc-4.1', 'nc-4.2', 'nc-4.12']},
   {id: 'cynet', title: 'Cynet security', blurb: 'Cynet site with the exact Atera name, Microsoft 365 integration, then the agent pushed through Atera.', ids: ['nc-3.1', 'nc-3.2', 'nc-3.3']},
   {id: 'assess', title: 'Assessment', blurb: 'Inventory, network scan and Wi-Fi survey, then the Client Overview, recommendations and network map.', ids: ['nc-4.inventory', 'nc-4.network', 'nc-4.docs']},

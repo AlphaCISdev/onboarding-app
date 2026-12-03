@@ -3,11 +3,11 @@
  "tracks": {
   "new-client": {
    "title": "New Client (MSP)",
-   "desc": "New Client onboarding in 24 steps and 6 phases. Team sends the client emails by hand (Grokbot never emails); Grokbot does the system work after that, with no approval needed for @alphacis.com or guest requesters (held: purchases, recurring invoicing, report recipients). Replaces the 39-step template: old step ids are kept in merged_from, and catalog-legacy.json holds the old definitions for existing onboardings.",
+   "desc": "New Client onboarding in 24 steps and 6 phases. Team sends the client emails by hand (Grokbot never emails); Grokbot does the system work after that, with no approval needed for @alphacis.com or guest requesters (held: purchases, report recipients). Replaces the 39-step template: old step ids are kept in merged_from, and catalog-legacy.json holds the old definitions for existing onboardings.",
    "section_notes": {
     "Client communication (manual: Team sends, Grokbot never emails)": "Team sends these emails by hand from their own mailbox. Grokbot never drafts, queues or sends email. Use Copy text or Open in mail app on each step.",
     "Accounts & tenants": "Grokbot starts here, after the manual emails are ticked. Customer and Cynet steps need no approval when the requester is on @alphacis.com or a guest; duplicates always stop the write.",
-    "Billing setup": "Grokbot saves invoices as drafts and never sends them. The draft needs no approval for @alphacis.com or guest requesters; recurring invoicing is held (the tick) because it charges and auto-sends.",
+    "Billing setup": "Grokbot saves the first invoice as a draft and never sends it. The draft and recurring invoicing need no approval for @alphacis.com or guest requesters; the recurring template bills monthly on the 20th and auto-sends like the other clients.",
     "Deployment & assessment": "Agents are installed by the client or a tech. Grokbot confirms, inventories and documents. The Cynet push and Network Discovery need no approval for @alphacis.com or guest requesters.",
     "Migration of services": "Mostly vendor and client actions. Each can be marked N/A.",
     "Report configuration": "Held: saving the schedules sends reports to the client contact, so the approval tick is still needed."
@@ -323,29 +323,31 @@
      "auto": "signin",
      "approval": true,
      "method": [
-      "Computer-use in QuickBooks, HELD (not covered by auto-approval): needs the approval tick; Gear > Recurring transactions > New > Invoice; Product/Service \"Managed IT Services\" with the agreement description; Terms Net 10; Automatically send emails; start the 20th of the nearest month; repeat monthly every 1 month on day 20; Save template.",
-      "If backdating is needed, prepare a separate backdated invoice (also held)."
+      "Search QuickBooks for an existing recurring invoice template for this customer first (QuickBooks connector: qbo_sales_get_recurring_invoices, or Gear > Recurring transactions). If one exists, use it and say so in the result; never create a duplicate.",
+      "Create a recurring invoice template matching the other clients: type Automated, Automatically send emails (email delivery NEED_TO_SEND), Terms Net 10, AutoPay off, card and bank online payment on. Monthly, every 1 month, on day 20. Start date is the next 20th after the contract start date (if the start date is the 20th or later, use the 20th of the following month). Use the QuickBooks connector when it is available (qbo_sales_create_recurring_invoice), otherwise computer-use at qbo.intuit.com (Gear > Recurring transactions > New > Invoice).",
+      "One line on item 'Manage IT Services' (id 14) at the contract monthly fee from the instance notes (quantity 1). If the start date or monthly fee is missing, set needs_input and name it.",
+      "Auto-approved for @alphacis.com and guest requesters (any other requester needs the approval tick)."
      ],
      "inputs": [
-      "agreement line items"
+      "monthly fee",
+      "contract start date",
+      "billing email"
      ],
-     "done": "Recurring template saved.",
-     "human": "Approve the template (it auto-sends invoices to the client).",
+     "done": "Recurring invoice template saved (Manage IT Services, monthly on the 20th, auto-send). No duplicate created.",
+     "human": "Sign in to QuickBooks on the box once if the connector is not available.",
      "guide": [
-      "Gear > Recurring transactions > New > Invoice.",
-      "Product/Service: Managed IT Services; description per agreement.",
-      "Terms Net 10; tick Automatically send emails.",
-      "Start date: 20th of the nearest month; Monthly, every 1 month, day 20.",
-      "Save template."
+      "Search Recurring transactions for this customer first. If a template already exists, stop and record it.",
+      "New recurring invoice: type Automated; tick Automatically send emails; Terms Net 10; AutoPay off.",
+      "One line: Product/Service Manage IT Services (id 14) at the contract monthly fee.",
+      "Start date: the next 20th after the contract start date; Monthly, every 1 month, day 20. Save template."
      ],
-     "template_note": "Create REOCCURRING invoice for billing:\nIf the customer needs to be backdated send a separate bill calculating the backdated amount\n Click the Gear icon: > Recurring transactions > New > Invoice\n Enter Product/Service for every entry should be “Managed IT Services” and description matching that of what was signed on the agreement.\n Term: Net 10\n Click Automatically send emails\n Start Date should be the 20th of the nearest month\n Repeat Monthly Every 1 Month\n On Day 20th\n SAVE TEMPLATE",
-     "gate_label": "Held, not covered by auto-approval (it saves a template that charges and auto-sends invoices to the client). Tick here before Grokbot does this.",
+     "template_note": "Create RECURRING invoice for billing:\nSearch for an existing template for this customer first; never create a duplicate.\nType Automated (Automatically send emails). Terms Net 10. AutoPay off.\nOne line: Product/Service “Manage IT Services” (id 14) at the contract monthly fee.\nStart Date is the next 20th after the contract start date. Repeat Monthly Every 1 Month On Day 20. SAVE TEMPLATE.",
+     "gate_label": "Runs without approval when the requester is on @alphacis.com or is a guest. Any other requester must tick here first. Creates a recurring invoice template that auto-sends on the 20th (item Manage IT Services / id 14, monthly fee from the contract notes). Search for an existing template first.",
      "depends": [
       "nc-2.1"
      ],
      "merged_from": [],
-     "sort": 9,
-     "hold": "it saves a template that charges and auto-sends invoices to the client"
+     "sort": 9
     },
     {
      "id": "nc-4.1",
