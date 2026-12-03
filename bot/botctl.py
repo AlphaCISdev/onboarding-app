@@ -24,18 +24,20 @@ Rules enforced here (the web app enforces the same):
     started by the bot, even if an old row still says BOT. list-queue skips them; set-status refuses to queue them.
   * A gate still applies (gate_required=true) only for held steps (purchases, report recipients, contact creation) and for requesters the
     policy does not cover. Such a step cannot be set to done/completed unless Approved is ticked on the row.
-  * list-queue flags blocked steps (waiting_on lists earlier catalog steps that are not done or N/A). Do not start a blocked step.
+  * list-queue flags blocked steps (waiting_on lists earlier catalog steps that are not done, N/A, or Partially complete). Do not start a blocked step.
   * Steps run in strict catalog order on each track: a step is runnable only when every earlier step in that track's catalog
-    (the order the guide lists them) is done or skipped/N-A. This replaces depends for gating; depends is kept as information only.
+    (the order the guide lists them) is done, partially complete, or skipped/N-A. This replaces depends for gating; depends is kept as information only.
     auto-queue queues only the single next step, and only if it is a Grokbot step. A Team/manual step blocks later bot steps.
-    Steps already marked done out of order stay done.
+    Steps already marked done or partially complete out of order stay that way. Status `partial` (Partially complete)
+    counts as complete for gating, so the next step can start. auto-queue also re-queues a partial nc-4.2 each cycle
+    so the runner can re-count Atera/Cynet agents.
 
 Commands:
   health
   list-queue [--all]                       queued bot steps (--all adds running); manual steps are skipped, blocked ones flagged
   list-instances [--archived]
   show INSTANCE_ID
-  set-status INSTANCE_ID STEP_ID [--status todo|in_progress|needs_input|done|skipped]
+  set-status INSTANCE_ID STEP_ID [--status todo|in_progress|needs_input|partial|done|skipped]
              [--queue queued|running|completed|failed|none] [--result TEXT | --result-file PATH]
   note INSTANCE_ID STEP_ID|- TEXT           append a timestamped note ("-" = instance notes)
   create-instance --name NAME --track new-client|new-employee|software-setup|custom [--atera ID]
@@ -51,13 +53,14 @@ Commands:
                                             nothing, adds no address/ZIP/phone. Then it adds the request's main contact (the name and e-mail
                                             typed into "+ New client") to the new customer as its contact person, so Atera's own e-mail
                                             reaches them; a contact problem is noted but never undoes the customer. --dry-run only reports.
-  auto-queue [--dry-run]                   queue the single next Grokbot step per onboarding (every earlier catalog step done or
-                                            N/A, status todo, Auto-run on, not paused) on active, non-archived onboardings.
-                                            The requester is the instance creator (auto-policy). Never queues manual or email
-                                            steps, never jumps ahead of a Team step, and never re-queues failed or needs_input
-                                            (a person re-queues those). Held steps (purchases, report recipients, contact
-                                            writes) and requesters the policy does not cover are set to needs_input, not queued.
-                                            --dry-run reports and changes nothing.
+  auto-queue [--dry-run]                   queue the single next Grokbot step per onboarding (every earlier catalog step done,
+                                            N/A or partial, status todo, Auto-run on, not paused) on active, non-archived
+                                            onboardings. A partial nc-4.2 is also re-queued each cycle for a quiet recount and
+                                            does not block later steps. The requester is the instance creator (auto-policy).
+                                            Never queues manual or email steps, never jumps ahead of a Team step, and never
+                                            re-queues failed or needs_input (a person re-queues those). Held steps (purchases,
+                                            report recipients, contact writes) and requesters the policy does not cover are
+                                            set to needs_input, not queued. --dry-run reports and changes nothing.
   watch-customer-requests [--every 60] [--max 5] [--dry-run]
                                             keep running: do process-customer-requests, then auto-queue, every N seconds (minimum 30),
                                             so a customer made with "+ New client" is created in Atera within about a minute and ready
@@ -66,6 +69,9 @@ Commands:
                                             Run it as a service on the bot's machine (docs/SETUP.md, 6e).
   policy-check EMAIL                        who the auto-approval policy covers (domain / guest); read-only
   catalog-info [--track new-client]        offline: step list (owner, manual, gate, depends) and the old-id -> new-id map; needs no env vars
+  agent-rollout INSTANCE                   read-only: count Atera agents and Cynet endpoints for nc-4.2 against
+                                            Machines supported. Prints recommended status (waiting / partial / done)
+                                            and the result line 'Atera x/N, Cynet y/N'. Never writes.
   find-it-document INSTANCE                read-only: list Atera tickets for the instance's customer created after the
                                             instance date whose title contains "IT Information Document" and that have an
                                             attachment. Downloads the newest file to /workspace/onboarding/state/docs/<instance>/
@@ -80,7 +86,8 @@ import requests
 
 GRAPH = 'https://graph.microsoft.com/v1.0'
 WHO = 'Grok Bot'
-STATUSES = ['todo', 'in_progress', 'needs_input', 'done', 'skipped']
+STATUSES = ['todo', 'in_progress', 'needs_input', 'partial', 'done', 'skipped']
+COMPLETE = ('done', 'skipped', 'partial')  # sequential gating: partial unblocks the next step
 QSTATES = ['queued', 'running', 'completed', 'failed', 'paused']
 BOT_TAGS = ('BOT', 'BOT+CLIENT')
 LIVE_CATALOG = 'https://alphacisdev.github.io/onboarding-app/catalog.json'
@@ -254,10 +261,14 @@ def with_retry(fn, tries=3):
             time.sleep(1)
 
 
-def progress(st):   # N/A (skipped) steps are left out of the percentage, like the web app
-    tot = len(st); na = sum(1 for s in st if s.get('Status') == 'skipped'); done = sum(1 for s in st if s.get('Status') == 'done')
+def progress(st):   # N/A (skipped) left out of the percentage. A partial step counts as half (clearer than 100% while still partial).
+    tot = len(st); na = sum(1 for s in st if s.get('Status') == 'skipped')
+    done = sum(1 for s in st if s.get('Status') == 'done')
+    partial = sum(1 for s in st if s.get('Status') == 'partial')
     app = tot - na
-    return {'total': tot, 'applicable': app, 'done': done, 'na': na, 'complete': done + na, 'percent': round(100 * done / app) if app else 0}
+    units = done + 0.5 * partial
+    return {'total': tot, 'applicable': app, 'done': done, 'partial': partial, 'na': na,
+            'complete': done + na + partial, 'percent': round(100 * units / app) if app else 0}
 
 
 def detail(cat, track, s, leg=None):
@@ -359,7 +370,7 @@ def ordered_step_ids(cat, leg, track, rows):
 
 
 def waiting_on(cat, leg, track, d, rows, sid=None):
-    """Earlier steps in catalog order that are not done/skipped. depends is informational and is not used for gating.
+    """Earlier steps in catalog order that are not done, skipped, or partial. depends is informational and is not used for gating.
     rows: StepId -> row for the same instance. Missing catalog steps (not on this onboarding) are ignored."""
     sid = sid or (d or {}).get('id')
     if not sid:
@@ -367,13 +378,13 @@ def waiting_on(cat, leg, track, d, rows, sid=None):
     order = ordered_step_ids(cat, leg, track, rows)
     if sid not in order:
         return []
-    return [x for x in order[:order.index(sid)] if (rows.get(x) or {}).get('Status') not in ('done', 'skipped')]
+    return [x for x in order[:order.index(sid)] if (rows.get(x) or {}).get('Status') not in COMPLETE]
 
 
 def next_open_step(cat, leg, track, rows):
-    """First step in catalog order that is not done or skipped, or None if the onboarding is complete."""
+    """First step in catalog order that is not done, skipped, or partial, or None if the onboarding is complete."""
     for sid in ordered_step_ids(cat, leg, track, rows):
-        if (rows.get(sid) or {}).get('Status') not in ('done', 'skipped'):
+        if (rows.get(sid) or {}).get('Status') not in COMPLETE:
             return sid
     return None
 
@@ -534,8 +545,90 @@ def auto_run_enabled(i):
     return last != 'off'
 
 
+def _enqueue(g, i, s, sid, who, dry_run, queued, held):
+    """Queue one ready Grokbot step, or set needs_input if held / uncovered. Caller has already filtered manual/status/queue."""
+    d = detail(catalog(), i.get('Track'), s, legacy_catalog())
+    man = is_manual(s, d) if not s.get('IsCustom') else s.get('Tag') not in BOT_TAGS
+    s2 = dict(s)
+    if who and not (s2.get('ApprovedBy') or '').strip():
+        s2['ApprovedBy'] = who
+    gi = gate_info(g, i, s2, d, man, catalog())
+    rec = {'instance': i['OnbInstanceId'], 'name': i.get('Title'), 'step': sid, 'title': s.get('Title'), 'requester': who or None}
+    if gi['hold'] or gi['gate']:
+        why = ('it is a held step (purchase / report recipients / contact creation)' if gi['hold']
+               else f"the requester ({who or 'unknown'}) is not covered by the auto-approval policy")
+        rec.update(outcome='needs_input', reason=why)
+        held.append(rec)
+        if dry_run:
+            return
+        def go(iid=i['OnbInstanceId'], sid=sid, who=who, why=why):
+            cur = step(g, iid, sid)
+            note = f'Auto-run did not queue this step: {why}. Approve it in the app; a person then re-queues it.'
+            g.update('steps', cur, {'Status': 'needs_input', 'StatusBy': WHO, 'StatusAtIso': now(), 'BotQueue': '',
+                'ApprovedBy': who or cur.get('ApprovedBy') or '', 'BotResult': 'approve: ' + why,
+                'UpdatedByName': WHO, 'UpdatedAtIso': now(),
+                'Notes': ((cur.get('Notes') or '') + '\n' + f'[{now()} {WHO}] {note}').strip()})
+        with_retry(go)
+        event(g, i['OnbInstanceId'], sid, 'auto-run: needs input — ' + why[:180])
+    else:
+        rec['outcome'] = 'queued'
+        queued.append(rec)
+        if dry_run:
+            return
+        def go(iid=i['OnbInstanceId'], sid=sid, who=who):
+            cur = step(g, iid, sid)
+            note = f'Auto-queued for Grokbot. Requester: {who or "(none)"} (instance creator).'
+            g.update('steps', cur, {'BotQueue': 'queued', 'ApprovedBy': who or cur.get('ApprovedBy') or '',
+                'UpdatedByName': WHO, 'UpdatedAtIso': now(),
+                'Notes': ((cur.get('Notes') or '') + '\n' + f'[{now()} {WHO}] {note}').strip()})
+        with_retry(go)
+        event(g, i['OnbInstanceId'], sid, f'auto-queued (requester {who})')
+
+
+def _maybe_queue_bot_step(g, cat, leg, i, s, sid, who, dry_run, queued, held):
+    d = detail(cat, i.get('Track'), s, leg)
+    man = is_manual(s, d) if not s.get('IsCustom') else s.get('Tag') not in BOT_TAGS
+    if man:
+        return
+    tag = s.get('Tag')
+    if not s.get('IsCustom') and d.get('lock_tag') and d.get('tag'):
+        tag = d.get('tag')
+    if tag not in BOT_TAGS:
+        return
+    st = (s.get('Status') or 'todo').strip()
+    bq = (s.get('BotQueue') or '').strip()
+    if st != 'todo':
+        return
+    if bq in ('queued', 'running', 'completed', 'failed', 'paused'):
+        return
+    _enqueue(g, i, s, sid, who, dry_run, queued, held)
+
+
+def _requeue_partial_rollout(g, i, rows, who, dry_run, queued):
+    """Re-queue a partial nc-4.2 so the runner can re-count Atera/Cynet agents. Leaves status as partial."""
+    s = rows.get('nc-4.2')
+    if not s or (s.get('Status') or '') != 'partial':
+        return
+    bq = (s.get('BotQueue') or '').strip()
+    if bq in ('queued', 'running', 'paused'):
+        return
+    rec = {'instance': i['OnbInstanceId'], 'name': i.get('Title'), 'step': 'nc-4.2', 'title': s.get('Title'),
+           'requester': who or None, 'outcome': 'queued', 'reason': 'partial nc-4.2 re-check'}
+    queued.append(rec)
+    if dry_run:
+        return
+    def go(iid=i['OnbInstanceId'], who=who):
+        cur = step(g, iid, 'nc-4.2')
+        note = 'Re-queued for an agent-rollout re-check (partial until every expected endpoint is in Atera and Cynet).'
+        g.update('steps', cur, {'BotQueue': 'queued', 'ApprovedBy': who or cur.get('ApprovedBy') or '',
+            'UpdatedByName': WHO, 'UpdatedAtIso': now(),
+            'Notes': ((cur.get('Notes') or '') + '\n' + f'[{now()} {WHO}] {note}').strip()})
+    with_retry(go)
+    event(g, i['OnbInstanceId'], 'nc-4.2', 'auto-queued (partial nc-4.2 re-check)')
+
+
 def auto_queue_steps(g, dry_run=False):
-    """Set BotQueue=queued on the single next Grokbot step (or needs_input if held / uncovered). Never queues manual/email steps, later steps, or failed/needs_input/paused."""
+    """Set BotQueue=queued on the single next Grokbot step (or needs_input if held / uncovered). Also re-queues a partial nc-4.2 for a recount. Never queues manual/email steps, later steps, or failed/needs_input/paused."""
     cat, leg = catalog(), legacy_catalog()
     insts = {i['OnbInstanceId']: i for i in g.items('instances')}
     allrows = {}
@@ -551,58 +644,9 @@ def auto_queue_steps(g, dry_run=False):
         rows = allrows.get(iid, {})
         who = requester(i, None)
         sid = next_open_step(cat, leg, i.get('Track'), rows)
-        if not sid:
-            continue
-        s = rows[sid]
-        d = detail(cat, i.get('Track'), s, leg)
-        man = is_manual(s, d) if not s.get('IsCustom') else s.get('Tag') not in BOT_TAGS
-        if man:
-            continue
-        tag = s.get('Tag')
-        if not s.get('IsCustom') and d.get('lock_tag') and d.get('tag'):
-            tag = d.get('tag')
-        if tag not in BOT_TAGS:
-            continue
-        st = (s.get('Status') or 'todo').strip()
-        bq = (s.get('BotQueue') or '').strip()
-        if st != 'todo':
-            continue
-        if bq in ('queued', 'running', 'completed', 'failed', 'paused'):
-            continue
-        s2 = dict(s)
-        if who and not (s2.get('ApprovedBy') or '').strip():
-            s2['ApprovedBy'] = who
-        gi = gate_info(g, i, s2, d, man, cat)
-        rec = {'instance': iid, 'name': i.get('Title'), 'step': sid, 'title': s.get('Title'), 'requester': who or None}
-        if gi['hold'] or gi['gate']:
-            why = ('it is a held step (purchase / report recipients / contact creation)' if gi['hold']
-                   else f"the requester ({who or 'unknown'}) is not covered by the auto-approval policy")
-            rec.update(outcome='needs_input', reason=why)
-            held.append(rec)
-            if dry_run:
-                continue
-            def go(iid=iid, sid=sid, who=who, why=why):
-                cur = step(g, iid, sid)
-                note = f'Auto-run did not queue this step: {why}. Approve it in the app; a person then re-queues it.'
-                g.update('steps', cur, {'Status': 'needs_input', 'StatusBy': WHO, 'StatusAtIso': now(), 'BotQueue': '',
-                    'ApprovedBy': who or cur.get('ApprovedBy') or '', 'BotResult': 'approve: ' + why,
-                    'UpdatedByName': WHO, 'UpdatedAtIso': now(),
-                    'Notes': ((cur.get('Notes') or '') + '\n' + f'[{now()} {WHO}] {note}').strip()})
-            with_retry(go)
-            event(g, iid, sid, 'auto-run: needs input — ' + why[:180])
-        else:
-            rec['outcome'] = 'queued'
-            queued.append(rec)
-            if dry_run:
-                continue
-            def go(iid=iid, sid=sid, who=who):
-                cur = step(g, iid, sid)
-                note = f'Auto-queued for Grokbot. Requester: {who or "(none)"} (instance creator).'
-                g.update('steps', cur, {'BotQueue': 'queued', 'ApprovedBy': who or cur.get('ApprovedBy') or '',
-                    'UpdatedByName': WHO, 'UpdatedAtIso': now(),
-                    'Notes': ((cur.get('Notes') or '') + '\n' + f'[{now()} {WHO}] {note}').strip()})
-            with_retry(go)
-            event(g, iid, sid, f'auto-queued (requester {who})')
+        if sid:
+            _maybe_queue_bot_step(g, cat, leg, i, rows[sid], sid, who, dry_run, queued, held)
+        _requeue_partial_rollout(g, i, rows, who, dry_run, queued)
     return {'ok': True, 'dry_run': dry_run, 'queued': queued, 'needs_input': held, 'skipped_instances': skipped}
 
 
@@ -656,6 +700,92 @@ def find_it_document_cmd(g, iid, dest=''):
     out['instance'] = i.get('OnbInstanceId')
     return out
 
+def expected_machines(notes):
+    """Latest 'Machines supported' value from the Customer details block in instance notes."""
+    n = None
+    for m in re.finditer(r'(?m)^Machines supported:\s*(\d+)\s*$', notes or ''):
+        n = int(m.group(1))
+    return n
+
+
+def rollout_result_text(atera_n, cynet_n, expected):
+    def fmt(x):
+        return 'unknown' if x is None else str(int(x))
+    return f'Atera {fmt(atera_n)}/{expected}, Cynet {fmt(cynet_n)}/{expected}'
+
+
+def rollout_verdict(atera_n, cynet_n, expected):
+    """(recommended_status_or_waiting, reason). Zero Atera agents stay waiting (leave the step queued)."""
+    if expected is None or expected < 1:
+        return 'needs_input', 'no_expected'
+    if atera_n is None:
+        return 'needs_input', 'atera_error'
+    if atera_n <= 0:
+        return 'todo', 'waiting'  # stay todo; quiet re-check
+    atera_ok = atera_n >= expected
+    cynet_ok = cynet_n is not None and cynet_n >= expected
+    if atera_ok and cynet_ok:
+        return 'done', 'complete'
+    return 'partial', 'partial'
+
+
+def cynet_endpoint_count(site_name):
+    """Read-only count of Cynet endpoints at the site whose name equals site_name exactly.
+    TODO: call bot/cynet_api.py once it exposes a site endpoint/device count (endpoint_count, count_endpoints, or device_count).
+    Returns (count or None, reason). Never prints secrets."""
+    path = pathlib.Path(__file__).resolve().parent / 'cynet_api.py'
+    if not path.exists():
+        return None, 'cynet_api_missing'
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('cynet_api_onb', path)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        fn = getattr(m, 'site_endpoint_count', None) or getattr(m, 'endpoint_count', None) or getattr(m, 'count_endpoints', None) or getattr(m, 'device_count', None)
+        if not callable(fn):
+            return None, 'cynet_count_not_implemented'
+        n = fn(site_name)
+        if n is None:
+            return None, 'cynet_unknown'
+        return int(n), 'ok'
+    except Exception:
+        return None, 'cynet_error'
+
+
+def agent_rollout_cmd(g, iid):
+    """Read-only nc-4.2 check: Atera agent count vs Cynet endpoint count vs Machines supported. Never writes."""
+    i = instance(g, iid)
+    expected = expected_machines(i.get('Notes'))
+    cid, st = atera_info(i)
+    out = {'ok': True, 'instance': i.get('OnbInstanceId'), 'step': 'nc-4.2', 'expected': expected,
+           'atera_customer_id': cid, 'atera_status': st, 'atera_count': None, 'cynet_count': None,
+           'atera_name': None, 'recommended': None, 'waiting': False, 'reason': '', 'result': ''}
+    if st != 'ready' or not str(cid or '').isdigit():
+        out.update(recommended=None, reason='no_atera_customer')
+        return out
+    if expected is None:
+        out.update(recommended='needs_input', reason='no_expected',
+                   result='Add Machines supported in Client & agreement so the agent count can be compared.')
+        return out
+    try:
+        info = atera().cmd_customer(str(cid))
+        atera_n = int(info.get('agent_count') or 0)
+        name = ((info.get('customer') or {}).get('CustomerName') or '').strip()
+        out.update(atera_count=atera_n, atera_name=name or None, atera_online=info.get('online'))
+    except Exception:
+        out.update(recommended='needs_input', reason='atera_error', result='Could not read Atera agents.')
+        return out
+    cynet_n, cynet_why = cynet_endpoint_count(name) if name else (None, 'no_atera_name')
+    out['cynet_count'] = cynet_n
+    out['cynet_reason'] = cynet_why
+    rec, why = rollout_verdict(atera_n, cynet_n, expected)
+    out['recommended'] = rec
+    out['waiting'] = why == 'waiting'
+    out['reason'] = why
+    out['result'] = rollout_result_text(atera_n, cynet_n, expected)
+    return out
+
+
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -677,6 +807,7 @@ def main():
     a.add_argument('--dry-run', action='store_true'); a.add_argument('--rounds', type=int, default=0, help=argparse.SUPPRESS)
     sp.add_parser('catalog-info').add_argument('--track', default='new-client')
     a = sp.add_parser('find-it-document'); a.add_argument('instance'); a.add_argument('--dest', default='')
+    sp.add_parser('agent-rollout').add_argument('instance')
     A = ap.parse_args(); out = None
     if A.cmd == 'catalog-info':   # offline: no SharePoint, no env vars
         print(json.dumps(catalog_info(catalog(), legacy_catalog(), A.track), indent=1)); return
@@ -771,6 +902,8 @@ def main():
         out = process_customer_requests(g, dry_run=A.dry_run, max_creates=A.max)
     elif A.cmd == 'find-it-document':
         out = find_it_document_cmd(g, A.instance, dest=A.dest)
+    elif A.cmd == 'agent-rollout':
+        out = agent_rollout_cmd(g, A.instance)
     elif A.cmd == 'archive':
         def go():
             i = instance(g, A.instance)

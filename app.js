@@ -6,7 +6,7 @@
 const CFG = window.ONB_CONFIG || {};
 const GRAPH = 'https://graph.microsoft.com/v1.0';
 const MOCK = new URLSearchParams(location.search).get('mock') === '1' || window.ONB_FORCE_MOCK === true;
-const STATUSES = ['todo', 'in_progress', 'needs_input', 'done', 'skipped'];
+const STATUSES = ['todo', 'in_progress', 'needs_input', 'partial', 'done', 'skipped'];
 const QSTATES = ['queued', 'running', 'completed', 'failed'];
 const TAGS = ['BOT', 'BOT+CLIENT', 'CLIENT', 'MANUAL'];
 const BOT_TAGS = ['BOT', 'BOT+CLIENT'];
@@ -328,13 +328,13 @@ async function addNoteFrom(el) {
 }
 
 // ---------- catalog lookups (new catalog first, then the frozen legacy catalog for onboardings made from the old 39 steps) ----------
-const FIN = st => st === 'done' || st === 'skipped';
+const FIN = st => st === 'done' || st === 'skipped' || st === 'partial';  // partial unblocks the next step
 const TAG_LABEL = {BOT: 'Grokbot', 'BOT+CLIENT': 'Grokbot', CLIENT: 'Client', MANUAL: 'Team'};
 const TAG_CLS = {BOT: 'owner-bot', 'BOT+CLIENT': 'owner-bot', CLIENT: 'owner-client', MANUAL: 'owner-team'};
 const TAG_OPT = {BOT: 'Grokbot', 'BOT+CLIENT': 'Grokbot + client', CLIENT: 'Client', MANUAL: 'Team'};
-const STATUS_LABEL = {todo: 'To do', in_progress: 'In progress', needs_input: 'Needs input', done: 'Done', skipped: 'N/A'};
+const STATUS_LABEL = {todo: 'To do', in_progress: 'In progress', needs_input: 'Needs input', partial: 'Partially complete', done: 'Done', skipped: 'N/A'};
 const STATE_PILL = {done: ['ok', 'Done'], na: ['', 'N/A'], failed: ['bad', 'Failed'], needs: ['warn', 'Needs input'], working: ['info', 'In progress'],
-  queued: ['queued', 'Queued for Grokbot'], blocked: ['', 'Waiting'], ready: ['warn', 'Ready']};
+  queued: ['queued', 'Queued for Grokbot'], blocked: ['', 'Waiting'], ready: ['warn', 'Ready'], partial: ['partial', 'Partially complete']};
 const STATUS_PILL = {'Complete': 'ok', 'Needs attention': 'bad', 'In progress': 'info', 'Not started': ''};
 
 // Atera link state of a customer. A request made in this tool stores a marker in AteraCustomerId until the runner
@@ -437,6 +437,7 @@ function stateOf(inst, v, rows) {
   let state;
   if (v.status === 'done') state = 'done';
   else if (v.status === 'skipped') state = 'na';
+  else if (v.status === 'partial') state = 'partial';
   else if (waiting.length) {
     if (v.status === 'in_progress' || v.botQueue === 'running') state = 'working';
     else state = 'blocked';
@@ -455,23 +456,24 @@ function buildSteps(I) {
   const rows = instSteps(I.id), map = new Map(rows.map(s => [s.id, s]));
   const out = rows.map(s => { const v = stepView(I, s); return Object.assign(v, stateOf(I, v, map), {stepN: stepNum(I, map, s.id)}); });
   const byId = new Map(out.map(v => [v.id, v]));
-  const current = orderedIds(I, map).map(id => byId.get(id)).find(v => v && v.state !== 'done' && v.state !== 'na');
+  const current = orderedIds(I, map).map(id => byId.get(id)).find(v => v && v.state !== 'done' && v.state !== 'na' && v.state !== 'partial');
   out.forEach(v => {
     v.current = !!(current && current.id === v.id);
-    v.defOpen = ['failed', 'needs', 'working'].includes(v.state) || (current && current.id === v.id);
+    v.defOpen = ['failed', 'needs', 'working', 'partial'].includes(v.state) || (current && current.id === v.id);
   });
   return out;
 }
 function progress(steps) {
   const c = {}; STATUSES.forEach(x => c[x] = 0); const q = {}; QSTATES.forEach(x => q[x] = 0);
   steps.forEach(s => { c[s.status] = (c[s.status] || 0) + 1; if (s.botQueue) q[s.botQueue] = (q[s.botQueue] || 0) + 1; });
-  const total = steps.length, applicable = total - c.skipped, done = c.done;
-  return {total, applicable, done, na: c.skipped, percent: applicable ? Math.round(100 * done / applicable) : 0, c, q};
+  const total = steps.length, applicable = total - (c.skipped || 0), done = c.done || 0, partial = c.partial || 0;
+  // A partial step counts as half: the bar should not read 100% while endpoints are still outstanding.
+  return {total, applicable, done, partial, na: c.skipped || 0, percent: applicable ? Math.round(100 * (done + 0.5 * partial) / applicable) : 0, c, q};
 }
 function custStatus(P, steps) {
   if (P.applicable && P.done === P.applicable) return 'Complete';
   if (steps.some(s => s.state === 'failed' || s.state === 'needs')) return 'Needs attention';
-  if (P.done > 0 || steps.some(s => s.state === 'working' || s.state === 'queued')) return 'In progress';
+  if (P.done > 0 || P.partial > 0 || steps.some(s => s.state === 'working' || s.state === 'queued' || s.state === 'partial')) return 'In progress';
   return 'Not started';
 }
 const nextStep = steps => steps.find(s => s.current) || steps.find(s => ['failed', 'needs', 'working', 'queued', 'ready'].includes(s.state));
@@ -494,7 +496,7 @@ const NC_STAGES = [
     note: 'Grokbot checks for duplicates first and stops on a match. Passwords are only ever typed by a person.', ids: ['nc-2.1', 'nc-1.3', 'nc-1.4', 'nc-3.handoff', 'nc-3.6']},
   {id: 'billing', title: 'Billing', blurb: 'First invoice saved as a draft for you to send, then the recurring invoice.',
     note: 'Invoices are saved as drafts and never sent by Grokbot. Recurring invoicing is set up as a normal Grokbot step (monthly on the 20th, auto-send).', ids: ['nc-2.invoice', 'nc-2.5']},
-  {id: 'rollout', title: 'Agent rollout', blurb: 'Send the install link, then Grokbot counts the machines that check in to Atera.', ids: ['nc-4.1', 'nc-4.2', 'nc-4.12']},
+  {id: 'rollout', title: 'Agent rollout', blurb: 'Send the install link, then Grokbot counts check-ins. One verified agent is enough to continue; the step stays partially complete until every expected endpoint is in Atera and Cynet.', ids: ['nc-4.1', 'nc-4.2', 'nc-4.12']},
   {id: 'cynet', title: 'Cynet security', blurb: 'Cynet site with the exact Atera name, Microsoft 365 integration, then the agent pushed through Atera.', ids: ['nc-3.1', 'nc-3.2', 'nc-3.3']},
   {id: 'assess', title: 'Assessment', blurb: 'Inventory, network scan and Wi-Fi survey, then the Client Overview, recommendations and network map.', ids: ['nc-4.inventory', 'nc-4.network', 'nc-4.docs']},
   {id: 'migration', title: 'Migration', blurb: 'Pick the equipment for each service. The email to the old provider fills in from the runbook.',
@@ -599,7 +601,7 @@ function stageState(st) {
   if (v.every(x => x === 'na')) return 'skip';
   if (v.every(FINS)) return 'done';
   if (v.some(x => x === 'failed' || x === 'needs')) return 'failed';
-  if (v.some(x => ['ready', 'working', 'queued', 'done'].includes(x))) return 'active';
+  if (v.some(x => ['ready', 'working', 'queued', 'done', 'partial'].includes(x))) return 'active';
   return 'locked';
 }
 function model(I) {
@@ -613,11 +615,17 @@ function model(I) {
   return {I, steps, stages, P, prof, needDetails, status, next, cur};
 }
 const STATUS_CLS = {'Complete': 'p-ok', 'Needs attention': 'p-bad', 'In progress': 'p-blue', 'With Grokbot': 'p-bot', 'Waiting on details': 'p-warn', 'Not started': ''};
-const STEP_CLS = {done: 'done', na: 'na', failed: 'failed', needs: 'failed', working: 'queued', queued: 'queued', paused: 'na', blocked: 'blocked', ready: 'ready'};
+const STEP_CLS = {done: 'done', na: 'na', failed: 'failed', needs: 'failed', working: 'queued', queued: 'queued', paused: 'na', blocked: 'blocked', ready: 'ready', partial: 'partial'};
 const owner = v => v.bot ? `<span class="pill p-bot">Grokbot${v.withClient ? ' + client' : ''}</span>` : `<span class="pill">${v.tag === 'CLIENT' ? 'Client' : 'Team'}</span>`;
 const stepTitle = (I, id) => ((catStep(I.track, id) || legStep(I.track, id) || {}).title || id).split(' (')[0];
 const firstUrl = t => (String(t || '').match(/https?:\/\/[^\s<>"')\]]+/) || [])[0] || '';
 const installLink = M => { const s = M.steps.find(x => x.id === 'nc-1.4'); return s ? firstUrl(s.botResult) || firstUrl(s.notes) : ''; };
+function rolloutCounts(v) {
+  const t = String((v && v.botResult) || '');
+  const a = t.match(/Atera\s+(\d+|unknown)\s*\/\s*(\d+)/i);
+  const c = t.match(/Cynet\s+(\d+|unknown)\s*\/\s*(\d+)/i);
+  return {atera: a ? a[1] : null, cynet: c ? c[1] : null, n: (a && a[2]) || (c && c[2]) || null};
+}
 
 // ---------- data refresh ----------
 function routeId() { const h = decodeURIComponent(location.hash.slice(1)); return (h && h !== '/') ? h : null; }
@@ -727,7 +735,11 @@ function ctxHtml(M, v) {
       <tr><td><b>Total</b> · Net 10 · saved as a draft, you send it</td><td class="r"><b>${money(b.total)}</b></td></tr></tbody></table>` : '<div class="mute">Add the start date and fees in Client & agreement to see the invoice.</div>';
     case 'nc-2.5': return b ? `<div class="kv"><div><span>Amount</span><b>${money(p.fee)}</b> per month</div><div><span>Schedule</span>Monthly on the 20th</div><div><span>First run</span>${esc(b.rec)}</div><div><span>Terms</span>Net 10, emailed automatically</div></div>` : '';
     case 'nc-4.1': { const l = installLink(M); return l ? `<div class="link"><b>Install link</b><code>${esc(l)}</code><button class="small" data-copy="${esc(l)}">Copy</button></div>` : ''; }
-    case 'nc-4.2': return p.machines ? `<div class="kv"><div><span>Expected machines</span>${esc(p.machines)}</div><div><span>Users</span>${esc(p.users || '-')}</div></div>` : '<div class="mute">Add the number of machines in Client & agreement so Grokbot can compare the count.</div>';
+    case 'nc-4.2': {
+      const counts = rolloutCounts(v), exp = p.machines || counts.n || '';
+      if (!exp && !counts.atera && !counts.cynet) return '<div class="mute">Add the number of machines in Client & agreement so Grokbot can compare the count.</div>';
+      return `<div class="kv"><div><span>Expected machines</span>${esc(exp || '-')}</div><div><span>Atera</span>${esc(counts.atera != null ? counts.atera + '/' + (counts.n || exp) : '—')}</div><div><span>Cynet</span>${esc(counts.cynet != null ? counts.cynet + '/' + (counts.n || exp) : '—')}</div><div><span>Users</span>${esc(p.users || '-')}</div></div>`;
+    }
     case 'nc-6.reports': return `<div class="kv"><div><span>Atera</span>System at a Glance, Customer Health, Agent Health</div><div><span>Cynet</span>${svcList(p).includes('cynet') ? 'Monthly security summary' : 'Not in scope'}</div><div><span>Schedule</span>1st of every month</div><div><span>Sent to</span>${esc(p.contact || '-')}<br>${esc(p.email || 'no email on file')}</div></div>`;
     case 'nc-3.handoff': return `<div class="snote">${esc(handoffWait(I))}</div>`;
   }
@@ -805,26 +817,31 @@ function stepBody(M, v) {
   parts.push(`<div><b class="lbl">Notes</b>${notesHtml(v.notes || '', `data-key="${esc(v.id)}" id="n-${esc(v.id)}"`)}</div>`);
   const b = [];
   if (v.state === 'blocked') parts.push(`<div class="sm mute">${esc(waitLabel(M.I, new Map(M.steps.map(s => [s.id, s])), v.waiting))}</div>`);
+  const canTick = v.current || v.state === 'partial';
   if (mail && sent) {
     b.push(`<span class="sent-by">${esc(sentLabel(sent))}</span><button type="button" class="small" data-unsent="${esc(v.id)}">Undo</button>`);
   } else if (v.state === 'done') {
     b.push(`<button type="button" class="small" data-stat="${esc(v.id)}" data-v="todo">Reopen</button>`);
   } else if (v.state === 'na') {
     b.push(`<button type="button" class="small" data-stat="${esc(v.id)}" data-v="todo">Reopen</button>`);
-  } else if (v.current) {
-    if (v.state === 'paused') {
+  } else if (canTick) {
+    if (v.state === 'partial') b.push(`<button type="button" class="small" data-stat="${esc(v.id)}" data-v="todo">Reopen</button>`);
+    if (v.current && v.state === 'paused') {
       b.push(`<button type="button" class="small" data-resume="${esc(v.id)}">Resume</button>`);
-    } else {
+    } else if (v.current) {
       if (v.bot && v.botQueue === 'queued') b.push(`<button type="button" class="small" data-pause="${esc(v.id)}">Pause</button>`);
       else if (v.bot && v.state === 'ready') {
         if (autoRunOf(M.I)) b.push(`<button type="button" class="small" data-pause="${esc(v.id)}">Pause</button>`);
         else b.push(`<button type="button" class="small grok" data-q="one" data-step="${esc(v.id)}"${v.gate && !v.approved ? ' disabled title="Approve it first"' : ''}>Run Grokbot</button>`);
       } else if (v.bot && ['failed', 'needs'].includes(v.state)) b.push(`<button type="button" class="small grok" data-q="one" data-step="${esc(v.id)}"${v.gate && !v.approved ? ' disabled title="Approve it first"' : ''}>Run Grokbot again</button>`);
-      if (v.state !== 'needs') b.push(`<button type="button" class="small" data-stat="${esc(v.id)}" data-v="needs_input">Needs input</button>`);
+      if (v.state !== 'needs' && v.state !== 'partial') b.push(`<button type="button" class="small" data-stat="${esc(v.id)}" data-v="needs_input">Needs input</button>`);
       b.push(`<button type="button" class="small" data-stat="${esc(v.id)}" data-v="skipped">N/A</button>`);
     }
-    if (mail) b.push(`<button type="button" class="pri" data-sent="${esc(v.id)}">Mark as sent</button>`);
-    else b.push(`<button type="button" class="small pri" data-stat="${esc(v.id)}" data-v="done">${v.bot ? 'Mark done (did it by hand)' : 'Mark done'}</button>`);
+    if (mail && v.current) b.push(`<button type="button" class="pri" data-sent="${esc(v.id)}">Mark as sent</button>`);
+    else if (!mail) {
+      if (v.state !== 'partial' && v.id === 'nc-4.2') b.push(`<button type="button" class="small" data-stat="${esc(v.id)}" data-v="partial">Partially complete</button>`);
+      b.push(`<button type="button" class="small pri" data-stat="${esc(v.id)}" data-v="done">${v.id === 'nc-4.2' || v.state === 'partial' ? 'Complete' : (v.bot ? 'Mark done (did it by hand)' : 'Mark done')}</button>`);
+    }
   }
   parts.push(`<div class="acts">${b.join('')}<span class="sm mute" style="margin-left:auto">${v.updatedBy ? `Last change: ${esc(v.updatedBy)} · ${fmt(v.updatedAt)}` : ''}</span></div>`);
   return parts.join('');
@@ -836,13 +853,14 @@ function stepRow(M, v) {
   const sub = v.state === 'na' ? (auto ? "Not in this client's agreement" : 'Marked N/A') : v.state === 'blocked' ? waitLabel(M.I, new Map(M.steps.map(s => [s.id, s])), v.waiting)
     : v.state === 'paused' ? 'Paused — Grokbot will not start this until you resume it' : v.state === 'queued' ? 'Queued for Grokbot' : v.state === 'working' ? 'Grokbot is working on it' : v.state === 'failed' ? 'Grokbot could not finish: open for the result'
     : v.state === 'needs' ? 'Needs input' + (parseNotes(v.notes).slice(-1)[0] ? ': ' + parseNotes(v.notes).slice(-1)[0].text.split('\n')[0] : '')
+    : v.state === 'partial' ? ('Partially complete' + (String(v.botResult || '').trim() ? ' · ' + String(v.botResult).split('\n')[0] : ''))
     : v.state === 'done' && sent ? sentLabel(sent)
     : v.state === 'done' ? (String(v.botResult || '').split('\n')[0] || (v.statusBy ? `Done by ${v.statusBy} ${fmt(v.statusAt)}` : 'Done'))
     : v.gate && !v.approved ? 'Waiting for approval' : mail || v.email || mailOf(M, v) ? 'Email ready to send' : v.bot && autoRunOf(M.I) ? 'Grokbot will start this automatically' : v.bot ? 'Ready for Grokbot' : 'Ready';
   if (v.id === 'nc-3.handoff' && !['done', 'na', 'blocked', 'failed', 'needs', 'paused'].includes(v.state)) sub = handoffWait(M.I);
   const mark = mail && v.current && v.state !== 'done' ? ` <button type="button" class="small pri" data-sent="${esc(v.id)}">Mark as sent</button>` : '';
   const open = S.open[key] ?? (mail && v.state !== 'done');
-  return `<details class="task ${cls}" data-key="${key}" id="${key}"${open ? ' open' : ''}><summary><span class="dot">${v.state === 'done' ? '✓' : cls === 'failed' ? '!' : ''}</span><span><span class="caret">▸</span>${esc(v.title)}</span>${owner(v)}<span class="sub">${esc(sub)}${mark}</span></summary>
+  return `<details class="task ${cls}" data-key="${key}" id="${key}"${open ? ' open' : ''}><summary><span class="dot">${v.state === 'done' ? '✓' : v.state === 'partial' ? '◑' : cls === 'failed' ? '!' : ''}</span><span><span class="caret">▸</span>${esc(v.title)}</span>${owner(v)}${v.state === 'partial' ? ' <span class="pill partial">Partially complete</span>' : ''}<span class="sub">${esc(sub)}${mark}</span></summary>
     <div class="tbody">${stepBody(M, v)}</div></details>`;
 }
 function stageHtml(M, s) {
@@ -897,7 +915,7 @@ async function patchStep(k, patch, what) {
   await S.store.update('steps', s, Object.assign({}, patch, {updatedBy: S.who, updatedAt: nowIso()}));
   await logEvent(S.cur, k, what);
 }
-const STATUS_WHAT = {done: 'marked done', todo: 'reopened', skipped: 'marked N/A', needs_input: 'needs input', in_progress: 'in progress'};
+const STATUS_WHAT = {done: 'marked done', todo: 'reopened', skipped: 'marked N/A', needs_input: 'needs input', in_progress: 'in progress', partial: 'marked partially complete'};
 const setStatus = (k, st, extra) => act(async () => {
   const I = curInst(), s = findStep(k), v = s && stepView(I, s);
   if (v && st === 'done' && v.gate && !s.approved) throw new Error(v.hold ? 'This step is held: approve it first, then mark it done.' : 'Your account is not on @alphacis.com or a guest, so approve it first, then mark it done.');
@@ -974,7 +992,7 @@ function wireEvents() {
     }
     if (d.sent) { e.preventDefault(); const st = buildSteps(I).find(x => x.id === d.sent); if (st && !st.current) { toast('Finish the earlier step first'); return; } markEmailSent(d.sent); return; }
     if (d.unsent) { e.preventDefault(); undoEmailSent(d.unsent); return; }
-    if (d.stat) { const id = d.stat; const st = buildSteps(I).find(x => x.id === id); if (d.v !== 'todo' && st && !st.current) { toast('Finish the earlier step first'); return; } setStatus(id, d.v); if (d.v === 'needs_input') { S.open['t-' + id] = true; setTimeout(() => { const n = document.getElementById('n-' + id); if (n) n.focus(); }, 600); toast('Write what is missing in the notes'); } return; }
+    if (d.stat) { const id = d.stat; const st = buildSteps(I).find(x => x.id === id); const allow = !st || st.current || d.v === 'todo' || (st.state === 'partial' && (d.v === 'done' || d.v === 'partial')); if (!allow) { toast('Finish the earlier step first'); return; } setStatus(id, d.v); if (d.v === 'needs_input') { S.open['t-' + id] = true; setTimeout(() => { const n = document.getElementById('n-' + id); if (n) n.focus(); }, 600); toast('Write what is missing in the notes'); } return; }
     if (d.appr) { act(() => patchStep(d.appr, {approved: d.v === '1', approvedBy: d.v === '1' ? S.who : ''}, d.v === '1' ? 'approved' : 'approval withdrawn')); return; }
     if (d.unq) { act(() => patchStep(d.unq, {botQueue: autoRunOf(curInst()) ? 'paused' : ''}, autoRunOf(curInst()) ? 'paused auto-run' : 'taken back from Grokbot')); return; }
     if (d.pause) { act(() => patchStep(d.pause, {botQueue: 'paused'}, 'paused auto-run')); return; }

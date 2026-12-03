@@ -3,6 +3,7 @@
 :root { color-scheme: light; --bg: #eef1f5; --card: #fff; --ink: #0b0d10; --mute: #3f4852; --line: #b9c1cb; --soft: #e7ebf0;
   --blue: #1f4fd1; --blue-s: #e8eefc; --bot: #6a3fd6; --bot-s: #f0eafd; --ok: #1b7a45; --ok-s: #e3f4ea;
   --warn: #8a5800; --warn-s: #fff3d6; --bad: #c0261b; --bad-s: #fde8e5;
+  --part: #9a5b00; --part-s: #fff6e0;
   --font: Archivo, system-ui, -apple-system, "Segoe UI", sans-serif; }
 * { box-sizing: border-box; min-width: 0; }
 html, body { background: var(--bg); }
@@ -61,6 +62,7 @@ input.invalid, input[aria-invalid="true"] { border-color: var(--bad); }
 .pill.bad, .p-bad { background: var(--bad-s); color: var(--bad); }
 .p-blue { background: var(--blue-s); color: var(--blue); }
 .p-bot { background: var(--bot-s); color: var(--bot); }
+.pill.partial, .p-part { background: var(--part-s); color: var(--part); border-color: #e8c56b; }
 
 /* board */
 .topline { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; flex-wrap: wrap; border-bottom: 3px solid var(--ink); padding-bottom: 14px; }
@@ -125,6 +127,8 @@ details[open] > summary .caret { transform: rotate(90deg); }
 .task.failed .dot { background: var(--bad); border-color: var(--bad); }
 .task.queued .dot { border-color: var(--bot); border-top-color: transparent; animation: spin 1.2s linear infinite; }
 .task.ready .dot { border-color: var(--blue); border-width: 3px; }
+.task.partial .dot { background: var(--part-s); border-color: var(--part); color: var(--part); font-size: 12px; }
+.task.partial .sub { color: var(--part); font-weight: 600; }
 .task.na > summary, .task.blocked > summary { color: var(--mute); }
 .task .sub { grid-column: 2 / -1; font-size: 14px; color: var(--mute); font-weight: 400; overflow-wrap: anywhere; }
 .task .sub button { margin-left: 8px; vertical-align: middle; }

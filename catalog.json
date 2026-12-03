@@ -4,7 +4,32 @@
   "new-client": {
    "title": "New Client (MSP)",
    "desc": "New Client onboarding in 24 steps and 6 phases. Team sends the client emails by hand (Grokbot never emails); Grokbot does the system work after that, with no approval needed for @alphacis.com or guest requesters (held: purchases, report recipients). Replaces the 39-step template: old step ids are kept in merged_from, and catalog-legacy.json holds the old definitions for existing onboardings.",
-   "guide_order": ["nc-1.1", "nc-1.2", "nc-4.access", "nc-2.1", "nc-1.3", "nc-1.4", "nc-3.handoff", "nc-3.6", "nc-2.invoice", "nc-2.5", "nc-4.1", "nc-4.2", "nc-4.12", "nc-3.1", "nc-3.2", "nc-3.3", "nc-4.inventory", "nc-4.network", "nc-4.docs", "nc-5.1", "nc-5.2", "nc-5.3", "nc-5.voip", "nc-6.reports"],
+   "guide_order": [
+    "nc-1.1",
+    "nc-1.2",
+    "nc-4.access",
+    "nc-2.1",
+    "nc-1.3",
+    "nc-1.4",
+    "nc-3.handoff",
+    "nc-3.6",
+    "nc-2.invoice",
+    "nc-2.5",
+    "nc-4.1",
+    "nc-4.2",
+    "nc-4.12",
+    "nc-3.1",
+    "nc-3.2",
+    "nc-3.3",
+    "nc-4.inventory",
+    "nc-4.network",
+    "nc-4.docs",
+    "nc-5.1",
+    "nc-5.2",
+    "nc-5.3",
+    "nc-5.voip",
+    "nc-6.reports"
+   ],
    "section_notes": {
     "Client communication (manual: Team sends, Grokbot never emails)": "Team sends these emails by hand from their own mailbox. Grokbot never drafts, queues or sends email. Use Copy text or Open in mail app on each step.",
     "Accounts & tenants": "Grokbot starts here, after the manual emails are ticked. Customer and Cynet steps need no approval when the requester is on @alphacis.com or a guest; duplicates always stop the write.",
@@ -397,21 +422,24 @@
      "auto": "api",
      "approval": false,
      "method": [
-      "Atera API key in the environment (read-only helper atera_check.py customer <atera_customer_id>) -> agent_count, online, OS breakdown, servers. If the API is unavailable use the signed-in Atera browser session.",
-      "Compare with the expected device count in the step notes; result lists counts and changes since last run.",
-      "Set done only when >=1 agent is in and the count matches the expected count; otherwise needs_input."
+      "Read-only: python3 bot/botctl.py agent-rollout <instance> (uses atera_check.py customer <atera_customer_id> for the verified Atera agent count, and Cynet endpoints at the site whose name exactly equals the Atera customer name).",
+      "Expected count is 'Machines supported' from the onboarding's Client & agreement notes.",
+      "Zero Atera agents: leave the step queued and re-check silently next cycle. Do not set needs_input and do not message anyone.",
+      "At least one verified Atera agent is enough to continue: set status partial with result 'Atera x/N, Cynet y/N' (Cynet is 'unknown' until a count API exists). Later steps may start.",
+      "auto-queue re-queues a partial nc-4.2 each cycle for a quiet recount. Set done only when both Atera and Cynet counts are at N or more, and mention it in the run summary then. Do not message anyone on a recount that stays partial."
      ],
      "inputs": [
       "atera_customer_id",
-      "expected device count"
+      "Machines supported (expected device count)"
      ],
-     "done": "Agent count equals expected count.",
-     "human": null,
+     "done": "At least one verified Atera agent has checked in (enough to continue). The step stays partially complete until every expected endpoint is installed in both Atera and Cynet; then it is marked done.",
+     "human": "The Team can set Partially complete or Complete on this step. One verified agent is enough to continue; the step stays Partially complete until every expected endpoint is in both Atera and Cynet.",
      "guide": [
-      "Atera > Devices > filter Customer.",
-      "Count online/offline; compare with the client's device list."
+      "One verified agent checked in is enough to continue to the next step.",
+      "The step stays Partially complete until the Atera and Cynet counts both meet the contract machine count.",
+      "Atera > Devices > filter Customer; compare with Machines supported in Client & agreement."
      ],
-     "template_note": "Atera API GET /agents/customer/{id}: online/offline status, last seen, OS and machine name. This gives the total desktop/laptop/server count. Re-check on each routine run until the count matches what the client expects.",
+     "template_note": "One verified Atera agent is enough to continue. Keep the step partially complete and re-count each cycle until Atera and Cynet both have at least the expected number of endpoints (Machines supported).",
      "depends": [
       "nc-4.1"
      ],
