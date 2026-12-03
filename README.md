@@ -1,5 +1,16 @@
 # Alpha CIS Onboarding
 
+> **v3 (this folder):** same app, same SharePoint lists, same Grokbot queue, new simpler screens modelled on the AlphaCIS Onboarding Tracker.
+> To go live, copy every file in this folder over the `AlphaCISdev/onboarding-app` repository (only `index.html`, `styles.css`, `app.js` and this README changed) and commit to `main`.
+>
+> What changed for people: a client board with an 8-stage tracker; each client page has a **Next up** bar, a **Client & agreement** box,
+> and one card per stage (Intake, Accounts, Billing, Agent rollout, Cynet security, Assessment, Migration, Reporting) holding the same 24 steps.
+> Emails fill in the contact, provider, install link and your name. **Run Grokbot** queues a step exactly as before. Held steps have an **Approve** button.
+>
+> Where the new data goes: the client & agreement details are saved as a "Customer details" note on the onboarding (the `Notes` column of
+> `OnboardingInstances`), which Grokbot already reads in `list-queue`. No new lists or columns. Steps for services not in the agreement are set to N/A
+> automatically, with an `[auto]` note, and come back if the service is ticked again.
+
 **Live:** https://alphacisdev.github.io/onboarding-app/ · **Test mode (no sign-in, in-memory):** https://alphacisdev.github.io/onboarding-app/?mock=1
 
 A static web app (GitHub Pages, no build step) for running onboardings with shared, live progress.

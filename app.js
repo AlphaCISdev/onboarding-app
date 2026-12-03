@@ -1,11 +1,11 @@
-/* Alpha CIS Onboarding - static SPA for GitHub Pages (v2 UI: customers list, phase cards, Team/Grokbot tags).
+/* Alpha CIS Onboarding - static SPA for GitHub Pages (v3 UI: client board with stage tracker, client page with Next up, Client & agreement and stage cards).
  * Sign-in: Microsoft 365 via MSAL (auth code + PKCE). Shared state: SharePoint lists via Microsoft Graph (delegated).
  * No localStorage for app state (MSAL keeps its own token cache). ?mock=1 = in-memory store for testing, no SharePoint.
  * Contains no secrets. */
 'use strict';
 const CFG = window.ONB_CONFIG || {};
 const GRAPH = 'https://graph.microsoft.com/v1.0';
-const MOCK = new URLSearchParams(location.search).get('mock') === '1';
+const MOCK = new URLSearchParams(location.search).get('mock') === '1' || window.ONB_FORCE_MOCK === true;
 const STATUSES = ['todo', 'in_progress', 'needs_input', 'done', 'skipped'];
 const QSTATES = ['queued', 'running', 'completed', 'failed'];
 const TAGS = ['BOT', 'BOT+CLIENT', 'CLIENT', 'MANUAL'];
@@ -258,7 +258,7 @@ const Auth = {
 };
 
 // ---------- app state ----------
-const S = {store: null, catalog: null, who: 'unknown', instances: [], steps: [], events: [], cur: null, tog: new Map(), showArch: false, legacy: null, timer: null, busy: false};
+const S = {open: {}, draft: null, store: null, catalog: null, who: 'unknown', instances: [], steps: [], events: [], cur: null, tog: new Map(), showArch: false, legacy: null, timer: null, busy: false};
 
 function configured() {
   const bad = v => !v || /YOUR_/.test(v);
@@ -433,6 +433,138 @@ const bar = (p, big) => `<div class="bar ${big ? 'big' : ''} ${p === 100 ? 'comp
 const ownerPills = v => `<span class="pill ${TAG_CLS[v.tag] || 'owner-team'}">${TAG_LABEL[v.tag] || 'Team'}</span>${v.withClient && v.tag !== 'CLIENT' ? ' <span class="pill owner-client">+ client</span>' : ''}`;
 const queueable = steps => steps.filter(s => s.bot && ['ready', 'failed'].includes(s.state));
 
+
+// =====================================================================================================
+// v3 UI: tracker layout (board with stage tracker per client -> client page with "Next up", Customer &
+// agreement box and one card per stage). Everything above this line (SharePoint store, sign-in, policy,
+// step logic) is unchanged from v2, so Grokbot (bot/botctl.py) keeps working on the same lists and rows.
+// =====================================================================================================
+
+// ---------- stages: the 24 New Client catalog steps grouped into 8 stages ----------
+const NC_STAGES = [
+  {id: 'intake', title: 'Intake', blurb: 'Confirm the client details, then send the first three emails by hand.',
+    note: 'Team sends these emails from their own mailbox. Grokbot never drafts or sends client email.', ids: ['nc-1.1', 'nc-1.2', 'nc-4.access']},
+  {id: 'accounts', title: 'Accounts', blurb: 'QuickBooks customer, Atera customer, install link, and the IT Information Document filed in Atera.',
+    note: 'Grokbot checks for duplicates first and stops on a match. Passwords are only ever typed by a person.', ids: ['nc-2.1', 'nc-1.3', 'nc-1.4', 'nc-3.handoff', 'nc-3.6']},
+  {id: 'billing', title: 'Billing', blurb: 'First invoice saved as a draft for you to send, then the recurring invoice.',
+    note: 'Invoices are saved as drafts and never sent by Grokbot. Recurring invoicing is held until someone approves it.', ids: ['nc-2.invoice', 'nc-2.5']},
+  {id: 'rollout', title: 'Agent rollout', blurb: 'Send the install link, then Grokbot counts the machines that check in to Atera.', ids: ['nc-4.1', 'nc-4.2', 'nc-4.12']},
+  {id: 'cynet', title: 'Cynet security', blurb: 'Cynet site with the exact Atera name, Microsoft 365 integration, then the agent pushed through Atera.', ids: ['nc-3.1', 'nc-3.2', 'nc-3.3']},
+  {id: 'assess', title: 'Assessment', blurb: 'Inventory, network scan and Wi-Fi survey, then the Client Overview, recommendations and network map.', ids: ['nc-4.inventory', 'nc-4.network', 'nc-4.docs']},
+  {id: 'migration', title: 'Migration', blurb: 'Pick the equipment for each service. The email to the old provider fills in from the runbook.',
+    note: 'Mostly vendor and client actions. Each one can be marked N/A.', ids: ['nc-5.1', 'nc-5.2', 'nc-5.3', 'nc-5.voip']},
+  {id: 'reports', title: 'Reporting', blurb: 'Monthly Atera and Cynet reports to the primary contact.', ids: ['nc-6.reports']}
+];
+// Steps that only apply when a service is in the agreement ('provider' = there is an outgoing IT provider).
+const SVC_OF = {'nc-1.2': ['provider'], 'nc-3.1': ['cynet'], 'nc-3.2': ['cynet', 'm365'], 'nc-3.3': ['cynet'], 'nc-5.1': ['firewall'], 'nc-5.2': ['ubiquiti'], 'nc-5.3': ['m365'], 'nc-5.voip': ['voip']};
+const SERVICES = [['atera', 'Workstations & servers (Atera)'], ['cynet', 'Cynet security'], ['m365', 'Microsoft 365'], ['firewall', 'Firewall'], ['ubiquiti', 'Ubiquiti network / Wi-Fi'], ['voip', 'VoIP phones'], ['backup', 'Backup']];
+const AUTO_SKIP = "[auto] Not in this client's agreement", AUTO_BACK = '[auto] Back in the agreement';
+
+// ---------- runbook: what to ask the old provider for, by equipment ----------
+const RUNBOOK = {
+  'nc-5.1': {k: 'fw', what: 'Firewall', ask: 'firewall', label: 'Equipment', opts: {
+    'SonicWall': ['Transfer the device registration in MySonicWall to info@alphacis.com (Product Management > Transfer).', 'Send the admin username and password through a secure link, not plain email.', 'Export the current configuration (.exp) and send it to us.', 'Tell us the support and license expiry dates (Capture ATP, Gateway Security).', 'Remove your remote management access (GMS / NSM) once we confirm we have control.'],
+    'Fortinet FortiGate': ['Transfer the FortiCare registration to info@alphacis.com.', 'Send the admin credentials through a secure link.', 'Send a full configuration backup.', 'Unlink the device from your FortiCloud account.', 'Tell us the FortiGuard license expiry date.'],
+    'Cisco Meraki MX': ['Add info@alphacis.com as a full organization admin in the Meraki dashboard.', 'Tell us the license co-term expiry date.', 'Remove your own admin accounts once we confirm access.'],
+    'Other / unknown': ['Send the make, model and serial number of the firewall.', 'Send admin credentials through a secure link.', 'Send a configuration backup and any license details.']}},
+  'nc-5.2': {k: 'ubnt', what: 'Ubiquiti network', ask: 'Ubiquiti network', label: 'Equipment', opts: {
+    'UniFi Cloud Gateway / Dream Machine': ['Transfer site ownership in unifi.ui.com to info@alphacis.com (Settings > Admins > Transfer Ownership).', 'Send the local admin credentials through a secure link.', 'Send a recent backup (.unf) of the console.', 'Remove your admin accounts after the transfer.'],
+    'Self-hosted UniFi controller': ['Tell us where the controller runs (server name or cloud host).', 'Export a site backup (.unf) and send it to us.', 'Send controller and device SSH credentials through a secure link.'],
+    'UniFi Site Manager (cloud)': ['Invite info@alphacis.com as Super Admin on the site.', 'Transfer site ownership once we accept.', 'Remove your admin accounts after the transfer.']}},
+  'nc-5.3': {k: 'sher', what: 'Microsoft 365 licenses', ask: 'Microsoft 365 licensing', label: 'Where the licenses come from now', opts: {
+    'Through another Microsoft partner (CSP)': ['Send the list of subscriptions, license counts and renewal dates.', 'Do not renew the subscriptions at the end of their term; we will move them to our Sherweb account.', 'Remove your partner relationship (GDAP/DAP) from the tenant after the move.'],
+    'Bought directly from Microsoft': ['No action is needed from you. We will buy matching licenses through Sherweb and cancel the direct ones at renewal.'],
+    'Through GoDaddy': ['Send the GoDaddy account owner contact.', 'We will schedule the GoDaddy defederation with the client, since GoDaddy controls the tenant.']}},
+  'nc-5.voip': {k: 'voip', what: 'VoIP phones', ask: 'phone service', label: 'Current phone provider', opts: {
+    'RingCentral': ['Send the account number and the porting PIN.', 'Send a recent bill showing the service address.', 'Send the list of phone numbers, extensions and the call flow (IVR) setup.'],
+    '8x8': ['Send the account number and a recent bill.', 'Send the list of numbers and the auto attendant setup.', 'Sign the Letter of Authorization we will send.'],
+    'Vonage': ['Send the account number, account PIN and a recent bill.', 'Send the list of numbers and the call flow setup.'],
+    'Other hosted VoIP': ['Send the provider name, account number and porting PIN.', 'Send a recent bill and the list of numbers.', 'Send the call flow (IVR) setup.']}}
+};
+
+// ---------- client profile: kept as a "Customer details" note on the onboarding (Grokbot reads instance notes) ----------
+const PROFILE_HEAD = 'Customer details';
+const PKEYS = [['contact', 'Primary contact'], ['email', 'Primary contact email'], ['phone', 'Main phone'], ['address', 'Site address'], ['type', 'Contract'],
+  ['users', 'Users supported'], ['machines', 'Machines supported'], ['fee', 'Monthly fee'], ['onb', 'Onboarding fee'], ['start', 'Start date'], ['term', 'Term'],
+  ['prov', 'Outgoing IT provider'], ['provContact', 'Provider contact'], ['provEmail', 'Provider email'], ['services', 'Services'],
+  ['eq_fw', 'Firewall equipment'], ['eq_ubnt', 'Ubiquiti setup'], ['eq_sher', 'Microsoft licenses bought'], ['eq_voip', 'Phone provider']];
+const TYPES = ['Monitoring Only', 'Unlimited', 'Security + Unlimited'];
+const first = n => String(n || '').replace(/^Dr\.?\s+/, '').split(' ')[0];
+const money = n => '$' + Number(n || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
+const svcList = p => String(p.services || '').split(/\s*;\s*/).map(l => (SERVICES.find(s => s[1] === l || s[0] === l) || [])[0]).filter(Boolean);
+function profileOf(I) {
+  const p = {confirmed: false, type: 'Unlimited', services: 'Workstations & servers (Atera); Cynet security; Microsoft 365'};
+  for (const n of parseNotes(I.notes)) {
+    const lines = n.text.split('\n');
+    if (lines[0].startsWith('New customer request')) {
+      for (const l of lines) { const m = l.match(/^Contact:\s*(.*?)\s*(?:<([^>]+)>)?$/); if (m) { if (m[1] && !p.contact) p.contact = m[1]; if (m[2] && !p.email) p.email = m[2]; } }
+    }
+    if (lines[0].startsWith(PROFILE_HEAD)) {
+      Object.assign(p, {confirmed: true, by: n.who, at: n.ts});
+      for (const k of PKEYS) delete p[k[0]];
+      for (const l of lines.slice(1)) { const m = l.match(/^([^:]+):\s*(.*)$/); const k = m && PKEYS.find(x => x[1] === m[1].trim()); if (k) p[k[0]] = m[2].trim().replace(/^\$/, '').replace(/,/g, k[0] === 'fee' || k[0] === 'onb' ? '' : ','); }
+      if (!p.services) p.services = '';
+    }
+  }
+  return p;
+}
+function profileText(p) {
+  const v = Object.assign({}, p);
+  return [`${PROFILE_HEAD} (from the contract; the latest block replaces earlier ones)`]
+    .concat(PKEYS.filter(([k]) => String(v[k] ?? '').trim()).map(([k, l]) => `${l}: ${oneLine(v[k])}`)).join('\n');
+}
+const rank = p => p.type === 'Monitoring Only' ? 'NONE' : Number(p.fee) > 1000 ? 'GOLD' : 'SILVER';
+function bill(p) {
+  if (!p.start || !p.fee) return null; const d = new Date(p.start + 'T00:00:00'); if (isNaN(d)) return null;
+  const dim = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate(), day = d.getDate(), days = dim - day + 1, fee = Number(p.fee);
+  const pr = day === 1 ? fee : Math.round(fee * days / dim * 100) / 100;
+  const r = day < 20 ? new Date(d.getFullYear(), d.getMonth(), 20) : new Date(d.getFullYear(), d.getMonth() + 1, 20), end = new Date(d.getFullYear(), d.getMonth(), dim);
+  const f = x => x.toLocaleDateString([], {month: 'short', day: 'numeric', year: 'numeric'});
+  return {days, dim, pr, total: pr + Number(p.onb || 0), from: f(d), to: f(end), rec: f(r)};
+}
+const inScope = (p, id) => (SVC_OF[id] || []).every(s => s === 'provider' ? !!String(p.prov || '').trim() : svcList(p).includes(s));
+
+// ---------- per-client view model ----------
+function stagesOf(I, steps) {
+  let out;
+  if (I.track === 'new-client') {
+    const used = new Set();
+    out = NC_STAGES.map(st => { const ss = st.ids.map(id => steps.find(s => s.id === id)).filter(Boolean); ss.forEach(s => used.add(s.id)); return Object.assign({}, st, {steps: ss}); });
+    const rest = steps.filter(s => !used.has(s.id));
+    if (rest.length) out.push({id: 'other', title: 'Other steps', blurb: 'Custom steps and steps from the older 39-step checklist.', steps: rest});
+  } else {
+    const T = S.catalog.tracks[I.track]; out = [];
+    steps.forEach(s => { let x = out.find(z => z.title === s.section); if (!x) out.push(x = {id: 'sec-' + slug(s.section || 'steps'), title: s.section || 'Steps', blurb: '', note: T && T.section_notes && T.section_notes[s.section], steps: []}); x.steps.push(s); });
+  }
+  return out.filter(s => s.steps.length).map((s, i) => Object.assign(s, {n: i + 1}));
+}
+const FINS = st => st === 'done' || st === 'na';
+function stageState(st) {
+  const v = st.steps.map(s => s.state);
+  if (v.every(x => x === 'na')) return 'skip';
+  if (v.every(FINS)) return 'done';
+  if (v.some(x => x === 'failed' || x === 'needs')) return 'failed';
+  if (v.some(x => ['ready', 'working', 'queued', 'done'].includes(x))) return 'active';
+  return 'locked';
+}
+function model(I) {
+  const steps = buildSteps(I), stages = stagesOf(I, steps), P = progress(steps), prof = profileOf(I);
+  const needDetails = I.track === 'new-client' && !prof.confirmed;
+  let status = custStatus(P, steps);
+  if (steps.some(s => s.state === 'queued' || s.state === 'working') && status === 'In progress') status = 'With Grokbot';
+  if (needDetails && status !== 'Needs attention') status = steps.length ? 'Waiting on details' : 'Not started';
+  const order = stages.flatMap(s => s.steps);
+  const next = order.find(s => s.state === 'failed' || s.state === 'needs') || order.find(s => s.state === 'ready') || order.find(s => s.state === 'working' || s.state === 'queued');
+  const cur = next ? stages.find(s => s.steps.includes(next)) : stages.find(s => !['done', 'skip'].includes(stageState(s)));
+  return {I, steps, stages, P, prof, needDetails, status, next, cur};
+}
+const STATUS_CLS = {'Complete': 'p-ok', 'Needs attention': 'p-bad', 'In progress': 'p-blue', 'With Grokbot': 'p-bot', 'Waiting on details': 'p-warn', 'Not started': ''};
+const STEP_CLS = {done: 'done', na: 'na', failed: 'failed', needs: 'failed', working: 'queued', queued: 'queued', blocked: 'blocked', ready: 'ready'};
+const owner = v => v.bot ? `<span class="pill p-bot">Grokbot${v.withClient ? ' + client' : ''}</span>` : `<span class="pill">${v.tag === 'CLIENT' ? 'Client' : 'Team'}</span>`;
+const stepTitle = (I, id) => ((catStep(I.track, id) || legStep(I.track, id) || {}).title || id).split(' (')[0];
+const firstUrl = t => (String(t || '').match(/https?:\/\/[^\s<>"')\]]+/) || [])[0] || '';
+const installLink = M => { const s = M.steps.find(x => x.id === 'nc-1.4'); return s ? firstUrl(s.botResult) || firstUrl(s.notes) : ''; };
+
 // ---------- data refresh ----------
 function routeId() { const h = decodeURIComponent(location.hash.slice(1)); return (h && h !== '/') ? h : null; }
 async function refresh(force) {
@@ -443,7 +575,7 @@ async function refresh(force) {
     S.instances = d.instances; S.steps = d.steps; S.events = d.events;
     if (S.cur && !S.instances.some(i => i.id === S.cur)) S.cur = null;
     render();
-    setSync((MOCK ? 'in-memory · ' : 'synced ') + new Date().toLocaleTimeString([], {hour: 'numeric', minute: '2-digit', second: '2-digit'}));
+    setSync((MOCK ? 'test mode · ' : 'synced ') + new Date().toLocaleTimeString([], {hour: 'numeric', minute: '2-digit', second: '2-digit'}));
   } catch (e) {
     console.error(e); setSync('offline – retrying');
     if (e.status === 403) banner('SharePoint said "access denied". Ask an admin to grant you access to the onboarding site.', true);
@@ -451,135 +583,198 @@ async function refresh(force) {
 }
 function render() {
   const a = document.activeElement;
-  if (a && a.tagName === 'TEXTAREA' && a.dataset.dirty) return;   // don't clobber typing
-  if (S.cur) renderCustomer(); else renderHome();
+  if (a && a.dataset && a.dataset.dirty) return;                          // someone is typing a note
+  if (a && a.closest && a.closest('#setupf')) return;                     // someone is editing the client details
+  const y = scrollY;
+  $('#view').innerHTML = S.cur && curInst() ? pageHtml(model(curInst())) : boardHtml();
+  scrollTo(0, y);
 }
 
-// ---------- customers list ----------
-function renderHome() {
-  const L = S.instances.filter(i => S.showArch || !i.archived).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
-  const info = L.map(i => { const st = buildSteps(i), P = progress(st); return {i, st, P, status: custStatus(P, st), next: nextStep(st)}; });
-  const counts = info.reduce((m, x) => ((m[x.status] = (m[x.status] || 0) + 1), m), {});
-  const queued = info.reduce((n, x) => n + x.st.filter(s => s.state === 'queued').length, 0);
-  $('#view').innerHTML = `<div class="row spread"><div><h1>Customers</h1>
-    <div class="muted small">${info.length} onboarding${info.length === 1 ? '' : 's'} · ${queued} step${queued === 1 ? '' : 's'} queued for Grokbot${Object.entries(counts).map(([k, v]) => ` · ${v} ${k.toLowerCase()}`).join('')} · <a href="#/" data-archtoggle>${S.showArch ? 'hide archived' : 'show archived'}</a></div></div>
-    <div class="row"><button class="primary" id="newcustbtn">+ New customer</button><button id="newbtn">Add existing customer</button></div></div>
-    <div class="card" style="margin-top:16px;padding:6px 10px">${info.length ? `<table><thead><tr><th>Customer</th><th>Status</th><th style="width:30%">Progress</th><th class="hide-sm">Next step</th></tr></thead><tbody>${info.map(({i, st, P, status, next}) => {
-      const T = S.catalog.tracks[i.track];
-      return `<tr class="click" data-open="${esc(i.id)}"><td><strong>${esc(i.name)}</strong>${i.archived ? ' <span class="meta">(archived)</span>' : ''}<div class="muted small">${esc(T ? T.title : i.track)}</div><div style="margin-top:2px">${ateraBadge(i)}</div></td>
-        <td><span class="pill ${STATUS_PILL[status] || ''}">${status}</span></td>
-        <td><div class="row">${bar(P.percent)}<span class="small muted">${P.percent}%</span></div></td>
-        <td class="hide-sm small">${next ? `${ownerPills(next)} ${esc(next.title)}` : (st.length ? '-' : '<span class="muted">Onboarding not started</span>')}</td></tr>`;
-    }).join('')}</tbody></table>` : '<div class="empty muted">No customers yet. Click “New customer” to start.</div>'}</div>
-    <p class="note legend">Owner tags: <span class="pill owner-team">Team</span> a person does it (all client emails are sent by hand) · <span class="pill owner-bot">Grokbot</span> the bot does it, (held steps wait for the approval tick) · <span class="pill owner-client">+ client</span> the client has to act too.</p>`;
-  wire();
+// ---------- board ----------
+function trackerHtml(M, big) {
+  const cols = `style="grid-template-columns:repeat(${M.stages.length || 1},minmax(0,1fr))"`;
+  return `<div class="track${big ? ' big' : ''}" ${cols}>${M.stages.map(s => {
+    const v = stageState(s), c = v === 'locked' ? '' : v;
+    return big ? `<a href="#" data-jump="st-${s.id}" class="${c}"><span></span><b>${s.n}. ${esc(s.title)}</b></a>` : `<i class="${c}" title="${s.n}. ${esc(s.title)}">${s.n}</i>`;
+  }).join('') || '<i title="No steps yet">–</i>'}</div>`;
+}
+function boardHtml() {
+  const L = S.instances.filter(i => S.showArch || !i.archived).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).map(model);
+  const n = st => L.filter(M => M.status === st).length, queued = L.reduce((k, M) => k + M.steps.filter(s => s.state === 'queued' || s.state === 'working').length, 0);
+  return `<div class="topline"><div><h1>Client onboarding</h1><div class="stats">
+      <div><b>${L.filter(M => M.P.percent < 100 || !M.steps.length).length}</b><span>in progress</span></div>
+      <div><b>${n('Complete')}</b><span>complete</span></div>
+      <div><b>${queued}</b><span>steps with Grokbot</span></div>
+      <div><b>${n('Needs attention')}</b><span>need attention</span></div></div></div>
+    <div class="acts"><button class="pri" data-act="newcust">+ New client</button><button data-act="other">Other onboarding</button></div></div>
+  ${L.length ? `<div class="scroll"><table><thead><tr><th>Client</th><th>Status</th><th style="width:32%">Stages</th><th class="r">Done</th><th class="hide-sm">Next</th></tr></thead><tbody>
+    ${L.map(M => { const T = S.catalog.tracks[M.I.track];
+      return `<tr class="row" data-open="${esc(M.I.id)}" tabindex="0"><td><div class="name">${esc(M.I.name)}${M.I.archived ? ' <span class="mute sm">(archived)</span>' : ''}</div>
+        <div class="sm mute">${M.I.track === 'new-client' ? `MSP [${esc(M.prof.type)}] · ${rank(M.prof)}${M.prof.start ? ' · starts ' + esc(M.prof.start) : ''}` : esc(T ? T.title : M.I.track)}</div>${ateraBadge(M.I) ? `<div style="margin-top:3px">${ateraBadge(M.I)}</div>` : ''}</td>
+        <td><span class="pill ${STATUS_CLS[M.status] || ''}">${esc(M.status)}</span></td><td>${trackerHtml(M)}</td><td class="pct">${M.P.percent}%</td>
+        <td class="hide-sm sm">${M.needDetails ? 'Fill in the client details' : M.next ? esc(M.next.title) : M.steps.length ? '-' : 'Onboarding not started'}</td></tr>`; }).join('')}
+  </tbody></table></div>` : `<div class="card pad"><h2>No clients yet</h2><p class="mute">Click <b>+ New client</b>. Grokbot creates the Atera customer, and this page lays out every step from the welcome email to the monthly reports.</p></div>`}
+  <p class="note"><a href="#/" data-act="arch">${S.showArch ? 'Hide archived clients' : 'Show archived clients'}</a> · Everyone signed in sees the same list. It refreshes by itself every ${Math.max(30, Math.min(60, CFG.refreshSeconds || 45))} seconds.</p>`;
 }
 
-// ---------- Atera request panel ----------
-function ateraPanel(I, steps) {
-  const a = ateraState(I); let h = '';
-  if (a && a.k === 'pending') h += `<div class="card"><h2>Atera customer: pending</h2><p class="note">Grokbot creates this customer in Atera automatically within about 30 minutes (each runner cycle). It checks for an existing customer with the same name or domain first, and creates nothing if it finds one. No address, ZIP or phone is ever entered. This page updates by itself.</p></div>`;
-  if (a && a.k === 'review') h += `<div class="card"><h2>Duplicate: needs review</h2><p class="note">An Atera customer with the same name or domain already exists, so nothing was created or changed. The matching customers are listed in the notes below. If one of them is this customer, link it; otherwise archive this request.</p>
-    <form id="linkf" class="flex"><input name="aid" inputmode="numeric" pattern="[0-9]+" placeholder="Existing Atera customer ID" required style="width:240px"><button class="primary">Use this Atera customer</button><button type="button" data-arch="1">Cancel request (archive)</button></form></div>`;
-  if (a && a.k === 'error') h += `<div class="card"><h2>Atera error</h2><p class="note">Grokbot could not finish creating the Atera customer (see the notes for the reason). Nothing was deleted.</p><button data-retry="1">Try again</button></div>`;
-  if (!steps.length && I.track === 'new-client') h += `<div class="card"><h2>Start onboarding?</h2><p class="note">No onboarding steps yet. Starting adds the 24-step New Client onboarding to this customer. Nothing is queued for Grokbot and no email is sent: Team sends the first three emails by hand.</p><button class="primary" data-start="1">Start the 24-step onboarding</button></div>`;
+// ---------- client page ----------
+function nextHtml(M) {
+  if (M.steps.length && M.P.applicable && M.P.done === M.P.applicable) return '<div class="next ok"><b>All steps done. Onboarding complete.</b></div>';
+  if (M.needDetails) return `<div class="next"><span><b>Next up</b><br>Fill in the client details from the signed contract and click Confirm details. The emails, invoice amounts and Grokbot's instructions fill in from them.</span><a href="#" class="btn small" data-jump="setup">Go to details</a></div>`;
+  const s = M.next; if (!s) return '';
+  const st = M.stages.find(x => x.steps.includes(s));
+  const bad = s.state === 'failed' || s.state === 'needs';
+  const what = s.state === 'failed' ? 'Grokbot could not finish: ' : s.state === 'needs' ? 'Needs input: ' : s.state === 'queued' ? 'Waiting for Grokbot to pick up: ' : s.state === 'working' ? 'Grokbot is working on: ' : s.bot ? 'Ready for Grokbot: ' : '';
+  const run = s.bot && ['ready', 'failed', 'needs'].includes(s.state) && !s.gate ? `<button class="btn small" data-q="one" data-step="${esc(s.id)}">Run Grokbot</button>` : '';
+  return `<div class="next${bad ? ' bad' : ''}"><span><b>Next up · ${st ? `${st.n}. ${esc(st.title)}` : ''}</b><br>${esc(what + s.title)}</span><span class="acts">${run}<a href="#" class="btn small" data-jump="t-${esc(s.id)}">Go to it</a></span></div>`;
+}
+function ateraHtml(M) {
+  const I = M.I, a = ateraState(I); let h = '';
+  if (a && a.k === 'pending') h += `<div class="card pad panel"><b>Atera customer: on its way.</b> Grokbot creates it within about 30 minutes, after checking for an existing customer with the same name or domain. This page updates by itself.</div>`;
+  if (a && a.k === 'review') h += `<div class="card pad panel bad"><b>Possible duplicate in Atera.</b> Nothing was created or changed. The matches are in the onboarding notes below. If one of them is this client, enter its Atera ID; otherwise archive this client.
+    <form id="linkf" class="acts" style="margin-top:8px"><input id="aid" name="aid" inputmode="numeric" pattern="[0-9]+" placeholder="Existing Atera customer ID" required style="max-width:240px"><button class="pri">Use this Atera customer</button><button type="button" data-arch="1">Archive</button></form></div>`;
+  if (a && a.k === 'error') h += `<div class="card pad panel bad"><b>Grokbot could not create the Atera customer.</b> The reason is in the onboarding notes below. Nothing was deleted. <button class="small" data-retry="1">Try again</button></div>`;
+  if (!M.steps.length) h += `<div class="card pad panel"><b>Onboarding not started.</b> Starting adds the ${I.track === 'new-client' ? '24' : ''} steps to this client. Nothing is sent and nothing is queued for Grokbot. <button class="pri small" data-start="1">Start onboarding</button></div>`;
   return h;
 }
-
-// ---------- customer page ----------
-function renderCustomer() {
-  const I = curInst();
-  if (!I) { $('#view').innerHTML = '<div class="card">Customer not found. <a href="#/">Back to all customers</a></div>'; return; }
-  const steps = buildSteps(I), P = progress(steps), T = S.catalog.tracks[I.track], status = custStatus(P, steps), nq = queueable(steps).length;
-  const secs = []; steps.forEach(s => { let x = secs.find(z => z.name === s.section); if (!x) secs.push(x = {name: s.section, steps: []}); x.steps.push(s); });
-  const chips = STATUSES.filter(x => P.c[x]).map(x => `<span class="pill ${x === 'done' ? 'ok' : x === 'needs_input' ? 'warn' : x === 'in_progress' ? 'info' : ''}">${STATUS_LABEL[x]}: ${P.c[x]}</span>`).join('')
-    + QSTATES.filter(x => P.q[x] && x !== 'completed').map(x => `<span class="pill ${x === 'failed' ? 'bad' : 'queued'}">Grokbot ${x}: ${P.q[x]}</span>`).join('');
-  let h = `<div class="card"><div class="row spread"><div><a href="#/" class="small">← All customers</a><h1>${esc(I.name)}</h1>
-    <div class="muted small">${esc(T ? T.title : I.track)} · created by ${esc(I.createdBy || '')} ${fmt(I.createdAt)} · last change ${esc(I.updatedBy || '')} ${fmt(I.updatedAt)}</div></div>
-    <div class="row">${ateraBadge(I)}<span class="pill ${STATUS_PILL[status] || ''}">${status}</span>
-    <button class="bot" data-q="all" ${nq ? '' : 'disabled'}>Queue all ready Grokbot steps (${nq})</button>
-    <button data-arch="1">${I.archived ? 'Unarchive' : 'Archive'}</button></div></div>
-    <div class="row" style="margin-top:14px">${bar(P.percent, true)}<strong>${P.percent}%</strong><span class="muted small">${P.done} of ${P.applicable} steps${P.na ? ` (${P.na} N/A)` : ''}</span></div>
-    <div class="chips">${chips}</div>
-    ${T && T.desc ? `<p class="note" style="margin-bottom:0">${esc(T.desc)}</p>` : ''}
-    <details style="margin-top:8px"><summary class="note">Onboarding notes</summary>${notesHtml(I.notes || '', 'data-inst="notes"')}</details></div>`;
-  h += ateraPanel(I, steps);
-  for (const sec of secs) {
-    const sp = progress(sec.steps), q = queueable(sec.steps).length, note = T && T.section_notes && T.section_notes[sec.name];
-    h += `<div class="card sec"><div class="row spread"><h2 style="margin:0">${esc(sec.name)} <span class="muted small">${sp.done}/${sp.applicable}</span></h2>
-      ${sec.steps.some(s => s.bot) ? `<button class="bot small" data-q="sec" data-sec="${esc(sec.name)}" ${q ? '' : 'disabled'}>Queue section for Grokbot (${q})</button>` : ''}</div>
-      <div style="margin-top:8px">${bar(sp.percent)}</div>${note ? `<p class="note phase-note">${esc(note)}</p>` : ''}`;
-    let g = null;
-    for (const s of sec.steps) { if (s.group !== g) { g = s.group; if (g) h += `<div class="grp">${esc(g)}</div>`; } h += stepHtml(I, s); }
-    h += '</div>';
+function setupHtml(M) {
+  const I = M.I, p = S.draft && S.draft.id === I.id ? S.draft.p : M.prof, open = S.open.setup ?? M.needDetails, svc = svcList(p);
+  const fld = (k, label, type = 'text', cls = '', ph = '') => `<label class="${cls}" for="f-${k}">${label}<input id="f-${k}" data-f="${k}" type="${type}" value="${esc(p[k] || '')}"${ph ? ` placeholder="${ph}"` : ''}></label>`;
+  const b = bill(p);
+  return `<details class="card plain" id="setup" data-key="setup"${open ? ' open' : ''}><summary><span class="caret">▸</span>Client & agreement ${M.prof.confirmed ? `<span class="pill p-ok">Confirmed</span> <span class="sm mute">${esc(M.prof.by || '')} ${fmt(M.prof.at)}</span>` : '<span class="pill p-warn">Fill in and confirm</span>'}</summary>
+  <form id="setupf" class="setup" novalidate><div class="fields">
+    <div class="span2 sm mute">Client name: <b>${esc(I.name)}</b> (this exact name is used in Atera and Cynet)</div>
+    ${fld('contact', 'Primary contact (gets the reports)')}${fld('email', 'Primary contact email', 'email')}
+    ${fld('phone', 'Main phone', 'tel')}<label for="f-type">Contract type<select id="f-type" data-f="type">${TYPES.map(t => `<option${p.type === t ? ' selected' : ''}>${t}</option>`).join('')}</select></label>
+    ${fld('address', 'Site address', 'text', 'span2')}
+    ${fld('users', 'Users supported', 'number')}${fld('machines', 'Machines supported', 'number')}
+    ${fld('fee', 'Monthly fee ($)', 'number')}${fld('onb', 'Onboarding fee ($)', 'number')}
+    ${fld('start', 'Start date', 'date')}${fld('term', 'Term', 'text', '', '24 months')}
+    ${fld('prov', 'Outgoing IT provider', 'text', '', 'Leave blank if none')}${fld('provContact', 'Provider contact name')}
+    ${fld('provEmail', 'Provider email', 'email', 'span2')}
+    <div class="span2"><label>What we support</label><div class="svc">${SERVICES.map(([k, l]) => `<label for="svc-${k}"><input id="svc-${k}" type="checkbox" data-svc="${k}"${svc.includes(k) ? ' checked' : ''}>${l}</label>`).join('')}</div></div>
+    <div class="span2 bar2"><span class="sm mute">Atera rank <b>${rank(p)}</b> · contract <b>MSP [${esc(p.type)}]</b>${b ? ` · first invoice <b>${money(b.total)}</b>` : ''}</span>
+      <span class="acts">${S.draft && S.draft.id === I.id ? '<button type="button" data-act="discard">Discard changes</button>' : ''}<button class="pri" type="submit">${M.prof.confirmed ? 'Save changes' : 'Confirm details'}</button></span></div>
+    <p id="setup-err" class="sm span2 err" role="alert"></p>
+    <p class="sm mute span2" style="margin:0">Saved on the onboarding in SharePoint, where Grokbot reads it. Steps for services that are not ticked are marked N/A automatically. Keep the contract and handoff files in SharePoint: Customers / ${esc(I.name)} /</p>
+  </div></form></details>`;
+}
+function ctxHtml(M, v) {
+  const p = M.prof, b = bill(p), I = M.I;
+  switch (v.id) {
+    case 'nc-2.1': return `<div class="kv"><div><span>Display name</span>${esc(I.name)}</div><div><span>Billing contact</span>${esc(p.contact || '-')}<br>${esc(p.email || '')}</div><div><span>Terms</span>Net 10</div></div>`;
+    case 'nc-1.3': return `<div class="kv"><div><span>Rank</span>${rank(p)} <span class="sm mute">(GOLD over $1,000/mo)</span></div><div><span>Contract</span>MSP [${esc(p.type)}]</div><div><span>SLA / threshold</span>Default / Default</div><div><span>Atera</span>${ateraBadge(I) || '-'}</div></div>`;
+    case 'nc-2.invoice': return b ? `<table class="mini"><thead><tr><th>Line</th><th class="r">Amount</th></tr></thead><tbody>
+      <tr><td>Managed IT Services, ${esc(b.from)} – ${esc(b.to)} (${b.days} of ${b.dim} days)</td><td class="r">${money(b.pr)}</td></tr><tr><td>Onboarding</td><td class="r">${money(p.onb)}</td></tr>
+      <tr><td><b>Total</b> · Net 10 · saved as a draft, you send it</td><td class="r"><b>${money(b.total)}</b></td></tr></tbody></table>` : '<div class="mute">Add the start date and fees in Client & agreement to see the invoice.</div>';
+    case 'nc-2.5': return b ? `<div class="kv"><div><span>Amount</span><b>${money(p.fee)}</b> per month</div><div><span>Schedule</span>Monthly on the 20th</div><div><span>First run</span>${esc(b.rec)}</div><div><span>Terms</span>Net 10, emailed automatically</div></div>` : '';
+    case 'nc-4.1': { const l = installLink(M); return l ? `<div class="link"><b>Install link</b><code>${esc(l)}</code><button class="small" data-copy="${esc(l)}">Copy</button></div>` : ''; }
+    case 'nc-4.2': return p.machines ? `<div class="kv"><div><span>Expected machines</span>${esc(p.machines)}</div><div><span>Users</span>${esc(p.users || '-')}</div></div>` : '<div class="mute">Add the number of machines in Client & agreement so Grokbot can compare the count.</div>';
+    case 'nc-6.reports': return `<div class="kv"><div><span>Atera</span>System at a Glance, Customer Health, Agent Health</div><div><span>Cynet</span>${svcList(p).includes('cynet') ? 'Monthly security summary' : 'Not in scope'}</div><div><span>Schedule</span>1st of every month</div><div><span>Sent to</span>${esc(p.contact || '-')}<br>${esc(p.email || 'no email on file')}</div></div>`;
   }
-  h += `<div class="card"><b>Add a step</b> <span class="note">(custom steps work in any onboarding)</span>
-    <form id="addf" class="flex" style="margin-top:6px">
-    <input name="title" placeholder="Step title / instruction" required maxlength="250" style="flex:2;min-width:220px">
-    <input name="section" placeholder="Section" value="Custom" maxlength="120" style="width:140px">
-    <select name="tag">${TAGS.map(t => `<option value="${t}">${TAG_OPT[t]}</option>`).join('')}</select>
-    <textarea name="guide" placeholder="Click-by-click guide, one step per line (optional)" style="flex-basis:100%"></textarea>
-    <button class="primary">Add step</button></form></div>
-    <div class="card"><h2>Activity</h2><div id="log" class="log">${S.events.slice().sort((a, b) => String(b.ts).localeCompare(String(a.ts))).slice(0, 40)
-      .map(e => `<div><b>${esc(e.who)}</b> ${esc(e.stepId || '')} ${esc(e.what)}<br><span class="meta">${fmt(e.ts)}</span></div>`).join('') || '<p class="note">No activity yet.</p>'}</div></div>`;
-  $('#view').innerHTML = h; wire();
+  return '';
 }
-function emailParts(I, v) {
-  const rep = t => String(t || '').replace(/\[(CLIENT|EMPLOYEE) NAME\]/g, I.name);
-  return {subject: rep(v.email.subject), body: rep(v.email.body), note: v.email.note || ''};
-}
-function stepHtml(I, v) {
-  const k = v.id, [pc, pt] = STATE_PILL[v.state], closed = v.state === 'done' || v.state === 'na';
-  const open = S.tog.has(k) ? S.tog.get(k) : !!v.defOpen;
-  const L = (t, a) => a && a.length ? `<h4>${t}</h4><ol>${a.map(x => `<li>${esc(x)}</li>`).join('')}</ol>` : '';
-  let email = '';
+function mailOf(M, v) {
+  const I = M.I, p = M.prof;
+  const fill = t => String(t || '').replace(/\[(CLIENT|EMPLOYEE) NAME\]/g, I.name).split('[CLIENT CONTACT]').join(first(p.contact) || '[CLIENT CONTACT]')
+    .split('[PROVIDER CONTACT]').join(first(p.provContact) || p.prov || '[PROVIDER CONTACT]').split('[YOUR NAME]').join(S.who && S.who !== 'unknown' ? S.who : '[YOUR NAME]')
+    .split('[INSTALL LINK]').join(installLink(M) || '[INSTALL LINK]');
   if (v.email) {
-    const e = emailParts(I, v);
-    email = `<h4>Draft text (you send it; the app and Grokbot never send)</h4><div class="emailbox">
-      ${e.note ? `<div class="small warn-line">${esc(e.note)}</div>` : ''}
-      <div class="small"><b>Subject:</b> ${esc(e.subject)}</div>
-      <textarea readonly rows="14">${esc(e.body)}</textarea>
-      <div class="actions"><button data-copy="${esc(k)}">Copy text</button><button class="primary" data-mail="${esc(k)}">Open in mail app</button></div></div>`;
+    const to = v.id === 'nc-1.2' ? p.provEmail : p.email;
+    let body = fill(v.email.body); if (p.contact) body = body.replace(/^Hello Team!/, `Hello ${first(p.contact)} and team!`);
+    return {to, subject: fill(v.email.subject), body, note: v.email.note || ''};
   }
-  const gate = v.gate ? (closed
-    ? (v.approved ? `<div class="meta" style="margin-top:4px">Approved by ${esc(v.approvedBy || '')}</div>` : '')
-    : `<div class="gate"><label><input type="checkbox" data-appr="${esc(k)}" ${v.approved ? 'checked' : ''}><span><b>${v.hold ? 'Held.' : 'Approval needed.'}</b> ${esc(v.gateLabel)}</span></label>
-      <div class="small ${v.approved ? 'gate-ok' : 'muted'}">${v.approved ? `Ticked by ${esc(v.approvedBy || '')}. Grokbot can do this now.` : 'Grokbot prepares the change and stops (needs input) until this is ticked.'}</div></div>`)
-    : (v.autoOk && !closed ? `<div class="meta auto-ok" style="margin-top:4px">No approval needed (${esc(v.autoWhy)} requester). Duplicate checks still stop the change.</div>` : '');
-  const staleQ = v.manual && v.botQueue === 'queued' ? `<div class="small warn-line" style="color:var(--warn)">An old queue request is still on this step. Grokbot skips it (this one is manual). Click Unqueue.</div>` : '';
-  return `<div class="step ${v.manual ? 'manual' : 'bot'} ${v.state === 'blocked' ? 'blocked' : ''}" data-step="${esc(k)}">
-    <div class="step-head">
-      ${v.manual ? `<input type="checkbox" data-chk="${esc(k)}" ${v.status === 'done' ? 'checked' : ''} title="Mark done">` : ''}
-      ${ownerPills(v)}
-      <span class="step-title ${v.status === 'done' ? 'done' : v.status === 'skipped' ? 'skipped' : ''}" data-tog="${esc(k)}">${esc(v.title)} <span class="meta">${esc(k)}</span></span>
-      <span class="pill ${pc}">${pt}</span>
-      ${v.bot ? `<button class="bot small" data-q="one" data-step="${esc(k)}" ${['ready', 'failed', 'needs'].includes(v.state) ? '' : 'disabled'}>Queue for Grokbot</button>` : ''}
-      ${v.botQueue === 'queued' ? `<button class="small" data-unq="${esc(k)}">Unqueue</button>` : ''}</div>
-    ${v.state === 'blocked' ? `<div class="meta waiting">Waiting on: ${v.waiting.map(w => esc((catStep(I.track, w) || legStep(I.track, w) || {title: w}).title)).join(', ')}</div>` : ''}
-    ${staleQ}${gate}
-    <div class="meta" style="margin-top:4px">${v.updatedBy ? `Last change: ${esc(v.updatedBy)} · ${fmt(v.updatedAt)}` : 'No changes yet'}${v.statusBy ? ` · status by ${esc(v.statusBy)} ${fmt(v.statusAt)}` : ''}</div>
-    <details class="sd" data-k="${esc(k)}" data-def="${v.defOpen ? 1 : 0}" ${open ? 'open' : ''}><summary>Instructions and update</summary><div class="det">
-      ${L(v.manual ? 'What to do' : 'Click-by-click guide (if a person has to do it)', v.guide)}
-      ${email}
-      ${v.bot ? L('What Grokbot does' + (v.auto && AUTO_TXT[v.auto] ? ` (${AUTO_TXT[v.auto]})` : ''), v.method) : ''}
-      ${v.inputs && v.inputs.length ? `<h4>Inputs</h4><div>${v.inputs.map(esc).join(' · ')}</div>` : ''}
-      ${v.done ? `<h4>Done when</h4><div>${esc(v.done)}</div>` : ''}
-      ${v.human ? `<h4>${v.manual ? 'Who does what' : 'Human / client input'}</h4><div>${esc(v.human)}</div>` : ''}
-      ${v.merged_from && v.merged_from.length ? `<div class="meta" style="margin-top:8px">Replaces the old steps ${v.merged_from.map(esc).join(', ')}.</div>` : ''}
-      ${v.template_note ? `<details><summary class="note">Original template note</summary><pre class="res">${esc(v.template_note)}</pre></details>` : ''}
-      <h4>Status</h4><select class="stsel" data-stat="${esc(k)}">${STATUSES.map(x => `<option value="${x}" ${x === v.status ? 'selected' : ''}>${STATUS_LABEL[x]}</option>`).join('')}</select>
-      ${v.bot || v.botResult ? `<h4>Grokbot result</h4><pre class="res">${esc(v.botResult || '—')}</pre>` : ''}
-      <h4>Notes</h4>${notesHtml(v.notes || '', `data-key="${esc(k)}"`)}
-    </div></details></div>`;
+  const rb = RUNBOOK[v.id], opt = rb && p['eq_' + rb.k];
+  if (!opt || !rb.opts[opt]) return null;
+  return {to: p.provEmail, subject: `${I.name}: ${rb.what} transfer to AlphaCIS`, note: 'Send after the introduction email. Credentials must never be sent by plain email.',
+    body: `Hello ${first(p.provContact) || p.prov || ''},\n\nAs part of moving ${I.name} to AlphaCIS, we need to take over their ${rb.ask} (${opt}).\n\nPlease complete these steps:\n${rb.opts[opt].map((s, i) => `${i + 1}. ${s}`).join('\n')}\n\nIf you have questions, reply to support@bestit.help and we'll set up a quick call.\n\nThank you,\n${S.who && S.who !== 'unknown' ? S.who : '[YOUR NAME]'}`};
+}
+function mailHtml(v, m, closed) {
+  const left = [...new Set((m.subject + m.body).match(/\[[A-Z ]{4,}\]/g) || [])];
+  return `<div class="mail"><div class="mh"><div><b>To:</b> ${esc(m.to || '(no address yet: add it in Client & agreement)')}</div><div><b>Subject:</b> <span data-subj="${esc(v.id)}">${esc(m.subject)}</span></div></div>
+    ${m.note || left.length ? `<div class="mn">${left.length ? `Still to fill in: ${esc(left.join(', '))}. ` : ''}${esc(m.note)}</div>` : ''}
+    <textarea id="m-${esc(v.id)}" data-mailbody="${esc(v.id)}" rows="${Math.min(14, m.body.split('\n').length + 1)}" aria-label="Email body">${esc(m.body)}</textarea>
+    <div class="ma"><button class="small" data-copymail="${esc(v.id)}">Copy email</button><button class="small" data-mail="${esc(v.id)}" data-to="${esc(m.to || '')}">Open in mail app</button>${closed ? '' : `<button class="small pri" data-sent="${esc(v.id)}">Mark as sent</button>`}</div></div>`;
+}
+function stepBody(M, v) {
+  const closed = v.state === 'done' || v.state === 'na', parts = [], L = (t, a, cls) => a && a.length ? `<div class="${cls || ''}"><b>${t}</b><ol>${a.map(x => `<li>${esc(x)}</li>`).join('')}</ol></div>` : '';
+  const ctx = ctxHtml(M, v); if (ctx) parts.push(ctx);
+  const rb = RUNBOOK[v.id];
+  if (rb && M.I.track === 'new-client') parts.push(`<label for="eq-${esc(v.id)}">${rb.label}<select id="eq-${esc(v.id)}" data-equip="${esc(v.id)}" style="max-width:420px"><option value="">Choose…</option>${Object.keys(rb.opts).map(o => `<option${M.prof['eq_' + rb.k] === o ? ' selected' : ''}>${esc(o)}</option>`).join('')}</select></label>`);
+  const m = mailOf(M, v);
+  if (m) parts.push(mailHtml(v, m, closed)); else if (rb) parts.push('<div class="sm mute">Pick the equipment to get the email to the old provider.</div>');
+  if (v.gate && !closed) parts.push(`<div class="held"><b>${v.hold ? 'Held for approval.' : 'Approval needed.'}</b> ${esc(v.gateLabel)} ${v.approved ? `<span class="pill p-ok">Approved by ${esc(v.approvedBy || '')}</span> <button class="small" data-appr="${esc(v.id)}" data-v="0">Withdraw</button>` : `<button class="small pri" data-appr="${esc(v.id)}" data-v="1">Approve</button>`}</div>`);
+  else if (v.autoOk && !closed) parts.push(`<div class="sm mute">No approval needed (${esc(v.autoWhy)} requester). Duplicate checks still stop the change.</div>`);
+  if (v.botResult) parts.push(`<div><b class="lbl">Grokbot result</b><pre class="res">${esc(v.botResult)}</pre></div>`);
+  const how = (v.bot ? L('What Grokbot does', v.method, 'g') : '') + L(v.bot ? 'To do it by hand' : 'Steps', v.guide);
+  if (how) parts.push(`<div class="how">${how}</div>`);
+  if (v.human) parts.push(`<div class="sm"><b>You or the client:</b> ${esc(v.human)}</div>`);
+  if (v.done) parts.push(`<div class="doneline"><b>Done when:</b> ${esc(v.done)}</div>`);
+  parts.push(`<div><b class="lbl">Notes</b>${notesHtml(v.notes || '', `data-key="${esc(v.id)}" id="n-${esc(v.id)}"`)}</div>`);
+  const b = [];
+  if (v.state === 'blocked') parts.push(`<div class="sm mute">Waiting on: ${v.waiting.map(w => esc(stepTitle(M.I, w))).join(', ')}</div>`);
+  if (closed) b.push(`<button class="small" data-stat="${esc(v.id)}" data-v="todo">Reopen</button>`);
+  else {
+    if (v.bot && v.botQueue === 'queued') b.push(`<button class="small" data-unq="${esc(v.id)}">Take back from Grokbot</button>`);
+    else if (v.bot && ['ready', 'failed', 'needs'].includes(v.state)) b.push(`<button class="small grok" data-q="one" data-step="${esc(v.id)}"${v.gate && !v.approved ? ' disabled title="Approve it first"' : ''}>${v.state === 'ready' ? 'Run Grokbot' : 'Run Grokbot again'}</button>`);
+    if (v.state !== 'needs') b.push(`<button class="small" data-stat="${esc(v.id)}" data-v="needs_input">Needs input</button>`);
+    b.push(`<button class="small" data-stat="${esc(v.id)}" data-v="skipped">N/A</button>`);
+    if (!v.email) b.push(`<button class="small pri" data-stat="${esc(v.id)}" data-v="done">${v.bot ? 'Mark done (did it by hand)' : 'Mark done'}</button>`);
+  }
+  parts.push(`<div class="acts">${b.join('')}<span class="sm mute" style="margin-left:auto">${v.updatedBy ? `Last change: ${esc(v.updatedBy)} · ${fmt(v.updatedAt)}` : ''}</span></div>`);
+  return parts.join('');
+}
+function stepRow(M, v) {
+  const key = 't-' + v.id, cls = STEP_CLS[v.state] || '';
+  const auto = v.state === 'na' && String(v.notes || '').includes(AUTO_SKIP);
+  const sub = v.state === 'na' ? (auto ? "Not in this client's agreement" : 'Marked N/A') : v.state === 'blocked' ? 'Waiting on: ' + v.waiting.map(w => stepTitle(M.I, w)).join(', ')
+    : v.state === 'queued' ? 'Queued for Grokbot' : v.state === 'working' ? 'Grokbot is working on it' : v.state === 'failed' ? 'Grokbot could not finish: open for the result'
+    : v.state === 'needs' ? 'Needs input' + (parseNotes(v.notes).slice(-1)[0] ? ': ' + parseNotes(v.notes).slice(-1)[0].text.split('\n')[0] : '')
+    : v.state === 'done' ? (String(v.botResult || '').split('\n')[0] || (v.statusBy ? `Done by ${v.statusBy} ${fmt(v.statusAt)}` : 'Done'))
+    : v.gate && !v.approved ? 'Waiting for approval' : (v.email || mailOf(M, v)) ? 'Email ready to send' : v.bot ? 'Ready for Grokbot' : 'Ready';
+  const open = S.open[key] ?? false;
+  return `<details class="task ${cls}" data-key="${key}" id="${key}"${open ? ' open' : ''}><summary><span class="dot">${v.state === 'done' ? '✓' : cls === 'failed' ? '!' : ''}</span><span><span class="caret">▸</span>${esc(v.title)}</span>${owner(v)}<span class="sub">${esc(sub)}</span></summary>
+    <div class="tbody">${stepBody(M, v)}</div></details>`;
+}
+function stageHtml(M, s) {
+  const v = stageState(s), isCur = M.cur === s && v !== 'done', open = S.open['st-' + s.id] ?? (isCur || v === 'failed');
+  const d = s.steps.filter(x => FINS(x.state)).length, q = queueable(s.steps).filter(x => !x.gate || x.approved).length;
+  const who = s.steps.some(x => x.bot) && s.steps.some(x => x.manual) ? 'Team + Grokbot' : s.steps.some(x => x.bot) ? 'Grokbot' : 'Team';
+  const b = M.stages.length && s.id === 'billing' && bill(M.prof) ? `<div class="sm" style="padding:10px 0 2px">First invoice <b>${money(bill(M.prof).total)}</b> · then <b>${money(M.prof.fee)}/mo</b> on the 20th from ${esc(bill(M.prof).rec)}</div>` : '';
+  return `<details class="card ${v === 'done' || v === 'skip' ? 'done' : v === 'failed' ? 'failed' : isCur ? 'cur' : ''}" id="st-${s.id}" data-key="st-${s.id}"${open ? ' open' : ''}>
+    <summary class="chead"><div class="num">${v === 'done' ? '✓' : v === 'skip' ? '–' : s.n}</div>
+      <div><h2><span class="caret">▸</span>${s.n}. ${esc(s.title)}</h2>${s.blurb ? `<div class="sm mute">${v === 'skip' ? "Skipped: not in this client's agreement." : esc(s.blurb)}</div>` : ''}</div>
+      <div class="cact"><span class="sm mute">${d}/${s.steps.length}</span>${q ? `<button class="grok small" data-q="stage" data-stage="${s.id}">Run Grokbot (${q})</button>` : `<span class="pill ${who === 'Team' ? '' : 'p-bot'}">${who}</span>`}</div></summary>
+    <div class="cbody">${s.note ? `<div class="snote">${esc(s.note)}</div>` : ''}${b}${s.steps.map(x => stepRow(M, x)).join('')}</div></details>`;
+}
+function pageHtml(M) {
+  const I = M.I, T = S.catalog.tracks[I.track], p = M.prof;
+  const sub = I.track === 'new-client' ? `MSP [${esc(p.type)}] · Atera rank ${rank(p)}${p.start ? ' · starts ' + esc(p.start) : ''}${p.machines ? ' · ' + esc(p.machines) + ' machines' : ''}` : esc(T ? T.title : I.track);
+  return `<div class="head"><a href="#/" class="sm">← All clients</a>
+    <div class="headrow"><div><h1>${esc(I.name)}</h1><div class="sm mute">${sub}</div></div>
+      <div class="acts">${ateraBadge(I)}<span class="pill ${STATUS_CLS[M.status] || ''}">${esc(M.status)}</span><span class="bigpct">${M.P.percent}%</span></div></div>
+    ${M.stages.length ? trackerHtml(M, true) : ''}</div>
+  ${nextHtml(M)}${ateraHtml(M)}${I.track === 'new-client' ? setupHtml(M) : ''}
+  ${M.stages.map(s => stageHtml(M, s)).join('')}
+  <details class="card plain" data-key="inotes"${S.open.inotes ? ' open' : ''}><summary><span class="caret">▸</span>Onboarding notes <span class="sm mute">(Grokbot reads these)</span></summary><div class="cbody">${notesHtml(I.notes || '', 'data-inst="notes"')}</div></details>
+  <details class="card plain" data-key="addstep"${S.open.addstep ? ' open' : ''}><summary><span class="caret">▸</span>Add a step</summary><div class="cbody">
+    <form id="addf" class="fields" style="padding-top:10px"><label class="span2" for="as-title">Step title<input id="as-title" name="title" required maxlength="250"></label>
+    <label for="as-section">Stage / section<input id="as-section" name="section" value="Custom" maxlength="120"></label>
+    <label for="as-tag">Who does it<select id="as-tag" name="tag">${TAGS.map(t => `<option value="${t}">${TAG_OPT[t]}</option>`).join('')}</select></label>
+    <label class="span2" for="as-guide">Steps, one per line (optional)<textarea id="as-guide" name="guide" rows="3"></textarea></label>
+    <div class="span2"><button class="pri">Add step</button></div></form></div></details>
+  <details class="card plain" data-key="activity"${S.open.activity ? ' open' : ''}><summary><span class="caret">▸</span>Activity</summary><div class="cbody log">${S.events.slice().sort((a, b) => String(b.ts).localeCompare(String(a.ts))).slice(0, 60)
+    .map(e => `<div><span class="mute">${fmt(e.ts)} · ${esc(e.who)} · </span>${e.stepId ? esc(stepTitle(I, e.stepId)) + ': ' : ''}${esc(e.what)}</div>`).join('') || '<div class="mute">No activity yet.</div>'}</div></details>
+  <div class="acts" style="margin-top:16px"><button class="small" data-arch="1">${I.archived ? 'Unarchive client' : 'Archive client'}</button><span class="sm mute">Created by ${esc(I.createdBy || '')} ${fmt(I.createdAt)} · last change ${esc(I.updatedBy || '')} ${fmt(I.updatedAt)}</span></div>`;
 }
 
-// ---------- mutations ----------
+// ---------- mutations (same writes as v2) ----------
 async function act(fn) {
   S.busy = true;
   try { await fn(); banner(''); }
   catch (e) {
     console.error(e);
-    if (e instanceof ConflictError) banner('Someone else changed this at the same time. The latest version has been loaded; please check and redo your change.', true);
+    if (e instanceof ConflictError) banner('Someone else changed this at the same time. The latest version is loaded: check it and redo your change.', true);
     else banner('Save failed: ' + e.message, true);
   } finally { S.busy = false; await refresh(true); }
 }
@@ -592,19 +787,21 @@ async function patchStep(k, patch, what) {
   await S.store.update('steps', s, Object.assign({}, patch, {updatedBy: S.who, updatedAt: nowIso()}));
   await logEvent(S.cur, k, what);
 }
-const setStatus = (k, st) => act(async () => {
+const STATUS_WHAT = {done: 'marked done', todo: 'reopened', skipped: 'marked N/A', needs_input: 'needs input', in_progress: 'in progress'};
+const setStatus = (k, st, extra) => act(async () => {
   const I = curInst(), s = findStep(k), v = s && stepView(I, s);
-  if (v && st === 'done' && v.gate && !s.approved) throw new Error(v.hold ? 'This step is held: tick the approval first before marking it done.' : 'Your account is not on @alphacis.com or a guest, so tick the approval first before marking this done.');
-  await patchStep(k, {status: st, statusBy: S.who, statusAt: nowIso()}, 'status → ' + st);
+  if (v && st === 'done' && v.gate && !s.approved) throw new Error(v.hold ? 'This step is held: approve it first, then mark it done.' : 'Your account is not on @alphacis.com or a guest, so approve it first, then mark it done.');
+  await patchStep(k, Object.assign({status: st, statusBy: S.who, statusAt: nowIso()}, st === 'todo' ? {botQueue: ''} : {}, extra || {}), extra && extra.what ? extra.what : STATUS_WHAT[st] || 'status → ' + st);
 });
 async function queueSteps(list) {
   const I = curInst();
   for (const s of list) {
     const row = findStep(s.id); if (!row) continue;
-    if (stepView(I, row).manual) continue;           // manual steps (all client emails) can never be queued for Grokbot
-    const v = stepView(I, row), p = policyNow();
+    const v = stepView(I, row); if (v.manual) continue;               // manual steps (all client emails) can never be queued for Grokbot
+    const p = policyNow();
     // the requester's e-mail is kept in ApprovedBy of the step (it is NOT an approval): botctl re-checks the policy from it
-    await patchStep(s.id, Object.assign({botQueue: 'queued'}, v.gated && S.email && !row.approved ? {approvedBy: S.email} : {}), 'queued for Grokbot' + (v.autoOk ? ` (no approval needed: ${p.why} requester)` : ''));
+    await patchStep(s.id, Object.assign({botQueue: 'queued'}, row.status === 'needs_input' ? {status: 'todo'} : {}, v.gated && S.email && !row.approved ? {approvedBy: S.email} : {}),
+      'queued for Grokbot' + (v.autoOk ? ` (no approval needed: ${p.why} requester)` : ''));
   }
 }
 async function patchInst(patch, what) {
@@ -612,62 +809,106 @@ async function patchInst(patch, what) {
   await S.store.update('instances', I, Object.assign({}, patch, {updatedBy: S.who, updatedAt: nowIso()}));
   await logEvent(I.id, '', what);
 }
+async function saveProfile(I, p, what) {
+  const clean = Object.assign({}, p); delete clean.confirmed; delete clean.by; delete clean.at;
+  await patchInst({notes: appendNote(I.notes, profileText(clean))}, what);
+  if (I.track !== 'new-client') return;
+  for (const row of instSteps(I.id)) {                           // N/A the steps for services outside the agreement, and bring them back when added
+    if (!SVC_OF[row.id]) continue;
+    const ok = inScope(p, row.id), n = String(row.notes || ''), autoSkipped = row.status === 'skipped' && n.lastIndexOf(AUTO_SKIP) > n.lastIndexOf(AUTO_BACK);
+    if (!ok && ['todo', 'needs_input'].includes(row.status) && !row.botQueue) await patchStep(row.id, {status: 'skipped', statusBy: S.who, statusAt: nowIso(), notes: appendNote(row.notes, AUTO_SKIP)}, 'N/A: not in the agreement');
+    if (ok && autoSkipped) await patchStep(row.id, {status: 'todo', statusBy: S.who, statusAt: nowIso(), notes: appendNote(row.notes, AUTO_BACK)}, 'back in the agreement');
+  }
+}
 async function copyText(t) {
-  try { await navigator.clipboard.writeText(t); }
-  catch { const ta = document.createElement('textarea'); ta.value = t; document.body.append(ta); ta.select(); try { document.execCommand('copy'); } catch {} ta.remove(); }
+  try { await navigator.clipboard.writeText(t); return true; }
+  catch { const ta = document.createElement('textarea'); ta.value = t; document.body.append(ta); ta.select(); let ok = false; try { ok = document.execCommand('copy'); } catch {} ta.remove(); return ok; }
 }
-function wire() {
-  const I = curInst();
-  $$('[data-open]').forEach(e => e.onclick = () => { S.tog.clear(); location.hash = e.dataset.open; });
-  $$('[data-archtoggle]').forEach(e => e.onclick = ev => { ev.preventDefault(); S.showArch = !S.showArch; render(); });
-  const nb = $('#newbtn'); if (nb) nb.onclick = () => $('#addDialog').showModal();
-  const nc = $('#newcustbtn'); if (nc) nc.onclick = () => { $('#custErr').textContent = ''; $('#custDialog').showModal(); };
-  if (!I) return;
-  $$('[data-tog]').forEach(e => e.onclick = () => { const d = e.closest('.step').querySelector('details.sd'); d.open = !d.open; });
-  $$('details.sd').forEach(d => d.ontoggle = () => { const def = d.dataset.def === '1'; if (d.open === def) S.tog.delete(d.dataset.k); else S.tog.set(d.dataset.k, d.open); });
-  $$('[data-chk]').forEach(e => e.onchange = () => setStatus(e.dataset.chk, e.checked ? 'done' : 'todo'));
-  $$('[data-stat]').forEach(e => e.onchange = () => setStatus(e.dataset.stat, e.value));
-  $$('[data-appr]').forEach(e => e.onchange = () => act(() => patchStep(e.dataset.appr, {approved: e.checked, approvedBy: e.checked ? S.who : ''}, e.checked ? 'approval ticked' : 'approval removed')));
-  $$('[data-unq]').forEach(e => e.onclick = () => act(() => patchStep(e.dataset.unq, {botQueue: ''}, 'removed from Grokbot queue')));
-  $$('[data-q]').forEach(e => e.onclick = () => act(async () => {
-    let list = queueable(buildSteps(I));
-    if (e.dataset.q === 'one') list = buildSteps(I).filter(s => s.id === e.dataset.step && s.bot && ['ready', 'failed', 'needs'].includes(s.state));
-    if (e.dataset.q === 'sec') list = list.filter(s => s.section === e.dataset.sec);
-    await queueSteps(list); setSync(`Queued ${list.length} step(s) for Grokbot`);
-  }));
-  $$('[data-copy]').forEach(e => e.onclick = async () => {
-    const v = buildSteps(I).find(s => s.id === e.dataset.copy); if (!v || !v.email) return;
-    const p = emailParts(I, v); await copyText(`Subject: ${p.subject}\n\n${p.body}`); e.textContent = 'Copied'; setTimeout(() => { e.textContent = 'Copy text'; }, 1500);
-  });
-  $$('[data-mail]').forEach(e => e.onclick = async () => {
-    const v = buildSteps(I).find(s => s.id === e.dataset.mail); if (!v || !v.email) return;
-    const p = emailParts(I, v), url = `mailto:?subject=${encodeURIComponent(p.subject)}&body=${encodeURIComponent(p.body)}`;
-    if (url.length < 1800) { location.href = url; return; }
-    await copyText(p.body); location.href = `mailto:?subject=${encodeURIComponent(p.subject)}`;
-    banner('The email is long, so the body was copied to your clipboard. Paste it into the new message. The app never sends email.');
-  });
-  $$('[data-arch]').forEach(e => e.onclick = () => act(() => patchInst({archived: !I.archived}, I.archived ? 'unarchived' : 'archived')));
-  $$('[data-start]').forEach(e => e.onclick = () => act(async () => { await addSteps(I.id, I.track); await logEvent(I.id, '', 'started 24-step onboarding'); }));
-  $$('[data-retry]').forEach(e => e.onclick = () => act(() => patchInst({atera: AT_PENDING}, 'Atera request retried')));
-  const lf = $('#linkf');
-  if (lf) lf.onsubmit = ev => { ev.preventDefault(); const aid = String(new FormData(lf).get('aid') || '').trim();
-    if (!/^[0-9]+$/.test(aid)) return; act(() => patchInst({atera: aid, notes: appendNote(I.notes, `Linked to existing Atera customer #${aid} after the duplicate review.`)}, 'linked to Atera customer ' + aid)); };
-  $$('.addnote textarea').forEach(e => {
-    e.oninput = () => e.dataset.dirty = 1;
-    e.onkeydown = ev => { if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') { ev.preventDefault(); act(() => addNoteFrom(e)); } };
-  });
-  $$('.addnote button').forEach(b => b.onclick = () => act(() => addNoteFrom(b)));
-  const f = $('#addf');
-  if (f) f.onsubmit = ev => { ev.preventDefault(); const d = Object.fromEntries(new FormData(f));
-    act(async () => {
-      const steps = instSteps(I.id), id = 'custom-' + rid();
-      const guide = String(d.guide || '').split('\n').map(x => x.trim()).filter(Boolean);
-      await S.store.create('steps', {title: d.title.trim(), instanceId: I.id, id, sort: (steps.length ? Math.max(...steps.map(s => s.sort)) : 0) + 1,
-        section: (d.section || 'Custom').trim(), group: null, tag: d.tag, auto: BOT_TAGS.includes(d.tag) ? 'now' : 'human', approvalRequired: false, approved: false,
-        status: 'todo', botQueue: '', botResult: '', notes: '', custom: true, detail: {guide, method: [], inputs: [], done: '', human: ''}, updatedBy: S.who, updatedAt: nowIso()});
-      await logEvent(I.id, id, 'added custom step');
-    }); };
+let toastT; function toast(m) { const el = $('#toast'); el.textContent = m; el.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => el.hidden = true, 2600); }
+
+// ---------- events (delegated, so they survive re-renders) ----------
+function jump(id) {
+  const el = document.getElementById(id); if (!el) return;
+  const card = el.closest('details.card'); if (card && card !== el) { card.open = true; S.open[card.dataset.key] = true; }
+  if (el.tagName === 'DETAILS') { el.open = true; S.open[el.dataset.key] = true; }
+  el.scrollIntoView({behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start'});
 }
+function wireEvents() {
+  document.addEventListener('toggle', e => { const k = e.target.dataset && e.target.dataset.key; if (k) S.open[k] = e.target.open; }, true);
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && e.target.dataset && e.target.dataset.open) { S.open = {}; location.hash = e.target.dataset.open; }
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && e.target.closest && e.target.closest('.addnote')) { e.preventDefault(); act(() => addNoteFrom(e.target)); }
+  });
+  document.addEventListener('click', async e => {
+    const t = e.target.closest('button,a[data-jump],a[data-act],tr[data-open]'); if (!t || !$('#view').contains(t)) return;
+    const d = t.dataset, I = curInst();
+    if (d.open) { S.open = {}; S.draft = null; location.hash = d.open; return; }
+    if (d.jump) { e.preventDefault(); jump(d.jump); return; }
+    if (d.act === 'newcust') { $('#custErr').textContent = ''; $('#custDialog').showModal(); return; }
+    if (d.act === 'other') { $('#addDialog').showModal(); return; }
+    if (d.act === 'arch') { e.preventDefault(); S.showArch = !S.showArch; render(); return; }
+    if (d.copy) { toast(await copyText(d.copy) ? 'Copied' : 'Select the text and copy it'); return; }
+    if (t.closest('.addnote')) { act(() => addNoteFrom(t)); return; }
+    if (!I) return;
+    if (d.act === 'discard') { S.draft = null; render(); return; }
+    if (d.copymail) { const v = d.copymail; toast(await copyText(`Subject: ${$(`[data-subj="${CSS.escape(v)}"]`).textContent}\n\n${$('#m-' + CSS.escape(v)).value}`) ? 'Email copied' : 'Select the text and copy it'); return; }
+    if (d.mail) {
+      const subj = $(`[data-subj="${CSS.escape(d.mail)}"]`).textContent, body = $('#m-' + CSS.escape(d.mail)).value, to = encodeURIComponent(d.to || '');
+      const url = `mailto:${to}?subject=${encodeURIComponent(subj)}&body=${encodeURIComponent(body)}`;
+      if (url.length < 1800) { location.href = url; return; }
+      await copyText(body); location.href = `mailto:${to}?subject=${encodeURIComponent(subj)}`;
+      toast('The email is long, so the text was copied. Paste it into the new message.'); return;
+    }
+    if (d.sent) { setStatus(d.sent, 'done', {what: 'email sent by hand'}); toast('Marked as sent'); return; }
+    if (d.stat) { const id = d.stat; setStatus(id, d.v); if (d.v === 'needs_input') { S.open['t-' + id] = true; setTimeout(() => { const n = document.getElementById('n-' + id); if (n) n.focus(); }, 600); toast('Write what is missing in the notes'); } return; }
+    if (d.appr) { act(() => patchStep(d.appr, {approved: d.v === '1', approvedBy: d.v === '1' ? S.who : ''}, d.v === '1' ? 'approved' : 'approval withdrawn')); return; }
+    if (d.unq) { act(() => patchStep(d.unq, {botQueue: ''}, 'taken back from Grokbot')); return; }
+    if (d.q) {
+      const M = model(I); let list = queueable(M.steps).filter(x => !x.gate || x.approved);
+      if (d.q === 'one') list = M.steps.filter(s => s.id === d.step && s.bot && ['ready', 'failed', 'needs'].includes(s.state));
+      if (d.q === 'stage') { const st = M.stages.find(s => s.id === d.stage); list = list.filter(s => st && st.steps.includes(s)); }
+      act(async () => { await queueSteps(list); toast(`Queued ${list.length} step${list.length === 1 ? '' : 's'} for Grokbot`); }); return;
+    }
+    if (d.arch) { act(() => patchInst({archived: !I.archived}, I.archived ? 'unarchived' : 'archived')); return; }
+    if (d.start) { act(async () => { await addSteps(I.id, I.track); await logEvent(I.id, '', 'started the onboarding'); }); return; }
+    if (d.retry) { act(() => patchInst({atera: AT_PENDING}, 'Atera request retried')); return; }
+  });
+  document.addEventListener('input', e => {
+    const el = e.target;
+    if (el.closest('.addnote')) { el.dataset.dirty = 1; return; }
+    const I = curInst(); if (!I || !el.closest('#setupf')) return;
+    if (!S.draft || S.draft.id !== I.id) S.draft = {id: I.id, p: Object.assign({}, profileOf(I))};
+    if (el.dataset.f) S.draft.p[el.dataset.f] = el.value;
+    if (el.dataset.svc) { const cur = svcList(S.draft.p); const next = el.checked ? cur.concat(el.dataset.svc) : cur.filter(x => x !== el.dataset.svc); S.draft.p.services = SERVICES.filter(s => next.includes(s[0])).map(s => s[1]).join('; '); }
+  });
+  document.addEventListener('change', e => {
+    const el = e.target, I = curInst(); if (!I) return;
+    if (el.dataset.f === 'type' || el.dataset.svc) { el.dispatchEvent(new Event('input', {bubbles: true})); }
+    if (el.dataset.equip) { const rb = RUNBOOK[el.dataset.equip], p = Object.assign({}, profileOf(I), {['eq_' + rb.k]: el.value}); S.open['t-' + el.dataset.equip] = true; act(() => saveProfile(I, p, `${rb.what}: ${el.value || 'cleared'}`)); }
+  });
+  document.addEventListener('submit', e => {
+    const f = e.target, I = curInst();
+    if (f.id === 'setupf') { e.preventDefault();
+      const p = Object.assign({}, profileOf(I), S.draft && S.draft.id === I.id ? S.draft.p : {});
+      const miss = [['contact', 'primary contact'], ['email', 'primary contact email']].filter(([k]) => !String(p[k] || '').trim());
+      if (miss.length) { $('#setup-err').textContent = 'Add the ' + miss.map(m => m[1]).join(' and ') + ' to confirm.'; const x = $('#f-' + miss[0][0]); if (x) x.focus(); return; }
+      if (p.email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(p.email)) { $('#setup-err').textContent = 'The primary contact email does not look right.'; $('#f-email').focus(); return; }
+      const firstTime = !profileOf(I).confirmed; document.activeElement && document.activeElement.blur();
+      act(async () => { await saveProfile(I, p, firstTime ? 'client details confirmed' : 'client details updated'); S.draft = null; if (firstTime) { S.open.setup = false; S.open['st-intake'] = true; } toast(firstTime ? 'Details confirmed' : 'Saved'); });
+    }
+    if (f.id === 'linkf') { e.preventDefault(); const aid = String(new FormData(f).get('aid') || '').trim();
+      if (/^[0-9]+$/.test(aid)) act(() => patchInst({atera: aid, notes: appendNote(I.notes, `Linked to existing Atera customer #${aid} after the duplicate review.`)}, 'linked to Atera customer ' + aid)); }
+    if (f.id === 'addf') { e.preventDefault(); const d = Object.fromEntries(new FormData(f));
+      act(async () => {
+        const steps = instSteps(I.id), id = 'custom-' + rid(), guide = String(d.guide || '').split('\n').map(x => x.trim()).filter(Boolean);
+        await S.store.create('steps', {title: d.title.trim(), instanceId: I.id, id, sort: (steps.length ? Math.max(...steps.map(s => s.sort)) : 0) + 1,
+          section: (d.section || 'Custom').trim(), group: null, tag: d.tag, auto: BOT_TAGS.includes(d.tag) ? 'now' : 'human', approvalRequired: false, approved: false,
+          status: 'todo', botQueue: '', botResult: '', notes: '', custom: true, detail: {guide, method: [], inputs: [], done: '', human: ''}, updatedBy: S.who, updatedAt: nowIso()});
+        await logEvent(I.id, id, 'added custom step');
+      }); }
+  });
+}
+
 async function addSteps(id, track) {
   const T = S.catalog.tracks[track]; if (!T) throw new Error('unknown track');
   await S.store.createMany('steps', T.steps.map((s, i) => ({title: s.title, instanceId: id, id: s.id, sort: s.sort ?? i, section: s.section, group: s.group || null,
@@ -697,6 +938,23 @@ async function createCustomerRequest(d) {
   const note = ['New customer request (pending Atera)', `Customer: ${name}`, domain && `Domain: ${domain}`, (cname || cemail) && `Contact: ${[cname, cemail && '<' + cemail + '>'].filter(Boolean).join(' ')}`,
     `Requested by: ${S.email || S.who}`, notes && `Notes: ${notes}`].filter(Boolean).join('\n');
   return createInstance(name, 'new-client', AT_PENDING, {withSteps: d.start === 'on' || d.start === true, note});
+}
+
+
+// Test mode only: one example client so the page shows a run in progress. Nothing here touches SharePoint.
+async function seedMock() {
+  const id = await createInstance('Example: Brightwater Veterinary Clinic', 'new-client', '231', {note: 'New customer request (pending Atera)\nCustomer: Example: Brightwater Veterinary Clinic\nDomain: brightwatervet.example\nContact: Dr. Maya Chen <maya@brightwatervet.example>\nRequested by: test.user@alphacis.com'});
+  const I = S.store.db.instances.find(i => i.id === id);
+  I.notes = appendNote(I.notes, profileText({contact: 'Dr. Maya Chen', email: 'maya@brightwatervet.example', phone: '(678) 555-0137', address: '27 Lakeview Dr, Alpharetta, GA', type: 'Security + Unlimited',
+    users: '12', machines: '11', fee: '1850', onb: '1200', start: '2026-12-14', term: '24 months', prov: 'TechPoint Solutions', provContact: 'Jordan Reese', provEmail: 'service@techpoint.example',
+    services: 'Workstations & servers (Atera); Cynet security; Microsoft 365; Firewall', eq_fw: 'SonicWall'}));
+  const set = (sid, o) => Object.assign(S.store.db.steps.find(s => s.instanceId === id && s.id === sid), {statusBy: 'Test User', statusAt: nowIso(), updatedBy: 'Test User', updatedAt: nowIso()}, o);
+  ['nc-1.1', 'nc-1.2', 'nc-4.access'].forEach(s => set(s, {status: 'done'}));
+  set('nc-2.1', {status: 'done', botQueue: 'completed', botResult: 'QuickBooks customer #1204 created (no duplicate found).', updatedBy: 'Grokbot'});
+  set('nc-1.3', {status: 'done', botQueue: 'completed', botResult: 'Atera customer #231 created: rank GOLD, contract MSP [Security + Unlimited], default SLA and threshold profile.', updatedBy: 'Grokbot'});
+  set('nc-1.4', {status: 'done', botQueue: 'completed', botResult: 'Install link: https://alphacis.servicedesk.atera.com/GetAgent/Msi/?customerId=231', updatedBy: 'Grokbot'});
+  set('nc-2.invoice', {botQueue: 'queued', approvedBy: 'test.user@alphacis.com'});
+  ['nc-5.2', 'nc-5.voip'].forEach(s => set(s, {status: 'skipped', notes: appendNote('', AUTO_SKIP)}));
 }
 
 // ---------- boot ----------
@@ -744,10 +1002,11 @@ async function boot() {
   try { S.catalog = await (await fetch('catalog.json', {cache: 'no-store'})).json(); }
   catch (e) { screen('<h2>Could not load catalog.json</h2><p>' + esc(e.message) + '</p>'); return; }
   try { const r = await fetch('catalog-legacy.json', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
-  wireAdmin();
+  wireAdmin(); wireEvents();
   if (MOCK) {
     $('#mode').textContent = 'TEST MODE · in memory · nothing is saved'; $('#mode').classList.remove('hide');
     S.store = new MockStore(); S.who = 'Test User'; S.email = new URLSearchParams(location.search).get('as') || 'test.user@alphacis.com'; $('#user').textContent = S.who;
+    await seedMock();
     return startApp();
   }
   if (!configured()) return notConfigured();
