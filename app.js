@@ -339,13 +339,14 @@ const STATUS_PILL = {'Complete': 'ok', 'Needs attention': 'bad', 'In progress': 
 
 // Atera link state of a customer. A request made in this tool stores a marker in AteraCustomerId until the runner
 // (botctl process-customer-requests) creates the customer in Atera and writes the real id back. No secret ever lives in this client.
-const AT_PENDING = 'pending_atera', AT_REVIEW = 'needs_review', AT_ERROR = 'atera_error';
+const AT_PENDING = 'pending_atera', AT_REVIEW = 'needs_review', AT_ERROR = 'atera_error', AT_INPUT = 'needs_input';
 function ateraState(i) {
   const a = String((i && i.atera) || '').trim();
   if (!a) return null;
   if (a === AT_PENDING) return {k: 'pending', cls: 'warn', text: 'Pending Atera'};
   if (a === AT_REVIEW) return {k: 'review', cls: 'bad', text: 'Duplicate (needs review)'};
   if (a === AT_ERROR) return {k: 'error', cls: 'bad', text: 'Atera error (see notes)'};
+  if (a === AT_INPUT) return {k: 'input', cls: 'warn', text: 'Needs contact'};
   return {k: 'ready', cls: 'ok', text: /^\d+$/.test(a) ? `Ready (Atera #${a})` : `Atera ${a}`};
 }
 const ateraBadge = i => { const s = ateraState(i); return s ? `<span class="pill ${s.cls}" data-atera="${s.k}">${esc(s.text)}</span>` : ''; };
@@ -634,6 +635,7 @@ function ateraHtml(M) {
   if (a && a.k === 'review') h += `<div class="card pad panel bad"><b>Possible duplicate in Atera.</b> Nothing was created or changed. The matches are in the onboarding notes below. If one of them is this client, enter its Atera ID; otherwise archive this client.
     <form id="linkf" class="acts" style="margin-top:8px"><input id="aid" name="aid" inputmode="numeric" pattern="[0-9]+" placeholder="Existing Atera customer ID" required style="max-width:240px"><button class="pri">Use this Atera customer</button><button type="button" data-arch="1">Archive</button></form></div>`;
   if (a && a.k === 'error') h += `<div class="card pad panel bad"><b>Grokbot could not create the Atera customer.</b> The reason is in the onboarding notes below. Nothing was deleted. <button class="small" data-retry="1">Try again</button></div>`;
+  if (a && a.k === 'input') h += `<div class="card pad panel bad"><b>Main contact name and email are required.</b> Nothing was created in Atera. Archive this request and submit it again from + New client, with both the contact name and email filled in.</div>`;
   if (!M.steps.length) h += `<div class="card pad panel"><b>Onboarding not started.</b> Starting adds the ${I.track === 'new-client' ? '24' : ''} steps to this client. Nothing is sent and nothing is queued for Grokbot. <button class="pri small" data-start="1">Start onboarding</button></div>`;
   return h;
 }
@@ -844,7 +846,7 @@ function wireEvents() {
     const d = t.dataset, I = curInst();
     if (d.open) { S.open = {}; S.draft = null; location.hash = d.open; return; }
     if (d.jump) { e.preventDefault(); jump(d.jump); return; }
-    if (d.act === 'newcust') { $('#custErr').textContent = ''; $('#custDialog').showModal(); return; }
+    if (d.act === 'newcust') { clearCustErrors(); $('#custDialog').showModal(); const n = $('#custf [name=name]'); if (n) n.focus(); return; }
     if (d.act === 'other') { $('#addDialog').showModal(); return; }
     if (d.act === 'arch') { e.preventDefault(); S.showArch = !S.showArch; render(); return; }
     if (d.copy) { toast(await copyText(d.copy) ? 'Copied' : 'Select the text and copy it'); return; }
@@ -926,16 +928,41 @@ async function createInstance(name, track, atera, opts) {
   await logEvent(id, '', `created instance (${track})`);
   return id;
 }
-// New customer: records the request (name, optional domain/contact, notes). The runner creates the Atera customer later; this client never talks to Atera.
+// New customer: records the request (name, required contact name and email, optional domain/notes). The runner creates the Atera customer later; this client never talks to Atera.
 const oneLine = s => String(s || '').replace(/[\[\]\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+function clearCustErrors() {
+  const form = $('#custf'); $('#custErr').textContent = '';
+  if (!form) return;
+  form.querySelectorAll('[aria-invalid]').forEach(el => { el.removeAttribute('aria-invalid'); el.classList.remove('invalid'); });
+  form.querySelectorAll('.field-err').forEach(el => { el.textContent = ''; el.hidden = true; });
+}
+function setCustFieldError(name, msg) {
+  const form = $('#custf'), inp = form && form.elements[name];
+  if (inp) { inp.setAttribute('aria-invalid', 'true'); inp.classList.add('invalid'); }
+  const el = form && form.querySelector(`.field-err[data-for="${name}"]`);
+  if (el) { el.textContent = msg; el.hidden = false; }
+}
+function validateCustomerForm(d) {
+  clearCustErrors();
+  const name = oneLine(d.name), domain = oneLine(d.domain).toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+  const cname = oneLine(d.cname), cemail = oneLine(d.cemail).toLowerCase();
+  let first = '';
+  const fail = (field, msg) => { setCustFieldError(field, msg); if (!first) first = msg; const inp = $('#custf') && $('#custf').elements[field]; if (inp && !document.querySelector('#custf [aria-invalid="true"]:focus')) inp.focus(); return msg; };
+  if (!name) return fail('name', 'Enter the customer name.');
+  if (domain && !/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(domain)) return fail('domain', 'The domain should look like example.com.');
+  if (!cname) return fail('cname', 'Enter the main contact name.');
+  if (!cemail) return fail('cemail', 'Enter the main contact email.');
+  if (!EMAIL_RE.test(cemail)) return fail('cemail', 'The contact email does not look right.');
+  return '';
+}
 async function createCustomerRequest(d) {
+  const err = validateCustomerForm(d);
+  if (err) throw new Error(err);
   const name = oneLine(d.name), domain = oneLine(d.domain).toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
   const cname = oneLine(d.cname), cemail = oneLine(d.cemail).toLowerCase(), notes = oneLine(d.notes);
-  if (!name) throw new Error('Enter the customer name.');
-  if (domain && !/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(domain)) throw new Error('The domain should look like example.com.');
-  if (cemail && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cemail)) throw new Error('The contact email does not look right.');
   if (S.instances.some(i => !i.archived && normName(i.name) === normName(name))) throw new Error('A customer with that name already exists in this tool. Open it from the list instead.');
-  const note = ['New customer request (pending Atera)', `Customer: ${name}`, domain && `Domain: ${domain}`, (cname || cemail) && `Contact: ${[cname, cemail && '<' + cemail + '>'].filter(Boolean).join(' ')}`,
+  const note = ['New customer request (pending Atera)', `Customer: ${name}`, domain && `Domain: ${domain}`, `Contact: ${cname} <${cemail}>`,
     `Requested by: ${S.email || S.who}`, notes && `Notes: ${notes}`].filter(Boolean).join('\n');
   return createInstance(name, 'new-client', AT_PENDING, {withSteps: d.start === 'on' || d.start === true, note});
 }
@@ -974,9 +1001,11 @@ async function startApp() {
   $('#trackSel').innerHTML = Object.entries(S.catalog.tracks).map(([k, v]) => `<option value="${k}">${esc(v.title)} (${v.steps.length} steps)</option>`).join('');
   $('#addCancel').onclick = () => $('#addDialog').close();
   $('#custCancel').onclick = () => $('#custDialog').close();
-  $('#custf').onsubmit = ev => { ev.preventDefault(); const form = ev.target, d = Object.fromEntries(new FormData(form)); $('#custbtn').disabled = true; $('#custErr').textContent = '';
+  $('#custf').onsubmit = ev => { ev.preventDefault(); const form = ev.target, d = Object.fromEntries(new FormData(form));
+    const err = validateCustomerForm(d); if (err) { $('#custErr').textContent = err; return; }
+    $('#custbtn').disabled = true; $('#custErr').textContent = '';
     S.busy = true;
-    createCustomerRequest(d).then(async id => { S.tog.clear(); S.cur = id; location.hash = id; S.events = []; form.reset(); $('#custDialog').close(); banner(''); })
+    createCustomerRequest(d).then(async id => { S.tog.clear(); S.cur = id; location.hash = id; S.events = []; form.reset(); clearCustErrors(); $('#custDialog').close(); banner(''); })
       .catch(e => { $('#custErr').textContent = e.message; })
       .finally(async () => { S.busy = false; $('#custbtn').disabled = false; await refresh(true); }); };
   $('#newf').onsubmit = ev => { ev.preventDefault(); const d = Object.fromEntries(new FormData(ev.target)); $('#createbtn').disabled = true;

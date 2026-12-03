@@ -40,7 +40,9 @@ Commands:
                                             'New customer' requests made in the app (instance AteraCustomerId = pending_atera): for each one,
                                             run atera_write.py customer-create (duplicate check by name/domain first; a duplicate creates and
                                             changes NOTHING and the request becomes needs_review), verify the new customer with a GET, then write the
-                                            Atera id back (or needs_review / atera_error) with a note. The authenticated submission is the approval:
+                                            Atera id back (or needs_review / needs_input / atera_error) with a note. A request with no
+                                            main contact name or email is marked needs_input ('Main contact name and email are required')
+                                            and the customer is not created. The authenticated submission is the approval:
                                             the submitter's e-mail is recorded as approved_by in the atera_write audit log. Creates no steps, queues
                                             nothing, adds no address/ZIP/phone. Then it adds the request's main contact (the name and e-mail
                                             typed into "+ New client") to the new customer as its contact person, so Atera's own e-mail
@@ -329,7 +331,7 @@ def catalog_info(cat, leg, track):
     return {'track': track, 'count': len(steps), 'steps': steps, 'legacy_map': old}
 
 
-AT_PENDING, AT_REVIEW, AT_ERROR = 'pending_atera', 'needs_review', 'atera_error'
+AT_PENDING, AT_REVIEW, AT_ERROR, AT_INPUT = 'pending_atera', 'needs_review', 'atera_error', 'needs_input'
 
 
 def atera_info(i):
@@ -338,6 +340,7 @@ def atera_info(i):
     if a == AT_PENDING: return None, 'pending'
     if a == AT_REVIEW: return None, 'needs_review'
     if a == AT_ERROR: return None, 'error'
+    if a == AT_INPUT: return None, 'needs_input'
     return (a or None), ('ready' if a else 'none')
 
 
@@ -349,6 +352,15 @@ def parse_request(notes):
         k, _, v = line.partition(': ')
         if k in ('Customer', 'Domain', 'Contact', 'Requested by', 'Notes') and k not in f: f[k] = v.strip()
     return f
+
+
+def parse_contact(contact_line):
+    """Name and email from a 'Name <email>' Contact line. Both are required; otherwise (None, None)."""
+    m = re.match(r'^\s*(.*?)\s*<([^>]+)>\s*$', (contact_line or '').strip())
+    if not m: return None, None
+    name, email = m.group(1).strip(), m.group(2).strip()
+    if not name or not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', email, re.I): return None, None
+    return name, email
 
 
 def _helper(argv):
@@ -407,6 +419,9 @@ def process_customer_requests(g, dry_run=False, max_creates=5):
             with_retry(go); event(g, iid, '', f'Atera request: {outcome}')
         if not name or not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', who):
             finish(AT_REVIEW, 'Atera request not processed: the request has no customer name or no valid submitter e-mail. Nothing was created.', 'needs_review: incomplete request'); continue
+        cname, cemail = parse_contact(req.get('Contact'))
+        if not cname or not cemail:
+            finish(AT_INPUT, 'Main contact name and email are required', 'needs_input: contact required'); continue
         argv = ['--tool-request', iid, '--approved-by', who, 'customer-create', '--name', name] + (['--domain', domain] if domain else [])
         code, dry = _helper(argv)
         dups = ((dry.get('checks') or {}).get('duplicate_customer') or {}).get('matches') or []

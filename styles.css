@@ -48,6 +48,9 @@ label.check { display: flex; gap: 8px; align-items: flex-start; color: var(--ink
 label.check input { width: 18px; height: 18px; margin: 2px 0 0; flex: none; }
 .acts { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .err, .err-text { color: var(--bad); }
+input.invalid, input[aria-invalid="true"] { border-color: var(--bad); }
+.field-err { display: block; color: var(--bad); font-size: 12px; margin-top: 4px; }
+.field-err[hidden] { display: none; }
 
 /* pills */
 .pill { display: inline-block; padding: 3px 10px; border-radius: 99px; font-size: 13px; font-weight: 700; white-space: nowrap; background: var(--soft); color: var(--ink); border: 1px solid var(--line); }
