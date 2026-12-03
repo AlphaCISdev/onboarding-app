@@ -16,8 +16,11 @@ A real write needs ALL of:
                                      Recorded in the audit log. The duplicate guard still applies.
   --tool-request INSTANCE            an authenticated 'New customer' submission in the onboarding tool (SharePoint instance whose
                                      AteraCustomerId is still 'pending_atera', not archived, with the same name). With --execute and
-                                     --approved-by (the submitter's e-mail), this stands in for the SharePoint tick ONLY for
-                                     customer-create. Used by botctl process-customer-requests. Recorded in the audit log.
+                                     --approved-by (the submitter's e-mail), this stands in for the SharePoint tick for
+                                     customer-create, and for contact-create of the request's OWN main contact only (Allen's decision,
+                                     2026-12-03: the contact typed into "+ New client" is added right away so Atera's own e-mail reaches
+                                     them). For contact-create the e-mail must equal the request's Contact e-mail and --customer-id must be
+                                     the customer just created for that request. Used by botctl process-customer-requests. Audited.
   and the duplicate guard must pass (this is NEVER relaxed by the policy) (customer name/domain, contact e-mail), and the name must match the onboarding's customer
   when an instance is provided.
 
@@ -179,6 +182,34 @@ def tool_request_check(instance, customer_name, approved_by):
     res['ok'] = not res['problems']; return res
 
 
+def tool_contact_check(instance, customer_id, email, approved_by):
+    """Read-only: contact-create for a 'New customer' request is allowed only for the contact typed into that request,
+    on the Atera customer created for it (the instance is still pending_atera, or already holds this customer id)."""
+    res = {'checked': False, 'ok': False, 'source': 'tool-request', 'instance': instance, 'approved_by': (approved_by or '').strip(), 'problems': []}
+    if not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', res['approved_by']):
+        res['problems'].append('--approved-by must be the submitter\'s e-mail address for a tool request'); return res
+    if not customer_id: res['problems'].append('--customer-id is required for a tool-request contact'); return res
+    try:
+        sys.path.insert(0, str(HERE)); import botctl
+        g = botctl.Graph(); i = botctl.instance(g, instance)
+    except SystemExit as e:
+        res['problems'].append(f'could not read the request from SharePoint: {e}'); return res
+    res['checked'] = True; res['instance_name'] = i.get('Title')
+    at = (i.get('AteraCustomerId') or '').strip()
+    if at not in ('pending_atera', str(customer_id)): res['problems'].append(f'the request is linked to Atera customer "{at}", not {customer_id}')
+    if i.get('Archived'): res['problems'].append('the request is archived')
+    m = re.search(r'<([^>]+)>', botctl.parse_request(i.get('Notes')).get('Contact') or '')
+    want = (m.group(1) if m else '').strip().casefold()
+    if not want: res['problems'].append('the request has no contact e-mail')
+    elif want != (email or '').strip().casefold(): res['problems'].append('the e-mail is not the contact typed into this request')
+    # the customer must be the one created for this request (same name)
+    try:
+        _, cur = http('GET', f'/customers/{int(customer_id)}')
+        if norm(cur.get('CustomerName')) != norm(i.get('Title')): res['problems'].append(f'Atera customer {customer_id} is "{cur.get("CustomerName")}", not "{i.get("Title")}"')
+    except Exception as e: res['problems'].append(f'could not read Atera customer {customer_id}: {str(e)[:100]}')
+    res['ok'] = not res['problems']; return res
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--execute', action='store_true', help='really send the request (default: dry run)')
@@ -207,8 +238,8 @@ def main(argv=None):
             problems.append('--chat-approval also needs --approved-by')
     tool = (getattr(A, 'tool_request', None) or '').strip()
     if tool:
-        if A.cmd != 'customer-create' or A.instance or A.step or chat:
-            problems.append('--tool-request is only for customer-create on its own (omit --instance, --step and --chat-approval)')
+        if A.cmd not in ('customer-create', 'contact-create') or A.instance or A.step or chat:
+            problems.append('--tool-request is only for customer-create, or contact-create of the request\'s own contact (omit --instance, --step and --chat-approval)')
         if A.execute and not (A.approved_by or '').strip():
             problems.append('--tool-request also needs --approved-by (the submitter\'s e-mail)')
     # duplicate guard (read-only GETs)
@@ -239,6 +270,8 @@ def main(argv=None):
     # approval: SharePoint tick, or a recorded chat go-ahead for a pre-instance customer-create
     if tool and A.cmd == 'customer-create' and not A.instance and not A.step and not chat:
         appr = tool_request_check(tool, body.get('CustomerName'), A.approved_by)
+    elif tool and A.cmd == 'contact-create' and not A.instance and not A.step and not chat:
+        appr = tool_contact_check(tool, A.customer_id, body.get('Email'), A.approved_by)
     elif chat and A.cmd == 'customer-create' and not A.instance and not A.step and (A.approved_by or '').strip():
         appr = {'checked': True, 'ok': True, 'source': 'chat', 'chat_approval': chat, 'approved_by': A.approved_by.strip()}
     else:

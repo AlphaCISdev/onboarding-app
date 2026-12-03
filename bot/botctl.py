@@ -42,7 +42,9 @@ Commands:
                                             changes NOTHING and the request becomes needs_review), verify the new customer with a GET, then write the
                                             Atera id back (or needs_review / atera_error) with a note. The authenticated submission is the approval:
                                             the submitter's e-mail is recorded as approved_by in the atera_write audit log. Creates no steps, queues
-                                            nothing, adds no contact/address/ZIP/phone, sends no e-mail. --dry-run only reports what it would do.
+                                            nothing, adds no address/ZIP/phone. Then it adds the request's main contact (the name and e-mail
+                                            typed into "+ New client") to the new customer as its contact person, so Atera's own e-mail
+                                            reaches them; a contact problem is noted but never undoes the customer. --dry-run only reports.
   watch-customer-requests [--every 60] [--max 5] [--dry-run]
                                             keep running: do process-customer-requests every N seconds (minimum 30), so a customer
                                             made with "+ New client" in the app is created in Atera within about a minute. Prints one
@@ -362,6 +364,28 @@ def _helper(argv):
     return code, j
 
 
+def add_request_contact(iid, cid, contact_line, who, helper):
+    """Add the request's main contact to the new Atera customer (dry run first, then execute). Never raises; returns {added, note}."""
+    m = re.match(r'^\s*(.*?)\s*<([^>]+)>\s*$', contact_line or '')
+    if not m: return {'added': False, 'note': 'No main contact e-mail was given in the request, so no contact was added.'}
+    name, email = m.group(1).strip(), m.group(2).strip()
+    parts = re.sub(r'^(dr|mr|mrs|ms)\.?\s+', '', name, flags=re.I).split()
+    argv = ['--tool-request', iid, '--approved-by', who, 'contact-create', '--customer-id', str(cid), '--email', email, '--contact-person']
+    if parts: argv += ['--firstname', parts[0]]
+    if len(parts) > 1: argv += ['--lastname', ' '.join(parts[1:])]
+    try:
+        code, dry = helper(argv)
+        if code != 0 or dry.get('problems') or not ((dry.get('checks') or {}).get('approval') or {}).get('ok'):
+            probs = (dry.get('problems') or []) + (((dry.get('checks') or {}).get('approval') or {}).get('problems') or []) or ['helper refused']
+            return {'added': False, 'email': email, 'note': f'The main contact {email} was NOT added: ' + '; '.join(probs)[:300] + '. Add them in Atera by hand.'}
+        code, ex = helper(['--execute'] + argv)
+        if code != 0:
+            return {'added': False, 'email': email, 'note': f'The main contact {email} was NOT added: ' + '; '.join(ex.get('problems') or ['Atera refused'])[:300] + '. Add them in Atera by hand.'}
+        return {'added': True, 'email': email, 'note': f'Main contact added as the contact person: {name} <{email}>.'}
+    except Exception as e:
+        return {'added': False, 'email': email, 'note': f'The main contact {email} was NOT added ({str(e)[:150]}). Add them in Atera by hand.'}
+
+
 def process_customer_requests(g, dry_run=False, max_creates=5):
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent)); import atera_write as W
     results, creates = [], 0
@@ -411,8 +435,10 @@ def process_customer_requests(g, dry_run=False, max_creates=5):
         if W.norm(cur.get('CustomerName')) != W.norm(name):
             finish(AT_REVIEW, f'Created Atera customer #{cid} but the check read back a different name. Check Atera. Nothing else was changed.', 'needs_review: verify failed'); continue
         r['atera_customer_id'] = cid
+        contact = add_request_contact(iid, cid, req.get('Contact'), who, _helper)
+        r['contact'] = contact
         finish(str(cid), f'Atera customer created and verified: #{cid} {cur.get("CustomerName")}' + (f' (domain {cur.get("Domain")})' if cur.get('Domain') else '')
-               + f'. Approved by {who} (submitted in the onboarding tool). No contact, address, ZIP or phone was entered.', f'created Atera #{cid}')
+               + f'. Approved by {who} (submitted in the onboarding tool). ' + contact['note'] + ' No address, ZIP or phone was entered.', f'created Atera #{cid}' + (' + contact' if contact.get('added') else ''))
     return {'ok': True, 'dry_run': dry_run, 'pending': len(results), 'results': results}
 
 
