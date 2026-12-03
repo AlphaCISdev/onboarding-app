@@ -239,7 +239,9 @@ class MockStore {
 
 // ---------- auth ----------
 const Auth = {
-  app: null, account: null, denied: null, rejected: null,
+  app: null, account: null, denied: null, rejected: null, _relogin: null,
+  // One consistent authority for the PCA config only. Do not pass authority on login or silent requests:
+  // a cached account's environment may be login.windows.net, and a per-request authority causes authority_mismatch.
   authority() {
     const tid = String(CFG.tenantId || '');
     if (!tid || /YOUR_/i.test(tid) || /^(common|organizations|consumers)$/i.test(tid)) {
@@ -247,18 +249,14 @@ const Auth = {
     }
     return 'https://login.microsoftonline.com/' + tid;
   },
-  request(scopes) {
-    // Authority is always the Alpha CIS tenant. MFA itself is enforced by Entra Conditional Access;
-    // clientCapabilities CP1 lets MSAL honor a claims challenge if Graph/CA requires a step-up.
-    return {scopes, authority: this.authority()};
-  },
+  request(scopes) { return {scopes}; },
+  isRecoverableAuthError(e) { return isRecoverableAuthError(e); },
   async init() {
-    this.denied = null; this.rejected = null;
+    this.denied = null; this.rejected = null; this._relogin = null;
     this.app = new msal.PublicClientApplication({
       auth: {
         clientId: CFG.clientId,
         authority: this.authority(),
-        knownAuthorities: ['login.microsoftonline.com'],
         redirectUri: CFG.redirectUri || (location.origin + location.pathname),
         clientCapabilities: ['CP1']
       },
@@ -280,22 +278,69 @@ const Auth = {
     return this.account;
   },
   login() { return this.app.loginRedirect(this.request(CFG.scopes)); },
-  logout() { return this.app.logoutRedirect({account: this.account || this.rejected, authority: this.authority()}); },
+  logout() { return this.app.logoutRedirect({account: this.account || this.rejected}); },
+  async clearMsalCache() {
+    try { if (this.app && typeof this.app.clearCache === 'function') await this.app.clearCache(); } catch {}
+    try {
+      const accs = (this.app && this.app.getAllAccounts && this.app.getAllAccounts()) || [];
+      for (const a of accs) {
+        try { if (this.app.getTokenCache) await this.app.getTokenCache().removeAccount(a); } catch {}
+      }
+    } catch {}
+    wipeMsalStorage();
+    this.account = null; this.rejected = null;
+    try { if (this.app) this.app.setActiveAccount(null); } catch {}
+  },
+  async relogin() {
+    if (this._relogin) return this._relogin;
+    this._relogin = (async () => {
+      await this.clearMsalCache();
+      return this.login();
+    })();
+    return this._relogin;
+  },
   async token(scopes) {
-    if (!this.account || !accountAllowed(this.account).ok) throw new Error('Not signed in with an allowed Alpha CIS account.');
+    if (!this.account || !accountAllowed(this.account).ok) {
+      await this.relogin();
+      throw new Error('Not signed in with an allowed Alpha CIS account.');
+    }
     try {
       const res = await this.app.acquireTokenSilent(Object.assign(this.request(scopes), {account: this.account}));
-      if (!tokenFromTenant(res)) throw new Error('The sign-in token is not from the Alpha CIS tenant.');
+      if (!tokenFromTenant(res)) {
+        await this.relogin();
+        throw new Error('The sign-in token is not from the Alpha CIS tenant.');
+      }
       return res.accessToken;
     } catch (e) {
-      if (e instanceof msal.InteractionRequiredAuthError) {
-        await this.app.acquireTokenRedirect(Object.assign(this.request(scopes), {account: this.account}));
-      }
+      if (isRecoverableAuthError(e)) { await this.relogin(); }
       throw e;
     }
   },
   name() { return this.account ? (this.account.name || this.account.username) : 'unknown'; }
 };
+
+function isRecoverableAuthError(e) {
+  if (!e) return false;
+  if (typeof msal !== 'undefined' && msal.InteractionRequiredAuthError && e instanceof msal.InteractionRequiredAuthError) return true;
+  const code = String((e && (e.errorCode || e.code)) || '').toLowerCase();
+  const msg = String((e && (e.errorMessage || e.message)) || '').toLowerCase();
+  const keys = ['authority_mismatch', 'interaction_required', 'login_required', 'consent_required', 'no_account', 'no_tokens_found', 'silent_sso_error'];
+  return keys.some(k => code === k || code.includes(k) || msg.includes(k) || msg.includes(k.replace(/_/g, ' ')));
+}
+function wipeMsalStorage() {
+  if (typeof localStorage === 'undefined') return;
+  const cid = String((typeof CFG !== 'undefined' && CFG.clientId) || '');
+  for (const store of [localStorage, typeof sessionStorage !== 'undefined' ? sessionStorage : null].filter(Boolean)) {
+    const keys = [];
+    for (let i = 0; i < store.length; i++) {
+      const k = store.key(i);
+      if (!k) continue;
+      const lk = k.toLowerCase();
+      if (lk.startsWith('msal.') || lk.indexOf('msal') !== -1 || (cid && k.indexOf(cid) !== -1)) keys.push(k);
+    }
+    keys.forEach(k => store.removeItem(k));
+  }
+}
 
 function jwtPayload(tok) {
   try {
@@ -1652,9 +1697,9 @@ function wireAdmin() {
   };
 }
 async function boot() {
-  try { S.catalog = await (await fetch('catalog.json?v=20261203u', {cache: 'no-store'})).json(); }
+  try { S.catalog = await (await fetch('catalog.json?v=20261203v', {cache: 'no-store'})).json(); }
   catch (e) { screen('<h2>Could not load catalog.json</h2><p>' + esc(e.message) + '</p>'); return; }
-  try { const r = await fetch('catalog-legacy.json?v=20261203u', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
+  try { const r = await fetch('catalog-legacy.json?v=20261203v', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
   wireAdmin(); wireEvents();
   if (MOCK) {
     $('#mode').textContent = 'TEST MODE · in memory · nothing is saved'; $('#mode').classList.remove('hide');
@@ -1701,6 +1746,7 @@ async function boot() {
       $('#admin').classList.remove('hide'); return;
     }
   } catch (e) {
+    if (isRecoverableAuthError(e)) { await Auth.relogin(); return; }
     screen(`<h2>Can't reach the SharePoint site</h2><p>${esc(e.message)}</p><p class="note">Check <code>siteHostname</code> / <code>sitePath</code> in config.js and that you have access to the site.</p>`); return;
   }
   return startApp();
