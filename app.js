@@ -676,6 +676,33 @@ function ctxHtml(M, v) {
   }
   return '';
 }
+const MAIL_STEP_IDS = new Set(['nc-1.1', 'nc-1.2', 'nc-4.access', 'nc-4.1', 'nc-4.9', 'nc-4.10', 'ne-9']);
+const isMailStep = v => !!(v && (v.email || MAIL_STEP_IDS.has(v.id)));
+const SENT_MARK = /Email sent by hand\.\s*sent_by:\s*(.*?);\s*sent_at:\s*(\S+)/i;
+const fmtSent = t => t ? new Date(t).toLocaleString([], {month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit'}) : '';
+function sentInfo(v) {
+  if (!v) return null;
+  const notes = parseNotes(v.notes);
+  for (let i = notes.length - 1; i >= 0; i--) {
+    const m = String(notes[i].text || '').match(SENT_MARK);
+    if (m) return {by: m[1].trim() || notes[i].who || '', at: m[2]};
+  }
+  if (v.status === 'done' && (v.statusBy || v.statusAt)) return {by: v.statusBy || '', at: v.statusAt};
+  return null;
+}
+const sentLabel = info => info ? `Sent by ${info.by || 'someone'} on ${fmtSent(info.at)}` : '';
+function markEmailSent(id) {
+  const s = findStep(id); if (!s) return;
+  const at = nowIso();
+  const line = `Email sent by hand. sent_by: ${S.who}; sent_at: ${at}`;
+  setStatus(id, 'done', {notes: appendNote(s.notes, line), what: `email marked as sent. sent_by: ${S.who}; sent_at: ${at}`});
+  toast('Marked as sent');
+}
+function undoEmailSent(id) {
+  const s = findStep(id); if (!s) return;
+  setStatus(id, 'todo', {notes: appendNote(s.notes, 'Sent mark undone.'), what: 'email sent mark undone'});
+  toast('Sent mark undone');
+}
 function mailOf(M, v) {
   const I = M.I, p = M.prof;
   const fill = t => String(t || '').replace(/\[(CLIENT|EMPLOYEE) NAME\]/g, I.name).split('[CLIENT CONTACT]').join(first(p.contact) || '[CLIENT CONTACT]')
@@ -691,20 +718,24 @@ function mailOf(M, v) {
   return {to: p.provEmail, subject: `${I.name}: ${rb.what} transfer to AlphaCIS`, note: 'Send after the introduction email. Credentials must never be sent by plain email.',
     body: `Hello ${first(p.provContact) || p.prov || ''},\n\nAs part of moving ${I.name} to AlphaCIS, we need to take over their ${rb.ask} (${opt}).\n\nPlease complete these steps:\n${rb.opts[opt].map((s, i) => `${i + 1}. ${s}`).join('\n')}\n\nIf you have questions, reply to support@bestit.help and we'll set up a quick call.\n\nThank you,\n${S.who && S.who !== 'unknown' ? S.who : '[YOUR NAME]'}`};
 }
-function mailHtml(v, m, closed) {
+function mailHtml(v, m, sent) {
   const left = [...new Set((m.subject + m.body).match(/\[[A-Z ]{4,}\]/g) || [])];
+  const mark = sent
+    ? `<span class="sent-by">${esc(sentLabel(sent))}</span><button type="button" class="small" data-unsent="${esc(v.id)}">Undo</button>`
+    : `<button type="button" class="pri" data-sent="${esc(v.id)}">Mark as sent</button>`;
   return `<div class="mail"><div class="mh"><div><b>To:</b> ${esc(m.to || '(no address yet: add it in Client & agreement)')}</div><div><b>Subject:</b> <span data-subj="${esc(v.id)}">${esc(m.subject)}</span></div></div>
     ${m.note || left.length ? `<div class="mn">${left.length ? `Still to fill in: ${esc(left.join(', '))}. ` : ''}${esc(m.note)}</div>` : ''}
     <textarea id="m-${esc(v.id)}" data-mailbody="${esc(v.id)}" rows="${Math.min(14, m.body.split('\n').length + 1)}" aria-label="Email body">${esc(m.body)}</textarea>
-    <div class="ma"><button class="small" data-copymail="${esc(v.id)}">Copy email</button><button class="small" data-mail="${esc(v.id)}" data-to="${esc(m.to || '')}">Open in mail app</button>${closed ? '' : `<button class="small pri" data-sent="${esc(v.id)}">Mark as sent</button>`}</div></div>`;
+    <div class="ma"><button type="button" class="small" data-copymail="${esc(v.id)}">Copy email</button><button type="button" class="small" data-mail="${esc(v.id)}" data-to="${esc(m.to || '')}">Open in mail app</button>${mark}</div></div>`;
 }
 function stepBody(M, v) {
+  const mail = isMailStep(v), sent = mail && v.state === 'done' ? (sentInfo(v) || (v.statusBy || v.statusAt ? {by: v.statusBy || 'someone', at: v.statusAt} : null)) : null;
   const closed = v.state === 'done' || v.state === 'na', parts = [], L = (t, a, cls) => a && a.length ? `<div class="${cls || ''}"><b>${t}</b><ol>${a.map(x => `<li>${esc(x)}</li>`).join('')}</ol></div>` : '';
   const ctx = ctxHtml(M, v); if (ctx) parts.push(ctx);
   const rb = RUNBOOK[v.id];
   if (rb && M.I.track === 'new-client') parts.push(`<label for="eq-${esc(v.id)}">${rb.label}<select id="eq-${esc(v.id)}" data-equip="${esc(v.id)}" style="max-width:420px"><option value="">Choose…</option>${Object.keys(rb.opts).map(o => `<option${M.prof['eq_' + rb.k] === o ? ' selected' : ''}>${esc(o)}</option>`).join('')}</select></label>`);
-  const m = mailOf(M, v);
-  if (m) parts.push(mailHtml(v, m, closed)); else if (rb) parts.push('<div class="sm mute">Pick the equipment to get the email to the old provider.</div>');
+  const m = mailOf(M, v) || (mail && !rb ? {to: '', subject: v.title, body: '', note: ''} : null);
+  if (m) parts.push(mailHtml(v, m, sent)); else if (rb) parts.push('<div class="sm mute">Pick the equipment to get the email to the old provider.</div>');
   if (v.gate && !closed) parts.push(`<div class="held"><b>${v.hold ? 'Held for approval.' : 'Approval needed.'}</b> ${esc(v.gateLabel)} ${v.approved ? `<span class="pill p-ok">Approved by ${esc(v.approvedBy || '')}</span> <button class="small" data-appr="${esc(v.id)}" data-v="0">Withdraw</button>` : `<button class="small pri" data-appr="${esc(v.id)}" data-v="1">Approve</button>`}</div>`);
   else if (v.autoOk && !closed) parts.push(`<div class="sm mute">No approval needed (${esc(v.autoWhy)} requester). Duplicate checks still stop the change.</div>`);
   if (v.botResult) parts.push(`<div><b class="lbl">Grokbot result</b><pre class="res">${esc(v.botResult)}</pre></div>`);
@@ -715,27 +746,37 @@ function stepBody(M, v) {
   parts.push(`<div><b class="lbl">Notes</b>${notesHtml(v.notes || '', `data-key="${esc(v.id)}" id="n-${esc(v.id)}"`)}</div>`);
   const b = [];
   if (v.state === 'blocked') parts.push(`<div class="sm mute">Waiting on: ${v.waiting.map(w => esc(stepTitle(M.I, w))).join(', ')}</div>`);
-  if (closed) b.push(`<button class="small" data-stat="${esc(v.id)}" data-v="todo">Reopen</button>`);
-  else {
-    if (v.bot && v.botQueue === 'queued') b.push(`<button class="small" data-unq="${esc(v.id)}">Take back from Grokbot</button>`);
-    else if (v.bot && ['ready', 'failed', 'needs'].includes(v.state)) b.push(`<button class="small grok" data-q="one" data-step="${esc(v.id)}"${v.gate && !v.approved ? ' disabled title="Approve it first"' : ''}>${v.state === 'ready' ? 'Run Grokbot' : 'Run Grokbot again'}</button>`);
-    if (v.state !== 'needs') b.push(`<button class="small" data-stat="${esc(v.id)}" data-v="needs_input">Needs input</button>`);
-    b.push(`<button class="small" data-stat="${esc(v.id)}" data-v="skipped">N/A</button>`);
-    if (!v.email) b.push(`<button class="small pri" data-stat="${esc(v.id)}" data-v="done">${v.bot ? 'Mark done (did it by hand)' : 'Mark done'}</button>`);
+  if (mail && sent) {
+    b.push(`<span class="sent-by">${esc(sentLabel(sent))}</span><button type="button" class="small" data-unsent="${esc(v.id)}">Undo</button>`);
+  } else if (v.state === 'done') {
+    b.push(`<button type="button" class="small" data-stat="${esc(v.id)}" data-v="todo">Reopen</button>`);
+  } else {
+    if (v.state === 'na') b.push(`<button type="button" class="small" data-stat="${esc(v.id)}" data-v="todo">Reopen</button>`);
+    if (v.state !== 'na') {
+      if (v.bot && v.botQueue === 'queued') b.push(`<button type="button" class="small" data-unq="${esc(v.id)}">Take back from Grokbot</button>`);
+      else if (v.bot && ['ready', 'failed', 'needs'].includes(v.state)) b.push(`<button type="button" class="small grok" data-q="one" data-step="${esc(v.id)}"${v.gate && !v.approved ? ' disabled title="Approve it first"' : ''}>${v.state === 'ready' ? 'Run Grokbot' : 'Run Grokbot again'}</button>`);
+      if (v.state !== 'needs') b.push(`<button type="button" class="small" data-stat="${esc(v.id)}" data-v="needs_input">Needs input</button>`);
+      b.push(`<button type="button" class="small" data-stat="${esc(v.id)}" data-v="skipped">N/A</button>`);
+    }
+    if (mail) b.push(`<button type="button" class="pri" data-sent="${esc(v.id)}">Mark as sent</button>`);
+    else b.push(`<button type="button" class="small pri" data-stat="${esc(v.id)}" data-v="done">${v.bot ? 'Mark done (did it by hand)' : 'Mark done'}</button>`);
   }
   parts.push(`<div class="acts">${b.join('')}<span class="sm mute" style="margin-left:auto">${v.updatedBy ? `Last change: ${esc(v.updatedBy)} · ${fmt(v.updatedAt)}` : ''}</span></div>`);
   return parts.join('');
 }
 function stepRow(M, v) {
-  const key = 't-' + v.id, cls = STEP_CLS[v.state] || '';
+  const key = 't-' + v.id, cls = STEP_CLS[v.state] || '', mail = isMailStep(v);
   const auto = v.state === 'na' && String(v.notes || '').includes(AUTO_SKIP);
+  const sent = mail && v.state === 'done' ? (sentInfo(v) || (v.statusBy || v.statusAt ? {by: v.statusBy || 'someone', at: v.statusAt} : null)) : null;
   const sub = v.state === 'na' ? (auto ? "Not in this client's agreement" : 'Marked N/A') : v.state === 'blocked' ? 'Waiting on: ' + v.waiting.map(w => stepTitle(M.I, w)).join(', ')
     : v.state === 'queued' ? 'Queued for Grokbot' : v.state === 'working' ? 'Grokbot is working on it' : v.state === 'failed' ? 'Grokbot could not finish: open for the result'
     : v.state === 'needs' ? 'Needs input' + (parseNotes(v.notes).slice(-1)[0] ? ': ' + parseNotes(v.notes).slice(-1)[0].text.split('\n')[0] : '')
+    : v.state === 'done' && sent ? sentLabel(sent)
     : v.state === 'done' ? (String(v.botResult || '').split('\n')[0] || (v.statusBy ? `Done by ${v.statusBy} ${fmt(v.statusAt)}` : 'Done'))
-    : v.gate && !v.approved ? 'Waiting for approval' : (v.email || mailOf(M, v)) ? 'Email ready to send' : v.bot ? 'Ready for Grokbot' : 'Ready';
-  const open = S.open[key] ?? false;
-  return `<details class="task ${cls}" data-key="${key}" id="${key}"${open ? ' open' : ''}><summary><span class="dot">${v.state === 'done' ? '✓' : cls === 'failed' ? '!' : ''}</span><span><span class="caret">▸</span>${esc(v.title)}</span>${owner(v)}<span class="sub">${esc(sub)}</span></summary>
+    : v.gate && !v.approved ? 'Waiting for approval' : mail || v.email || mailOf(M, v) ? 'Email ready to send' : v.bot ? 'Ready for Grokbot' : 'Ready';
+  const mark = mail && v.state !== 'done' ? ` <button type="button" class="small pri" data-sent="${esc(v.id)}">Mark as sent</button>` : '';
+  const open = S.open[key] ?? (mail && v.state !== 'done');
+  return `<details class="task ${cls}" data-key="${key}" id="${key}"${open ? ' open' : ''}><summary><span class="dot">${v.state === 'done' ? '✓' : cls === 'failed' ? '!' : ''}</span><span><span class="caret">▸</span>${esc(v.title)}</span>${owner(v)}<span class="sub">${esc(sub)}${mark}</span></summary>
     <div class="tbody">${stepBody(M, v)}</div></details>`;
 }
 function stageHtml(M, s) {
@@ -793,7 +834,9 @@ const STATUS_WHAT = {done: 'marked done', todo: 'reopened', skipped: 'marked N/A
 const setStatus = (k, st, extra) => act(async () => {
   const I = curInst(), s = findStep(k), v = s && stepView(I, s);
   if (v && st === 'done' && v.gate && !s.approved) throw new Error(v.hold ? 'This step is held: approve it first, then mark it done.' : 'Your account is not on @alphacis.com or a guest, so approve it first, then mark it done.');
-  await patchStep(k, Object.assign({status: st, statusBy: S.who, statusAt: nowIso()}, st === 'todo' ? {botQueue: ''} : {}, extra || {}), extra && extra.what ? extra.what : STATUS_WHAT[st] || 'status → ' + st);
+  const patch = Object.assign({status: st, statusBy: S.who, statusAt: nowIso()}, st === 'todo' ? {botQueue: ''} : {}, extra || {});
+  const what = patch.what; delete patch.what;
+  await patchStep(k, patch, what || STATUS_WHAT[st] || 'status → ' + st);
 });
 async function queueSteps(list) {
   const I = curInst();
@@ -836,6 +879,7 @@ function jump(id) {
   el.scrollIntoView({behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start'});
 }
 function wireEvents() {
+  document.addEventListener('click', e => { if (e.target.closest('summary button')) e.preventDefault(); }, true);
   document.addEventListener('toggle', e => { const k = e.target.dataset && e.target.dataset.key; if (k) S.open[k] = e.target.open; }, true);
   document.addEventListener('keydown', e => {
     if (e.key === 'Enter' && e.target.dataset && e.target.dataset.open) { S.open = {}; location.hash = e.target.dataset.open; }
@@ -861,7 +905,8 @@ function wireEvents() {
       await copyText(body); location.href = `mailto:${to}?subject=${encodeURIComponent(subj)}`;
       toast('The email is long, so the text was copied. Paste it into the new message.'); return;
     }
-    if (d.sent) { setStatus(d.sent, 'done', {what: 'email sent by hand'}); toast('Marked as sent'); return; }
+    if (d.sent) { e.preventDefault(); markEmailSent(d.sent); return; }
+    if (d.unsent) { e.preventDefault(); undoEmailSent(d.unsent); return; }
     if (d.stat) { const id = d.stat; setStatus(id, d.v); if (d.v === 'needs_input') { S.open['t-' + id] = true; setTimeout(() => { const n = document.getElementById('n-' + id); if (n) n.focus(); }, 600); toast('Write what is missing in the notes'); } return; }
     if (d.appr) { act(() => patchStep(d.appr, {approved: d.v === '1', approvedBy: d.v === '1' ? S.who : ''}, d.v === '1' ? 'approved' : 'approval withdrawn')); return; }
     if (d.unq) { act(() => patchStep(d.unq, {botQueue: ''}, 'taken back from Grokbot')); return; }

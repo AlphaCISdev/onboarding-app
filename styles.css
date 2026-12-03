@@ -125,6 +125,10 @@ details[open] > summary .caret { transform: rotate(90deg); }
 .task.ready .dot { border-color: var(--blue); border-width: 3px; }
 .task.na > summary, .task.blocked > summary { color: var(--mute); }
 .task .sub { grid-column: 2 / -1; font-size: 14px; color: var(--mute); font-weight: 400; overflow-wrap: anywhere; }
+.task .sub button { margin-left: 8px; vertical-align: middle; }
+.sent-by { font-size: 14px; color: var(--ok); font-weight: 600; }
+.mail .ma .sent-by { margin-right: 8px; }
+
 .task.failed .sub { color: var(--bad); font-weight: 600; }
 .task.queued .sub { color: var(--bot); }
 .tbody { padding: 2px 0 16px 32px; font-size: 14px; display: grid; gap: 10px; }
