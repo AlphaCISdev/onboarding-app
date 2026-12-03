@@ -730,9 +730,8 @@ def rollout_verdict(atera_n, cynet_n, expected):
 
 
 def cynet_endpoint_count(site_name):
-    """Read-only count of Cynet endpoints at the site whose name equals site_name exactly.
-    TODO: call bot/cynet_api.py once it exposes a site endpoint/device count (endpoint_count, count_endpoints, or device_count).
-    Returns (count or None, reason). Never prints secrets."""
+    """Read-only count of Cynet endpoints in the AlphaCIS Clients GROUP whose name equals the Atera customer name exactly
+    (bot/cynet_api.py endpoint_count; None when the group does not exist yet). Returns (count or None, reason). Never prints secrets."""
     path = pathlib.Path(__file__).resolve().parent / 'cynet_api.py'
     if not path.exists():
         return None, 'cynet_api_missing'
@@ -741,7 +740,7 @@ def cynet_endpoint_count(site_name):
         spec = importlib.util.spec_from_file_location('cynet_api_onb', path)
         m = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(m)
-        fn = getattr(m, 'site_endpoint_count', None) or getattr(m, 'endpoint_count', None) or getattr(m, 'count_endpoints', None) or getattr(m, 'device_count', None)
+        fn = getattr(m, 'endpoint_count', None) or getattr(m, 'site_endpoint_count', None) or getattr(m, 'count_endpoints', None) or getattr(m, 'device_count', None)
         if not callable(fn):
             return None, 'cynet_count_not_implemented'
         n = fn(site_name)

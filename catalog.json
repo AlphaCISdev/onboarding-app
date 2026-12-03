@@ -253,20 +253,20 @@
      "auto": "api",
      "approval": true,
      "method": [
-      "Uses the Cynet API, not the browser: python3 /workspace/onboarding-site/bot/cynet_api.py (API user credentials are read from /home/box/.config/cynet and are never printed).",
-      "Look up the official customer name in Atera (the onboarding's Atera customer ID from nc-1.3, python3 /workspace/onboarding/atera_check.py customer <id>). The Cynet site name must be identical to that Atera customer name. Never invent, shorten or otherwise change it.",
-      "Search first: cynet_api.py find-site --name \"<Atera name>\". Never create a duplicate (create-site repeats the exact, case-insensitive duplicate check and refuses).",
-      "Create: run cynet_api.py create-site --name \"<exact Atera name>\" --instance <instance> --step nc-3.1 as a dry run, read its checks, then repeat with --execute. It refuses unless the name equals the Atera name exactly, the requester is covered by the auto-approval policy (or the step is ticked), and no site has that name. Every write is logged in state/cynet-write-audit.jsonl. Write the Atera name in the result.",
-      "Token: cynet_api.py get-site-token --name \"<Atera name>\" --instance <instance> saves the site token to a box-only file (chmod 600) and prints only its path. Put the token in Atera (customer field \"Cynet Token\"), never in the app, notes or chat.",
-      "If the API cannot be used (parent site GUID not configured, 401/403, or an error), do not guess: set needs_input with the error. The browser guide below is the manual fallback."
+      "Uses the Cynet API, not the browser: python3 /workspace/onboarding-site/bot/cynet_api.py (API user credentials are read from /home/box/.config/cynet and are never printed). Existing clients are GROUPS (Windows) inside the Cynet site \"AlphaCIS Clients\"; a new client is set up the same way. Never create a Cynet site.",
+      "Look up the official customer name in Atera (the onboarding's Atera customer ID from nc-1.3, python3 /workspace/onboarding/atera_check.py customer <id>). The group name must be identical to that Atera customer name. Never invent, shorten or otherwise change it.",
+      "Search first: cynet_api.py find-group --name \"<Atera name>\". Never create a duplicate (create-group repeats the exact, case-insensitive duplicate check and refuses).",
+      "Create: run cynet_api.py create-group --name \"<exact Atera name>\" --instance <instance> --step nc-3.1 as a dry run, read its checks and problems, then repeat with --execute (global flag: cynet_api.py --execute create-group ...). It refuses unless the name equals the Atera name exactly, the requester is covered by the auto-approval policy (or the step is ticked), and no group has that name. Every write is logged in state/cynet-write-audit.jsonl. After creating it, it compares the new group's settings with MEM and lists any differences. Write the Atera name in the result.",
+      "Token and install command: the site token belongs to the whole AlphaCIS Clients site (shared by all clients). cynet_api.py get-site-token --instance <instance> saves it to a box-only file (chmod 600) and prints only the path; put it in the Atera customer field \"Cynet Token\", never in the app, notes or chat. Agents land in the client's group through the install command: cynet_api.py get-install-script --group-name \"<Atera name>\" --instance <instance> saves the Windows command (with -group64 = the group name) to a box-only file; use it for the Atera push and for manual installs.",
+      "If the API cannot create the group (error, 400/403/404), do not guess and never create a site: set needs_input with the exact console steps: Cynet console > site AlphaCIS Clients > Settings > Groups > Add, name = the Atera name, OS Windows, EPP Best Practice = Yes."
      ],
      "inputs": [],
-     "done": "Cynet site/group exists with a name identical to the Atera customer name.",
-     "human": "Only if the API cannot be used: sign in to Cynet on the box (MFA) and use the browser guide.",
+     "done": "Cynet group exists in the AlphaCIS Clients site with a name identical to the Atera customer name (Windows, same settings as the other clients).",
+     "human": "Only if the API cannot create the group: add it in the Cynet console (steps in this guide).",
      "guide": [
-      "API (preferred): cynet_api.py find-site, then create-site (dry run, then --execute), then get-site-token.",
-      "Browser fallback: open https://app.atera.com/new/kb/article/158.",
-      "Cynet console > Settings > Groups > Add group > client name > Save."
+      "API (preferred): cynet_api.py find-group, then create-group (dry run, then --execute), then get-site-token and get-install-script.",
+      "Console fallback: open https://app.atera.com/new/kb/article/158.",
+      "Cynet console > site AlphaCIS Clients > Settings > Groups > Add: name = the Atera customer name, OS Windows, EPP Best Practice = Yes > Save."
      ],
      "template_note": "Follow the steps in this KB to create a new Group (aka company) inside Cynet\nhttps://app.atera.com/new/kb/article/158",
      "gate_label": "Runs without approval when the requester is on @alphacis.com or is a guest. Any other requester must tick here first. The Cynet site name must still equal the Atera customer name exactly (cynet_api.py reads it from Atera and refuses otherwise).",

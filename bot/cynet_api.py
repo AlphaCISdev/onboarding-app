@@ -1,31 +1,38 @@
 #!/usr/bin/env python3
-"""cynet_api - guarded Cynet SaaS API helper for onboarding step nc-3.1 (create the Cynet site, using the exact Atera customer name). NEVER deletes.
+"""cynet_api - guarded Cynet SaaS API helper for onboarding step nc-3.1 (create the client's Cynet GROUP, named exactly like the Atera customer). NEVER deletes. NEVER creates sites.
 
-Cynet public API (SaaS V3, https://help.api.cynet.com, API "Cynet 360 Settings"), base https://<tenant>.api.cynet.com/api/v2:
-  POST /login                              {"accessKey","secretKey"} -> {"access": <JWT, ~20 min>}      (Authorization: Bearer <JWT>)
-  GET  /sites/{parentSiteGuid}/all         direct child sites of a site (search, page, pageSize, orderBy)
-  POST /sites/{parentSiteGuid}             Add Site, body CreateSiteInput {name, type, billingType, comment, contacts[<=1]}
-  GET  /sites/{siteGuid}/{os}/agent-script install script; contains the site install token ("-tkn <guid>")
-The parentSiteGuid CANNOT be read through the API (Cynet doc: "Contact Cynet Support"); it is also in the Cynet console URL of the parent site
-(for Alpha CIS this is the "AlphaCIS Clients" site). Put it in /home/box/.config/cynet/parent_site_guid (one line), or env CYNET_PARENT_SITE_GUID,
-or --parent-guid. Without it list-sites / find-site / create-site cannot run and the step stays browser-based (needs_input).
-
-Credentials: /home/box/.config/cynet/access_key, secret_key, api_base (override dir with env CYNET_CONFIG_DIR). They and every token are NEVER printed,
-logged, or put in an error message. A User-Agent header is required (Cloudflare returns 403 without one). Transient 5xx/429/network errors are retried.
+Existing clients live as GROUPS (Windows, same settings) inside the one site "AlphaCIS Clients" (Allen, Dec 3): new clients are set up the same way.
+Cynet public API (SaaS V3, https://help.api.cynet.com). All calls use the JWT from POST /api/v2/login (Authorization: Bearer, ~20 min).
+  Sites (API v2):   GET  /api/v2/sites/{tenantGuid}/all           list the tenant's sites (gives each site's guid and cynetId)
+                    GET  /api/v2/sites/{siteGuid}/windows/agent-script[?groupName=NAME]   install command; holds the site token ("-tkn")
+  Groups (client API, header client_id = the site's cynetId, here AlphaCIS Clients = 2464921):
+                    GET  /api/settings/scangroups                   list groups (DbId, Name, PlatformType, settings)
+                    POST /api/settings/scangroups                   Add Group, body {"Name": ..., "PlatformType": 1}   (1 Windows, 2 Linux, 3 Mac)
+                    GET  /api/settings/scangroups/{id}/features     a group's protection settings (read-only; used to compare with a reference group)
+                    GET  /api/hosts?LastSeen=YYYY-MM-DD hh:mm:ss    hosts of the site, each with ScanGroupInfo.ScanGroupName (endpoint count per group)
+HOW AGENTS LAND IN THE RIGHT GROUP: the site token is shared by every client; the group comes from the install command's "-group64 <base64 of the group
+name>" argument, which the agent-script endpoint adds when called with ?groupName=<existing group> (Atera push or manual MSI: use that command).
+The tenant GUID is in /home/box/.config/cynet/parent_site_guid, the AlphaCIS Clients site GUID in clients_site_guid (or --parent-guid / --clients-guid,
+env CYNET_PARENT_SITE_GUID / CYNET_CLIENTS_SITE_GUID). Credentials: /home/box/.config/cynet/access_key, secret_key, api_base (override dir: CYNET_CONFIG_DIR).
+They and every token / install command are NEVER printed, logged, or put in an error message. A User-Agent is required (Cloudflare 403s without one).
 
 Usage (global flags BEFORE the sub-command):
-  cynet_api.py auth-check                                   login only; prints ok + minutes of validity
-  cynet_api.py list-sites                                   read-only: guid/name/type/status of the parent's child sites
-  cynet_api.py find-site --name NAME                        read-only: exact (case-insensitive) match
-  cynet_api.py [--execute] create-site --name NAME --instance ID --step nc-3.1 [--contact-name N --contact-email E] [--billing-type Client|TryAndBuy]
-        DRY RUN by default (prints the exact request and every check, sends nothing). --execute needs ALL of:
-        * name EXACTLY equals the Atera customer name (read with atera_check.py customer <id>, id = the onboarding's AteraCustomerId)
-        * approval for the step: the 'Approved' tick in the app, or the auto-policy (requester on @alphacis.com / guest), read through botctl
-        * no existing site with that name (exact, case-insensitive) under the parent
+  cynet_api.py auth-check
+  cynet_api.py list-sites                          read-only: the tenant's sites (names, guids)
+  cynet_api.py list-groups                         read-only: groups of AlphaCIS Clients
+  cynet_api.py find-group --name NAME              read-only: exact (case-insensitive) match
+  cynet_api.py group-endpoint-count --name NAME    read-only: hosts whose group is NAME (used by botctl agent-rollout for nc-4.2)
+  cynet_api.py [--execute] create-group --name NAME --instance ID --step nc-3.1
+        DRY RUN by default. --execute needs ALL of: name EXACTLY equal to the Atera customer name (atera_check.py customer <id>, id = the onboarding's
+        AteraCustomerId); step approval (Approved tick, or the auto-policy: requester on @alphacis.com / guest) read through botctl; no existing group
+        with that name (exact, case-insensitive). Creates a Windows group in AlphaCIS Clients and compares its settings with a reference client group.
+        If the API refuses (400/403/404/405...) nothing else is tried: exit 5 with needs_input and the exact console steps (never a site).
         Every --execute attempt is appended to /workspace/onboarding/state/cynet-write-audit.jsonl (override: env CYNET_WRITE_AUDIT).
-  cynet_api.py get-site-token (--name NAME | --site-guid G) --instance ID     read-only: stores the site install token in
-        /workspace/onboarding/state/secrets/<instance>-cynet-token (chmod 600). Prints only the path and the length, never the token.
-Exit codes: 0 ok, 2 refused/failed a check, 3 configuration missing, 4 API error."""
+  cynet_api.py get-site-token --instance ID        read-only: saves the AlphaCIS Clients site token to /workspace/onboarding/state/secrets/<instance>-cynet-token (0600)
+  cynet_api.py get-install-script --group-name NAME --instance ID    read-only: saves the Windows install command that puts the agent in that group to
+        /workspace/onboarding/state/secrets/<instance>-cynet-install (0600). Only the path is printed.
+Exit codes: 0 ok, 2 refused/failed a check, 3 configuration missing, 4 API error, 5 needs_input (console fallback).
+"""
 import argparse, base64, datetime, json, os, pathlib, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -38,9 +45,12 @@ STEP = 'nc-3.1'
 GUID = r'[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}'
 # The ONLY requests this tool can make. There is no DELETE/PUT anywhere.
 ALLOWED = (('POST', re.compile(r'^/api/v2/login$')),
-           ('POST', re.compile(rf'^/api/v2/sites/{GUID}$')),
            ('GET', re.compile(rf'^/api/v2/sites/{GUID}/all(\?[^\s]*)?$')),
-           ('GET', re.compile(rf'^/api/v2/sites/{GUID}/(windows|mac|linux-rpm|linux-deb)/agent-script$')))
+           ('GET', re.compile(rf'^/api/v2/sites/{GUID}/(windows|mac|linux-rpm|linux-deb)/agent-script(\?[^\s]*)?$')),
+           ('GET', re.compile(r'^/api/settings/scangroups$')),
+           ('POST', re.compile(r'^/api/settings/scangroups$')),
+           ('GET', re.compile(r'^/api/settings/scangroups/\d+/features$')),
+           ('GET', re.compile(r'^/api/hosts\?LastSeen=[^\s]+$')))
 _TOKEN = {}
 
 
@@ -61,11 +71,12 @@ def base():
     return (_read('api_base', False) or 'https://us.api.cynet.com').rstrip('/')
 
 
-def http(method, path, body=None, token=None, retries=3):
+def http(method, path, body=None, token=None, retries=3, headers=None):
     """Whitelisted request. Returns (status, text). Secrets never leave this function except in the request itself."""
     if not any(m == method and rx.match(path) for m, rx in ALLOWED): raise SystemExit(f'refused: {method} {re.sub(GUID, "<guid>", path)} is not an allowed request')
     h = {'Accept': 'application/json', 'Content-Type': 'application/json', 'User-Agent': UA}
     if token: h['Authorization'] = 'Bearer ' + token
+    h.update(headers or {})
     data = json.dumps(body).encode() if body is not None else None
     last = (0, 'no response')
     for i in range(max(1, retries)):
@@ -97,39 +108,77 @@ def token_minutes(tok):
     except Exception: return None
 
 
-def api(method, path, body=None, retries=3):
-    s, t = http(method, path, body, login(), retries)
+def api(method, path, body=None, retries=3, headers=None):
+    s, t = http(method, path, body, login(), retries, headers)
     if s == 401:        # token may have expired: log in once more
-        _TOKEN.clear(); s, t = http(method, path, body, login(), retries)
+        _TOKEN.clear(); s, t = http(method, path, body, login(), retries, headers)
     return s, t
 
 
-def parent_guid(A=None):
-    g = (getattr(A, 'parent_guid', None) or os.environ.get('CYNET_PARENT_SITE_GUID') or _read('parent_site_guid', False)).strip()
+def _guid(A, attr, env, fname, what):
+    g = (getattr(A, attr, None) or os.environ.get(env) or _read(fname, False)).strip()
     if not re.fullmatch(GUID, g):
-        raise Fail(3, {'error': 'parent_site_guid_missing',
-                       'why': 'Cynet does not expose the parent site GUID through the API. Add it (the GUID in the console URL of the "AlphaCIS Clients" site, or from Cynet Support) to ' + str(CFG / 'parent_site_guid') + ', or pass --parent-guid. Until then nc-3.1 stays browser-based.'})
+        raise Fail(3, {'error': fname + '_missing', 'why': f'{what} is not configured: put its GUID in {CFG / fname} (or pass --{attr.replace("_", "-")}).'})
     return g
 
 
-def list_sites(parent, search=None):
+def tenant_guid(A=None): return _guid(A, 'parent_guid', 'CYNET_PARENT_SITE_GUID', 'parent_site_guid', 'The Cynet tenant GUID')
+def clients_guid(A=None): return _guid(A, 'clients_guid', 'CYNET_CLIENTS_SITE_GUID', 'clients_site_guid', 'The AlphaCIS Clients site GUID')
+
+
+def list_sites(parent):
     out, page = [], 1
     while True:
-        q = {'page': page, 'pageSize': 100, 'orderBy': 'name'}
-        if search: q['search'] = search
-        s, t = api('GET', f'/api/v2/sites/{parent}/all?' + urllib.parse.urlencode(q))
-        if s != 200: raise Fail(4, {'error': 'list_sites_failed', 'http': s, 'body': t[:200] if s != 403 else 'forbidden'})
+        s, t = api('GET', f'/api/v2/sites/{parent}/all?' + urllib.parse.urlencode({'page': page, 'pageSize': 100, 'orderBy': 'name'}))
+        if s != 200: raise Fail(4, {'error': 'list_sites_failed', 'http': s, 'hint': 'the tenant GUID is the parent; a child site GUID gives 403'})
         d = json.loads(t); out += d.get('items') or []
         if page >= (d.get('totalPages') or 1): return out
         page += 1
 
 
+def clients_site(A):
+    """The AlphaCIS Clients site (guid + cynetId), read from the tenant's site list."""
+    g = clients_guid(A)
+    m = [x for x in list_sites(tenant_guid(A)) if (x.get('guid') or '').lower() == g.lower()]
+    if not m or not m[0].get('cynetId'): raise Fail(3, {'error': 'clients_site_not_in_tenant', 'guid': g})
+    return m[0]
+
+
+def gapi(method, path, A, body=None, retries=3):
+    """Client-API call (groups, hosts): needs the header client_id = the AlphaCIS Clients site's cynetId."""
+    return api(method, path, body, retries, {'client_id': str(clients_site(A)['cynetId'])})
+
+
+def list_groups(A):
+    s, t = gapi('GET', '/api/settings/scangroups', A)
+    if s != 200: raise Fail(4, {'error': 'list_groups_failed', 'http': s})
+    return json.loads(t)
+
+
+def gslim(x): return {'id': x.get('DbId'), 'name': x.get('Name'), 'platform': {1: 'Windows', 2: 'Linux', 3: 'Mac'}.get(x.get('PlatformType'), x.get('PlatformType')), 'description': x.get('Description')}
 def slim(x): return {k: x.get(k) for k in ('guid', 'name', 'type', 'status', 'billingType')}
 
 
-def exact_matches(name, sites):
-    n = (name or '').strip().casefold()
-    return [slim(x) for x in sites if (x.get('name') or '').strip().casefold() == n]
+def _eq(a, b): return (a or '').strip().casefold() == (b or '').strip().casefold() and bool((a or '').strip())
+def exact_matches(name, items, key='name'): return [x for x in items if _eq(x.get(key), name)]
+
+
+def hosts(A):
+    s, t = gapi('GET', '/api/hosts?LastSeen=' + urllib.parse.quote('2000-01-01 00:00:00'), A)
+    if s != 200: raise Fail(4, {'error': 'hosts_failed', 'http': s})
+    return json.loads(t).get('Entities') or []
+
+
+def group_endpoint_count(name, A=None):
+    """Hosts in the AlphaCIS Clients group named `name` (exact, case-insensitive); None when the group does not exist."""
+    A = A or argparse.Namespace(parent_guid=None, clients_guid=None)
+    if not exact_matches(name, list_groups(A), 'Name'): return None
+    return sum(1 for h in hosts(A) if _eq((h.get('ScanGroupInfo') or {}).get('ScanGroupName'), name))
+
+
+def endpoint_count(name):      # the name botctl agent-rollout looks for
+    try: return group_endpoint_count(name)
+    except SystemExit: return None
 
 
 # ---------- onboarding / Atera reads (separate functions so tests can stub them) ----------
@@ -154,10 +203,15 @@ def audit(rec):
     with open(AUDIT, 'a') as f: f.write(json.dumps(rec) + '\n')
 
 
-def checks(A, parent):
+def console_steps(name):
+    return ('In the Cynet console, open the site "AlphaCIS Clients" > Settings > Groups > Add. Name = "%s" (exactly the Atera customer name), '
+            'Operating System = Windows, "EPP Best Practice" = Yes. Save, then re-queue this step.' % name)
+
+
+def checks(A):
     """All pre-write checks. Returns (result dict, problems list). Read-only."""
     res, bad = {'step': A.step, 'instance': A.instance, 'name': A.name}, []
-    if A.step != STEP: bad.append(f'step {A.step} cannot authorize a Cynet site (only {STEP})')
+    if A.step != STEP: bad.append(f'step {A.step} cannot authorize a Cynet group (only {STEP})')
     if not A.instance: bad.append('--instance is required')
     if bad: return res, bad
     ob = onboarding(A.instance, A.step)
@@ -170,79 +224,111 @@ def checks(A, parent):
     res['approval_source'] = src
     if not src: bad.append('no approval: the step is not ticked in the app and the requester is not covered by the auto-approval policy (' + ob['policy'].get('why', '') + ')')
     if ob['status'] == 'done': bad.append('step is already done')
-    sites = list_sites(parent); dup = exact_matches(A.name, sites)
-    res['existing_sites'] = len(sites); res['duplicates'] = dup
-    if dup: bad.append(f'a Cynet site named {dup[0]["name"]!r} already exists (guid {dup[0]["guid"]}); never create a duplicate')
+    groups = list_groups(A); dup = exact_matches(A.name, groups, 'Name')
+    res['existing_groups'] = len(groups); res['duplicates'] = [gslim(x) for x in dup]
+    if dup: bad.append(f'a Cynet group named {dup[0]["Name"]!r} already exists (id {dup[0]["DbId"]}); never create a duplicate')
     return res, bad
 
 
+REF_SKIP = ('DbId', 'Name', 'Timestamp', 'Description', 'ScannedByAgent')
+
+
+def settings_diff(A, new_id, groups):
+    """Compare the new group's protection settings with a reference client group (the first of MEM / Buckhead America / Carlisle that exists). Read-only."""
+    ref = next((x for n in ('MEM', 'Buckhead America', 'Carlisle') for x in groups if x.get('Name') == n), None)
+    if not ref: return {'reference': None, 'differences': None}
+    def feat(i):
+        s, t = gapi('GET', f'/api/settings/scangroups/{i}/features', A)
+        return json.loads(t) if s == 200 else None
+    a, b = feat(new_id), feat(ref['DbId'])
+    if a is None or b is None: return {'reference': ref['Name'], 'differences': None}
+    return {'reference': ref['Name'], 'differences': sorted(k for k in set(a) | set(b) if k not in REF_SKIP and a.get(k) != b.get(k))}
+
+
 def cmd_create(A):
-    parent = parent_guid(A)
-    site = {'name': A.name, 'type': 'Site', 'billingType': A.billing_type, 'comment': 'Created by the onboarding bot (instance %s)' % A.instance,
-            'contacts': ([{'name': A.contact_name or A.contact_email, 'email': A.contact_email}] if A.contact_email else [])}
-    res, bad = checks(A, parent)
-    req = {'method': 'POST', 'path': f'/api/v2/sites/{parent}', 'body': site}
-    out = {'mode': 'EXECUTE' if A.execute else 'DRY RUN (nothing sent; add --execute to write)', 'request': req, 'checks': res, 'problems': bad}
+    res, bad = checks(A)
+    req = {'method': 'POST', 'path': '/api/settings/scangroups', 'header': 'client_id = cynetId of AlphaCIS Clients', 'body': {'Name': A.name, 'PlatformType': 1}}
+    out = {'mode': 'EXECUTE' if A.execute else 'DRY RUN (nothing sent; add --execute to write)', 'request': req, 'checks': res, 'problems': bad,
+           'console_fallback': console_steps(A.name)}
     if bad:
-        if A.execute: audit({'action': 'create-site', 'outcome': 'refused', 'name': A.name, 'instance': A.instance, 'step': A.step, 'problems': bad})
+        if A.execute: audit({'action': 'create-group', 'outcome': 'refused', 'name': A.name, 'instance': A.instance, 'step': A.step, 'problems': bad})
         raise Fail(2, dict(out, ok=False))
     if not A.execute: print(json.dumps(dict(out, ok=True), indent=1)); return 0
-    s, t = api('POST', req['path'], site, retries=1)          # a create is never blindly retried: a retry could duplicate
-    if s == 400 and 'createSiteInput' in t.lower():           # the published schema wraps the body; fall back only if the API says so
-        if exact_matches(A.name, list_sites(parent)): s, t = 200, ''
-        else: s, t = api('POST', req['path'], {'createSiteInput': site}, retries=1)
-    if s >= 500 or s == 0:                                   # unknown outcome: look before reporting failure
-        if exact_matches(A.name, list_sites(parent)): s = 200
-    found = exact_matches(A.name, list_sites(parent)) if s == 200 else []
-    rec = {'action': 'create-site', 'outcome': 'created' if found else 'failed', 'http': s, 'name': A.name, 'instance': A.instance, 'step': A.step,
+    s, t = gapi('POST', req['path'], A, req['body'], retries=1)       # never blindly retried: a retry could duplicate
+    groups = list_groups(A) if s != 0 else []
+    found = exact_matches(A.name, groups, 'Name')
+    rec = {'action': 'create-group', 'outcome': 'created' if found else 'failed', 'http': s, 'name': A.name, 'instance': A.instance, 'step': A.step,
            'approval_source': res.get('approval_source'), 'requester': res.get('requester'), 'atera_customer_id': res.get('atera_customer_id'),
-           'site_guid': found[0]['guid'] if found else None, 'parent_guid': parent}
+           'group_id': found[0]['DbId'] if found else None}
     if not found: rec['body'] = t[:200]
     audit(rec)
-    if not found: raise Fail(4, dict(out, ok=False, http=s, body=t[:200]))
-    print(json.dumps({'ok': True, 'created': found[0], 'audit': str(AUDIT)}, indent=1)); return 0
+    if not found:
+        raise Fail(5, {'needs_input': True, 'ok': False, 'reason': f'Cynet API did not create the group (http {s}); no site was created', 'console_steps': console_steps(A.name)})
+    d = settings_diff(A, found[0]['DbId'], groups)
+    print(json.dumps({'ok': True, 'created': gslim(found[0]), 'settings_vs_reference_group': d, 'audit': str(AUDIT),
+                      'note': 'If differences are listed, or "EPP Best Practice" cannot be confirmed here, check the group in the console.'}, indent=1)); return 0
+
+
+def _store(A, suffix, text):
+    if not re.fullmatch(r'[A-Za-z0-9._-]+', A.instance or ''): raise Fail(2, {'error': 'bad_instance_id'})
+    SECRETS.mkdir(parents=True, exist_ok=True); os.chmod(SECRETS, 0o700)
+    p = SECRETS / f'{A.instance}-{suffix}'
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as f: f.write(text.rstrip('\n') + '\n')
+    os.chmod(p, 0o600); return p
+
+
+def agent_script(A, group=None):
+    site = clients_guid(A)
+    q = '?' + urllib.parse.urlencode({'groupName': group}) if group else ''
+    s, t = api('GET', f'/api/v2/sites/{site}/windows/agent-script{q}')
+    if s != 200: raise Fail(4, {'error': 'agent_script_failed', 'http': s})
+    return t
 
 
 def cmd_token(A):
-    guid = A.site_guid
-    if not guid:
-        m = exact_matches(A.name, list_sites(parent_guid(A))) if A.name else []
-        if len(m) != 1: raise Fail(2, {'error': 'site_not_found' if not m else 'ambiguous', 'matches': len(m)})
-        guid = m[0]['guid']
-    if not re.fullmatch(GUID, guid): raise Fail(2, {'error': 'bad_site_guid'})
-    if not re.fullmatch(r'[A-Za-z0-9._-]+', A.instance or ''): raise Fail(2, {'error': 'bad_instance_id'})
-    s, t = api('GET', f'/api/v2/sites/{guid}/windows/agent-script')
-    if s != 200: raise Fail(4, {'error': 'agent_script_failed', 'http': s})
-    m = re.search(r'-tkn\s+(' + GUID + ')', t)
+    m = re.search(r'-tkn\s+(' + GUID + ')', agent_script(A))
     if not m: raise Fail(4, {'error': 'token_not_found_in_agent_script'})
-    SECRETS.mkdir(parents=True, exist_ok=True); os.chmod(SECRETS, 0o700)
-    p = SECRETS / f'{A.instance}-cynet-token'
-    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, 'w') as f: f.write(m.group(1) + '\n')
-    os.chmod(p, 0o600)
-    print(json.dumps({'ok': True, 'stored': str(p), 'token_length': len(m.group(1)), 'printed': False,
+    p = _store(A, 'cynet-token', m.group(1))
+    print(json.dumps({'ok': True, 'stored': str(p), 'token_length': len(m.group(1)), 'printed': False, 'scope': 'AlphaCIS Clients site (shared by every client group)',
                       'next': 'put it in the Atera customer field "Cynet Token" only; never in the app, notes or chat'}, indent=1)); return 0
+
+
+def cmd_script(A):
+    if not exact_matches(A.group_name, list_groups(A), 'Name'): raise Fail(2, {'error': 'group_not_found', 'name': A.group_name})
+    t = agent_script(A, A.group_name)
+    m = re.search(r'-group64\s+(\S+?)[\s"`]', t)
+    ok = bool(m) and base64.b64decode(m.group(1) + '=' * (-len(m.group(1)) % 4)).decode('utf-8', 'replace') == A.group_name
+    if not ok: raise Fail(4, {'error': 'group_argument_missing_in_script'})
+    p = _store(A, 'cynet-install', t)
+    print(json.dumps({'ok': True, 'stored': str(p), 'group': A.group_name, 'group_argument_verified': True, 'printed': False}, indent=1)); return 0
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--execute', action='store_true', help='leave dry-run (create-site only)')
-    ap.add_argument('--parent-guid', default=None)
+    ap.add_argument('--execute', action='store_true', help='leave dry-run (create-group only)')
+    ap.add_argument('--parent-guid', default=None, help='tenant GUID'); ap.add_argument('--clients-guid', default=None, help='AlphaCIS Clients site GUID')
     sp = ap.add_subparsers(dest='cmd', required=True)
-    sp.add_parser('auth-check'); sp.add_parser('list-sites')
-    a = sp.add_parser('find-site'); a.add_argument('--name', required=True)
-    a = sp.add_parser('create-site'); a.add_argument('--name', required=True); a.add_argument('--instance', required=True); a.add_argument('--step', required=True)
-    a.add_argument('--contact-name', default=''); a.add_argument('--contact-email', default=''); a.add_argument('--billing-type', choices=['Client', 'TryAndBuy'], default='Client')
-    a = sp.add_parser('get-site-token'); a.add_argument('--name', default=''); a.add_argument('--site-guid', default=''); a.add_argument('--instance', required=True)
+    sp.add_parser('auth-check'); sp.add_parser('list-sites'); sp.add_parser('list-groups')
+    a = sp.add_parser('find-group'); a.add_argument('--name', required=True)
+    a = sp.add_parser('group-endpoint-count'); a.add_argument('--name', required=True)
+    a = sp.add_parser('create-group'); a.add_argument('--name', required=True); a.add_argument('--instance', required=True); a.add_argument('--step', required=True)
+    a = sp.add_parser('get-site-token'); a.add_argument('--instance', required=True)
+    a = sp.add_parser('get-install-script'); a.add_argument('--group-name', required=True); a.add_argument('--instance', required=True)
     A = ap.parse_args(argv)
     if A.cmd == 'auth-check':
         print(json.dumps({'ok': True, 'token_valid_minutes': token_minutes(login()), 'api_base': base()})); return 0
     if A.cmd == 'list-sites':
-        sites = list_sites(parent_guid(A)); print(json.dumps({'count': len(sites), 'sites': [slim(x) for x in sites]}, indent=1)); return 0
-    if A.cmd == 'find-site':
-        m = exact_matches(A.name, list_sites(parent_guid(A))); print(json.dumps({'found': bool(m), 'matches': m}, indent=1)); return 0
-    if A.cmd == 'create-site': return cmd_create(A)
+        sites = list_sites(tenant_guid(A)); print(json.dumps({'count': len(sites), 'sites': [slim(x) for x in sites]}, indent=1)); return 0
+    if A.cmd == 'list-groups':
+        g = list_groups(A); print(json.dumps({'site': 'AlphaCIS Clients', 'count': len(g), 'groups': [gslim(x) for x in g]}, indent=1)); return 0
+    if A.cmd == 'find-group':
+        m = exact_matches(A.name, list_groups(A), 'Name'); print(json.dumps({'found': bool(m), 'matches': [gslim(x) for x in m]}, indent=1)); return 0
+    if A.cmd == 'group-endpoint-count':
+        n = group_endpoint_count(A.name, A); print(json.dumps({'group': A.name, 'found': n is not None, 'endpoint_count': n}, indent=1)); return 0
+    if A.cmd == 'create-group': return cmd_create(A)
     if A.cmd == 'get-site-token': return cmd_token(A)
+    if A.cmd == 'get-install-script': return cmd_script(A)
 
 
 if __name__ == '__main__':
