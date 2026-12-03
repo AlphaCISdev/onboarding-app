@@ -11,7 +11,9 @@
 > `OnboardingInstances`), which Grokbot already reads in `list-queue`. No new lists or columns. Steps for services not in the agreement are set to N/A
 > automatically, with an `[auto]` note, and come back if the service is ticked again.
 
-**Live:** https://alphacisdev.github.io/onboarding-app/ · **Test mode (no sign-in, in-memory):** https://alphacisdev.github.io/onboarding-app/?mock=1
+**Live:** https://alphacisdev.github.io/onboarding-app/
+
+**Test mode:** `?mock=1` is in-memory only (fictional sample data, no SharePoint) and is available on localhost, or if `allowMock` is set in `config.js`. It is turned off on the live site.
 
 A static web app (GitHub Pages, no build step) for running onboardings with shared, live progress.
 
@@ -20,7 +22,7 @@ A static web app (GitHub Pages, no build step) for running onboardings with shar
 - **Customers list + customer page** in the light GitHub-app style: big percent bar, phase cards, steps that wait on earlier steps. **Auto-run Grokbot steps** (per client, default on): when every earlier step in that track's catalog order is done, N/A or Partially complete, `botctl.py auto-queue` (also run each minute by the customer watcher) queues only the single next Grokbot step. A partial nc-4.2 or nc-3.agents (one verified agent in, not every expected endpoint yet) does not block later steps and is re-queued each cycle for a quiet recount. Later steps wait, including when a Team/manual step is up next. Manual and email steps are never queued. Steps already marked done out of order stay done. Held steps (purchases, report recipients, contact writes) become **needs input** until someone approves them. A per-step **Pause** stops auto-run for that step. You can still queue a failed or needs-input step by hand. Grok Bot picks queued steps up with `bot/botctl.py`, does the work and writes back the status and result.
 - **New customer button** (Customers page): name (required), primary domain, main contact name and email (both required) and notes. No address, ZIP or phone. It only records a request in SharePoint (`AteraCustomerId = pending_atera` plus a structured note, and optionally the 25 steps, never queued). Within about a minute Grok Bot creates the Atera customer (`botctl.py watch-customer-requests`, running as a service on the bot's machine, see docs/SETUP.md 6e; each round is `process-customer-requests`: duplicate check by name/domain first, a duplicate changes nothing and shows **Duplicate (needs review)**; otherwise the id is verified and shown as **Ready (Atera #id)**). A request missing the main contact name or email is marked **Needs contact** (`needs_input`) and nothing is created in Atera. Grok Bot then adds the main contact typed into the form (name + e-mail) to the new customer as its contact person, so Atera's own e-mail reaches them; only that contact, only on that customer, and a contact problem is noted without undoing the customer. The browser never talks to Atera and holds no Atera key. If the checkbox "Start the 25-step onboarding now" is off, the customer page offers **Start onboarding** later.
 - **Sign-in** with Microsoft 365 (MSAL, auth code + PKCE). **Shared state** lives in three SharePoint lists (`OnboardingInstances`, `OnboardingSteps`, `OnboardingEvents`) through Microsoft Graph. eTags prevent silent overwrites, and the app refreshes every 45 seconds. No app data is kept in the browser.
-- Without configuration, the site shows a "Not configured yet" screen. `?mock=1` is always available for testing.
+- Without configuration, the site shows a "Not configured yet" screen. Client data is never shown until someone signs in with an allowed account. `?mock=1` is for local testing only.
 
 ## Files
 | File | Purpose |

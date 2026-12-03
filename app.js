@@ -5,7 +5,13 @@
 'use strict';
 const CFG = window.ONB_CONFIG || {};
 const GRAPH = 'https://graph.microsoft.com/v1.0';
-const MOCK = new URLSearchParams(location.search).get('mock') === '1' || window.ONB_FORCE_MOCK === true;
+function mockAllowed() {
+  const host = location.hostname;
+  const local = host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '';
+  return local || CFG.allowMock === true;
+}
+// Test mode is off on the live site unless config.js sets allowMock: true. It never loads SharePoint data.
+const MOCK = mockAllowed() && (new URLSearchParams(location.search).get('mock') === '1' || window.ONB_FORCE_MOCK === true);
 const STATUSES = ['todo', 'in_progress', 'needs_input', 'partial', 'done', 'skipped'];
 const QSTATES = ['queued', 'running', 'completed', 'failed'];
 const TAGS = ['BOT', 'BOT+CLIENT', 'CLIENT', 'MANUAL'];
@@ -233,29 +239,83 @@ class MockStore {
 
 // ---------- auth ----------
 const Auth = {
-  app: null, account: null,
+  app: null, account: null, denied: null, rejected: null,
+  authority() {
+    const tid = String(CFG.tenantId || '');
+    if (!tid || /YOUR_/i.test(tid) || /^(common|organizations|consumers)$/i.test(tid)) {
+      throw new Error('Tenant ID must be locked to the Alpha CIS directory (not common/organizations).');
+    }
+    return 'https://login.microsoftonline.com/' + tid;
+  },
+  request(scopes) {
+    // Authority is always the Alpha CIS tenant. MFA itself is enforced by Entra Conditional Access;
+    // clientCapabilities CP1 lets MSAL honor a claims challenge if Graph/CA requires a step-up.
+    return {scopes, authority: this.authority()};
+  },
   async init() {
+    this.denied = null; this.rejected = null;
     this.app = new msal.PublicClientApplication({
-      auth: {clientId: CFG.clientId, authority: 'https://login.microsoftonline.com/' + CFG.tenantId, redirectUri: CFG.redirectUri || location.origin + location.pathname},
+      auth: {
+        clientId: CFG.clientId,
+        authority: this.authority(),
+        knownAuthorities: ['login.microsoftonline.com'],
+        redirectUri: CFG.redirectUri || (location.origin + location.pathname),
+        clientCapabilities: ['CP1']
+      },
       cache: {cacheLocation: 'localStorage'}   // MSAL token cache only; app state is never stored locally
     });
     await this.app.initialize();
     const r = await this.app.handleRedirectPromise();
-    this.account = (r && r.account) || this.app.getAllAccounts()[0] || null;
-    if (this.account) this.app.setActiveAccount(this.account);
+    const accounts = this.app.getAllAccounts() || [];
+    const cand = (r && r.account) || accounts.find(a => accountAllowed(a).ok) || accounts[0] || null;
+    if (!cand) { this.account = null; return null; }
+    const gate = accountAllowed(cand);
+    if (!gate.ok) {
+      this.denied = gate; this.rejected = cand; this.account = null;
+      try { this.app.setActiveAccount(null); } catch {}
+      return null;
+    }
+    this.account = cand;
+    this.app.setActiveAccount(this.account);
     return this.account;
   },
-  login() { return this.app.loginRedirect({scopes: CFG.scopes}); },
-  logout() { return this.app.logoutRedirect({account: this.account}); },
+  login() { return this.app.loginRedirect(this.request(CFG.scopes)); },
+  logout() { return this.app.logoutRedirect({account: this.account || this.rejected, authority: this.authority()}); },
   async token(scopes) {
-    try { return (await this.app.acquireTokenSilent({scopes, account: this.account})).accessToken; }
-    catch (e) {
-      if (e instanceof msal.InteractionRequiredAuthError) { await this.app.acquireTokenRedirect({scopes, account: this.account}); }
+    if (!this.account || !accountAllowed(this.account).ok) throw new Error('Not signed in with an allowed Alpha CIS account.');
+    try {
+      const res = await this.app.acquireTokenSilent(Object.assign(this.request(scopes), {account: this.account}));
+      if (!tokenFromTenant(res)) throw new Error('The sign-in token is not from the Alpha CIS tenant.');
+      return res.accessToken;
+    } catch (e) {
+      if (e instanceof msal.InteractionRequiredAuthError) {
+        await this.app.acquireTokenRedirect(Object.assign(this.request(scopes), {account: this.account}));
+      }
       throw e;
     }
   },
   name() { return this.account ? (this.account.name || this.account.username) : 'unknown'; }
 };
+
+function jwtPayload(tok) {
+  try {
+    const p = String(tok || '').split('.')[1] || '';
+    const pad = p + '='.repeat((4 - p.length % 4) % 4);
+    return JSON.parse(atob(pad.replace(/-/g, '+').replace(/_/g, '/')));
+  } catch { return null; }
+}
+function tokenFromTenant(res) {
+  const expected = String(CFG.tenantId || '').toLowerCase();
+  if (!expected) return false;
+  const tid = String((res && res.tenantId) || (res && res.account && res.account.tenantId) || (res && res.idTokenClaims && res.idTokenClaims.tid) || '').toLowerCase();
+  const access = res && res.accessToken;
+  const claims = access ? jwtPayload(access) : null;
+  const jwtTid = claims && claims.tid ? String(claims.tid).toLowerCase() : '';
+  if ((tid && tid !== expected) || (jwtTid && jwtTid !== expected)) return false;
+  if (claims && claims.iss && !String(claims.iss).toLowerCase().includes(expected)) return false;
+  // Require a visible tenant id on the result or the access token.
+  return !!(tid === expected || jwtTid === expected);
+}
 
 // ---------- app state ----------
 const S = {open: {}, draft: null, store: null, catalog: null, who: 'unknown', instances: [], steps: [], events: [], cur: null, tog: new Map(), showArch: false, legacy: null, timer: null, busy: false};
@@ -437,6 +497,20 @@ function requesterPolicy(email, acct) {
   const claims = (acct && acct.idTokenClaims) || {}, home = acct && String(acct.homeAccountId || '').split('.').pop();
   if (acct && (claims.acct === 1 || (home && acct.tenantId && home.toLowerCase() !== String(acct.tenantId).toLowerCase()))) return {ok: true, why: 'guest account'};
   return {ok: false, why: ''};
+}
+function accountAllowed(account) {
+  if (!account) return {ok: false, why: 'not signed in'};
+  const expected = String(CFG.tenantId || '').toLowerCase();
+  const tid = String(account.tenantId || (account.idTokenClaims && account.idTokenClaims.tid) || '').toLowerCase();
+  if (!expected || !tid || tid !== expected) {
+    return {ok: false, why: 'This account is not in the Alpha CIS Microsoft 365 tenant.'};
+  }
+  const email = account.username || (account.idTokenClaims && (account.idTokenClaims.preferred_username || account.idTokenClaims.upn)) || '';
+  const pol = requesterPolicy(email, account);
+  if (!pol.ok) {
+    return {ok: false, why: 'Only @alphacis.com accounts and guests invited to the Alpha CIS tenant can use this app.'};
+  }
+  return {ok: true, why: pol.why};
 }
 const policyNow = () => requesterPolicy(S.email, MOCK ? null : Auth.account);
 function stepView(inst, s) {   // merge shared state with the static guide content
@@ -1298,7 +1372,7 @@ function notConfigured() {
     <li>SharePoint site hostname ${/YOUR_/.test(CFG.siteHostname || 'YOUR_') ? '— <b>missing</b>' : '✔'}</li>
     <li>SharePoint site path ${/YOUR_/.test(CFG.sitePath || 'YOUR_') ? '— <b>missing</b>' : '✔'}</li></ul>
     <p>Step-by-step instructions are in <code>docs/SETUP.md</code> in the repository.</p>
-    <p class="note">Want to look around first? Open the <a href="?mock=1">test mode (?mock=1)</a>. It keeps everything in memory and saves nothing.</p>`);
+    <p class="note">Test mode (?mock=1) is available only on localhost, or if <code>allowMock</code> is enabled in <code>config.js</code>. It uses fictional sample data and never talks to SharePoint.</p>`);
   setSync('not configured');
 }
 async function startApp() {
@@ -1333,9 +1407,9 @@ function wireAdmin() {
   };
 }
 async function boot() {
-  try { S.catalog = await (await fetch('catalog.json?v=20261203m', {cache: 'no-store'})).json(); }
+  try { S.catalog = await (await fetch('catalog.json?v=20261203s', {cache: 'no-store'})).json(); }
   catch (e) { screen('<h2>Could not load catalog.json</h2><p>' + esc(e.message) + '</p>'); return; }
-  try { const r = await fetch('catalog-legacy.json?v=20261203m', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
+  try { const r = await fetch('catalog-legacy.json?v=20261203s', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
   wireAdmin(); wireEvents();
   if (MOCK) {
     $('#mode').textContent = 'TEST MODE · in memory · nothing is saved'; $('#mode').classList.remove('hide');
@@ -1344,11 +1418,24 @@ async function boot() {
     return startApp();
   }
   if (!configured()) return notConfigured();
+  if (!mockAllowed() && (new URLSearchParams(location.search).get('mock') === '1' || window.ONB_FORCE_MOCK === true)) {
+    banner('Test mode is turned off on this site. Sign in with your Alpha CIS account.', false);
+  }
   if (!window.msal) { screen('<h2>Sign-in library failed to load</h2><p>Check your network or ad blocker and reload.</p>'); return; }
   try { await Auth.init(); }
   catch (e) { screen('<h2>Sign-in error</h2><p>' + esc(e.message) + '</p><p><a href="./">Try again</a></p>'); return; }
+  if (Auth.denied) {
+    screen(`<h2>Access denied</h2><p>${esc(Auth.denied.why)}</p>
+      <p>Sign out, then sign in with your @alphacis.com account or a guest account invited to the Alpha CIS tenant.</p>
+      <button class="pri" id="deniedout">Sign out</button>`);
+    $('#deniedout').onclick = () => Auth.logout();
+    $('#signout').classList.remove('hide'); $('#signout').onclick = () => Auth.logout();
+    setSync('access denied'); return;
+  }
   if (!Auth.account) {
-    screen(`<h2>Sign in</h2><p>Sign in with your Alpha CIS Microsoft 365 account to see and update onboarding progress.</p><button class="pri" id="signin">Sign in with Microsoft</button>`);
+    screen(`<h2>Sign in</h2><p>Sign in with your Alpha CIS Microsoft 365 account to see and update onboarding progress.</p>
+      <p class="note">Only @alphacis.com accounts and guests invited to the Alpha CIS tenant can use this app. Client data is not shown until you sign in.</p>
+      <button class="pri" id="signin">Sign in with Microsoft</button>`);
     $('#signin').onclick = () => Auth.login(); setSync('signed out'); return;
   }
   S.who = Auth.name(); S.email = (Auth.account && Auth.account.username) || ''; $('#user').textContent = S.who;

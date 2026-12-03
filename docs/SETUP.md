@@ -45,7 +45,10 @@ An existing site works too. Use its hostname and `/sites/<name>` path.
    - `Sites.ReadWrite.All`, which reads and writes list items the *signed-in user* can already access
    - `Sites.Manage.All`, which is only used when an admin clicks **Create lists** (it creates lists and columns)
 10. Click **Grant admin consent for \<your org\>** > **Yes**. The Status column should show green checks.
-11. Optional hardening: **Enterprise applications** > *Alpha CIS Onboarding (web)* > **Properties** > set **Assignment required?** to **Yes**. Then under **Users and groups**, add only your staff, so nobody else in the tenant can sign in.
+11. **Required hardening (do this in Entra, not in the app):**
+    - **Enterprise applications** > *Alpha CIS Onboarding (web)* > **Properties** > set **Assignment required?** to **Yes**. Then under **Users and groups**, assign only the Onboarding (or staff) group, so nobody else in the tenant can sign in to this app.
+    - **Protection** > **Conditional Access** > **+ Create new policy**. Name it e.g. `Require MFA for Onboarding app`. Assign it to the same users or group (or all users). Cloud apps: this enterprise app (or all cloud apps). Grant: **Require multifactor authentication**. Enable the policy. MFA cannot be reliably forced from the app itself; an existing Microsoft session can also skip a prompt until this policy (or Security Defaults) requires it.
+    - Confirm **Security Defaults** are on *or* that the Conditional Access policy above is on. Don't turn Security Defaults off unless CA is already replacing them.
 
 > Delegated permissions never exceed the signed-in user's own SharePoint rights. With `Sites.ReadWrite.All`, a person can only touch lists on sites they already have access to. A narrower option is delegated `Sites.Selected`, but it needs per-site grants and isn't covered here.
 
@@ -176,7 +179,17 @@ If the app keeps showing **Atera customer: on its way** for more than 5 minutes,
 
 ## 7. Test mode
 
-https://alphacisdev.github.io/onboarding-app/?mock=1 runs the whole UI in memory, with no sign-in and no SharePoint. Nothing is saved, and a reload starts empty. Use it for demos and training.
+`?mock=1` runs the whole UI in memory, with no SharePoint and only fictional sample data. Nothing is saved, and a reload starts empty. It is **disabled on the live GitHub Pages site**. Use it on localhost (for example `http://localhost:8000/?mock=1`), or temporarily set `allowMock: true` in `config.js` (do not leave that enabled in production, and never point mock mode at real client data).
+
+## 8. Recommended admin settings (Entra, SharePoint, GitHub)
+
+The app cannot change these. They are what actually keep the tool from being used by "just anyone," and what produce an MFA prompt.
+
+1. **Require MFA** with a Conditional Access policy (step 2.11) or Security Defaults. That is why a sign-in may not currently prompt for MFA: Entra is not asking for it, or the person already has an MFA claim on an existing session.
+2. Set **Assignment required?** to **Yes** on the *Alpha CIS Onboarding (web)* enterprise app and assign only the Onboarding group (step 2.11).
+3. Restrict SharePoint: the lists currently live on the **root** site (`https://alphacis.sharepoint.com`). Break inheritance on `OnboardingInstances`, `OnboardingSteps` and `OnboardingEvents` (or move them to a dedicated site) and grant access only to the Onboarding group. Anyone who can already open that site and sign in could otherwise read or edit client records, because the app uses the signed-in user's own SharePoint rights.
+4. Make the **GitHub repository private**. The AlphaCISdev org is on the GitHub Team plan, which allows GitHub Pages from private repos. The published Pages site is still publicly reachable on Team (private Pages need Enterprise Cloud), so the Microsoft sign-in remains what protects client data. Making the repo private hides the source, catalogs and setup notes from the public.
+5. Keep **Supported account types** on the app registration set to *Accounts in this organizational directory only (Single tenant)*.
 
 ## Troubleshooting
 | Symptom | Fix |

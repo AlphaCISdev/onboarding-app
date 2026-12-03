@@ -20,6 +20,10 @@ window.ONB_CONFIG = {
   // Delegated Graph scopes used for normal work. Sites.Manage.All is requested only when an admin clicks "Create lists".
   scopes: ["User.Read", "Sites.ReadWrite.All"],
   adminScopes: ["Sites.Manage.All"],
+  // Access: only these email domains, plus guests invited to the tenant, may use the app.
+  policyDomains: ["alphacis.com"],
+  // Test mode (?mock=1) is off on the live site. It stays available on localhost. Never enable this to show real client data.
+  allowMock: false,
   // Shared-state refresh interval (seconds), 30-60 recommended.
   refreshSeconds: 45
 };
