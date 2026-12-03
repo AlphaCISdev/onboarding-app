@@ -328,7 +328,9 @@ async function addNoteFrom(el) {
 }
 
 // ---------- catalog lookups (new catalog first, then the frozen legacy catalog for onboardings made from the old 39 steps) ----------
-const FIN = st => st === 'done' || st === 'skipped' || st === 'partial';  // partial unblocks the next step
+const AGENT_PARTIAL_IDS = {'nc-4.2': 1, 'nc-3.agents': 1};
+const isAgentPartial = (id, st) => st === 'partial' && !!AGENT_PARTIAL_IDS[id];
+const FIN = (st, id) => st === 'done' || st === 'skipped' || isAgentPartial(id, st);  // only agent-check partials unblock the next step
 
 function detailObj(s) {
   const d = s && s.detail;
@@ -495,7 +497,7 @@ function waitingOn(inst, v, rows) {
   if (i <= 0) return [];
   return order.slice(0, i).filter(id => {
     const row = rows.get(id) || {};
-    if (FIN(row.status)) return false;
+    if (FIN(row.status, id)) return false;
     if (outOfScope(inst, row) && row.botQueue !== 'running') return false;
     return true;
   });
@@ -538,7 +540,7 @@ function buildSteps(I) {
   const rows = instSteps(I.id), map = new Map(rows.map(s => [s.id, s]));
   const out = rows.map(s => { const v = stepView(I, s); return Object.assign(v, stateOf(I, v, map), {stepN: stepNum(I, map, s.id)}); });
   const byId = new Map(out.map(v => [v.id, v]));
-  const current = orderedIds(I, map).map(id => byId.get(id)).find(v => v && v.state !== 'done' && v.state !== 'na' && v.state !== 'partial');
+  const current = orderedIds(I, map).map(id => byId.get(id)).find(v => v && v.state !== 'done' && v.state !== 'na' && !isAgentPartial(v.id, v.state));
   out.forEach(v => {
     v.current = !!(current && current.id === v.id);
     v.defOpen = ['failed', 'needs', 'working', 'partial'].includes(v.state) || (current && current.id === v.id);
@@ -689,13 +691,13 @@ function stagesOf(I, steps) {
   }
   return out.filter(s => s.steps.length).map((s, i) => Object.assign(s, {n: i + 1}));
 }
-const FINS = st => st === 'done' || st === 'na';
+const FINS = (st, id) => st === 'done' || st === 'na' || isAgentPartial(id, st);
 function stageState(st) {
-  const v = st.steps.map(s => s.state);
-  if (v.every(x => x === 'na')) return 'skip';
-  if (v.every(FINS)) return 'done';
-  if (v.some(x => x === 'failed' || x === 'needs')) return 'failed';
-  if (v.some(x => ['ready', 'working', 'queued', 'done', 'partial'].includes(x))) return 'active';
+  const v = st.steps;
+  if (v.every(s => s.state === 'na')) return 'skip';
+  if (v.every(s => FINS(s.state, s.id))) return 'done';
+  if (v.some(s => s.state === 'failed' || s.state === 'needs')) return 'failed';
+  if (v.some(s => ['ready', 'working', 'queued', 'done', 'partial'].includes(s.state))) return 'active';
   return 'locked';
 }
 function model(I) {
@@ -987,7 +989,7 @@ function stepRow(M, v) {
 }
 function stageHtml(M, s) {
   const v = stageState(s), isCur = M.cur === s && v !== 'done', open = S.open['st-' + s.id] ?? (isCur || v === 'failed');
-  const d = s.steps.filter(x => FINS(x.state)).length, q = (autoRunOf(M.I) ? s.steps.filter(x => x.bot && ['failed', 'needs'].includes(x.state)) : queueable(s.steps)).filter(x => !x.gate || x.approved).length;
+  const d = s.steps.filter(x => FINS(x.state, x.id)).length, q = (autoRunOf(M.I) ? s.steps.filter(x => x.bot && ['failed', 'needs'].includes(x.state)) : queueable(s.steps)).filter(x => !x.gate || x.approved).length;
   const who = s.steps.some(x => x.bot) && s.steps.some(x => x.manual) ? 'Team + Grokbot' : s.steps.some(x => x.bot) ? 'Grokbot' : 'Team';
   const b = M.stages.length && s.id === 'billing' && bill(M.prof) ? `<div class="sm" style="padding:10px 0 2px">First invoice <b>${money(bill(M.prof).total)}</b> · then <b>${money(M.prof.fee)}/mo</b> on the 20th from ${esc(bill(M.prof).rec)}</div>` : '';
   return `<details class="card ${v === 'done' || v === 'skip' ? 'done' : v === 'failed' ? 'failed' : isCur ? 'cur' : ''}" id="st-${s.id}" data-key="st-${s.id}"${open ? ' open' : ''}>
@@ -1000,7 +1002,7 @@ function pageHtml(M) {
   const I = M.I, T = S.catalog.tracks[I.track], p = M.prof;
   const sub = I.track === 'new-client' ? `MSP [${esc(p.type)}] · Atera rank ${rank(p)}${p.start ? ' · starts ' + esc(p.start) : ''}${p.machines ? ' · ' + esc(p.machines) + ' machines' : ''}` : esc(T ? T.title : I.track);
   return `<div class="head"><a href="#/" class="sm">← All clients</a>
-    <div class="headrow"><div><h1>${esc(I.name)}</h1><div class="sm mute">${sub}</div></div>
+    <div class="headrow"><div><h1>${esc(I.name)}</h1><div class="sm mute">${sub}</div>${I.track === 'new-client' ? '<div class="sm mute">Sections run in order; the next section starts only when this one is complete.</div>' : ''}</div>
       <div class="acts">${ateraBadge(I)}<span class="pill ${STATUS_CLS[M.status] || ''}">${esc(M.status)}</span><span class="bigpct">${M.P.percent}%</span></div></div>
     <label class="check autorun"><input type="checkbox" data-autorun="1"${autoRunOf(I) ? ' checked' : ''}> Auto-run Grokbot steps</label>
     ${M.stages.length ? trackerHtml(M, true) : ''}</div>
@@ -1136,7 +1138,7 @@ function wireEvents() {
     if (d.sent) { e.preventDefault(); const st = buildSteps(I).find(x => x.id === d.sent); if (st && !st.current) { toast('Finish the earlier step first'); return; } markEmailSent(d.sent); return; }
     if (d.unsent) { e.preventDefault(); undoEmailSent(d.unsent); return; }
     if (d.ck) { e.preventDefault(); S.open['t-' + d.ck] = true; const labels = {done: 'Marked done', skipped: 'Marked N/A', todo: 'Reopened'}; act(async () => { await setChecklist(d.ck, d.item, d.v); toast(labels[d.v] || 'Updated'); }); return; }
-    if (d.stat) { const id = d.stat; const st = buildSteps(I).find(x => x.id === id); const allow = !st || st.current || d.v === 'todo' || d.v === 'skipped' || (st.state === 'partial' && (d.v === 'done' || d.v === 'partial')); if (!allow) { toast('Finish the earlier step first'); return; } setStatus(id, d.v); if (d.v === 'needs_input') { S.open['t-' + id] = true; setTimeout(() => { const n = document.getElementById('n-' + id); if (n) n.focus(); }, 600); toast('Write what is missing in the notes'); } return; }
+    if (d.stat) { const id = d.stat; const st = buildSteps(I).find(x => x.id === id); if (d.v === 'partial' && !AGENT_PARTIAL_IDS[id]) { toast('Only the Atera and Cynet agent checks can be partially complete'); return; } const allow = !st || st.current || d.v === 'todo' || d.v === 'skipped' || (st.state === 'partial' && (d.v === 'done' || d.v === 'partial')); if (!allow) { toast('Finish the earlier step first'); return; } setStatus(id, d.v); if (d.v === 'needs_input') { S.open['t-' + id] = true; setTimeout(() => { const n = document.getElementById('n-' + id); if (n) n.focus(); }, 600); toast('Write what is missing in the notes'); } return; }
     if (d.appr) { act(() => patchStep(d.appr, {approved: d.v === '1', approvedBy: d.v === '1' ? S.who : ''}, d.v === '1' ? 'approved' : 'approval withdrawn')); return; }
     if (d.unq) { act(() => patchStep(d.unq, {botQueue: autoRunOf(curInst()) ? 'paused' : ''}, autoRunOf(curInst()) ? 'paused auto-run' : 'taken back from Grokbot')); return; }
     if (d.pause) { act(() => patchStep(d.pause, {botQueue: 'paused'}, 'paused auto-run')); return; }
@@ -1331,9 +1333,9 @@ function wireAdmin() {
   };
 }
 async function boot() {
-  try { S.catalog = await (await fetch('catalog.json?v=20261203l', {cache: 'no-store'})).json(); }
+  try { S.catalog = await (await fetch('catalog.json?v=20261203m', {cache: 'no-store'})).json(); }
   catch (e) { screen('<h2>Could not load catalog.json</h2><p>' + esc(e.message) + '</p>'); return; }
-  try { const r = await fetch('catalog-legacy.json?v=20261203l', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
+  try { const r = await fetch('catalog-legacy.json?v=20261203m', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
   wireAdmin(); wireEvents();
   if (MOCK) {
     $('#mode').textContent = 'TEST MODE · in memory · nothing is saved'; $('#mode').classList.remove('hide');

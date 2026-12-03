@@ -24,13 +24,14 @@ Rules enforced here (the web app enforces the same):
     started by the bot, even if an old row still says BOT. list-queue skips them; set-status refuses to queue them.
   * A gate still applies (gate_required=true) only for held steps (purchases, report recipients, contact creation) and for requesters the
     policy does not cover. Such a step cannot be set to done/completed unless Approved is ticked on the row.
-  * list-queue flags blocked steps (waiting_on lists earlier catalog steps that are not done, N/A, or Partially complete). Do not start a blocked step.
-  * Steps run in strict catalog order on each track: a step is runnable only when every earlier step in that track's catalog
-    (the order the guide lists them) is done, partially complete, or skipped/N-A. This replaces depends for gating; depends is kept as information only.
-    auto-queue queues only the single next step, and only if it is a Grokbot step. A Team/manual step blocks later bot steps.
-    Steps already marked done or partially complete out of order stay that way. Status `partial` (Partially complete)
-    counts as complete for gating, so the next step can start. auto-queue also re-queues a partial nc-4.2 or
-    nc-3.agents each cycle so the runner can re-count Atera or Cynet agents.
+  * list-queue flags blocked steps (waiting_on lists earlier catalog steps that are not done, N/A, or a partial agent check). Do not start a blocked step.
+  * Steps run in strict catalog / guide-section order on each track: a step is runnable only when every earlier step in
+    that track's catalog (the order the guide lists them) is done, skipped/N-A, or a partial agent check (nc-4.2 or
+    nc-3.agents only). The next section never starts until every step in the current section is complete under that rule.
+    This replaces depends for gating; depends is kept as information only. auto-queue queues only the single next step,
+    and only if it is a Grokbot step. A Team/manual step blocks later bot steps. Steps already marked done or (for the
+    two agent checks) partially complete out of order stay that way. set-status refuses `partial` on any other step.
+    auto-queue also re-queues a partial nc-4.2 or nc-3.agents each cycle so the runner can re-count Atera or Cynet agents.
 
 Commands:
   health
@@ -58,8 +59,9 @@ Commands:
                                             typed into "+ New client") to the new customer as its contact person, so Atera's own e-mail
                                             reaches them; a contact problem is noted but never undoes the customer. --dry-run only reports.
   auto-queue [--dry-run]                   queue the single next Grokbot step per onboarding (every earlier catalog step done,
-                                            N/A or partial, status todo, Auto-run on, not paused) on active, non-archived
-                                            onboardings. A partial nc-4.2 or nc-3.agents is also re-queued each cycle for a quiet recount and
+                                            N/A, or a partial agent check, status todo, Auto-run on, not paused) on active, non-archived
+                                            onboardings. A later section is not queued while the current section is incomplete.
+                                            A partial nc-4.2 or nc-3.agents is also re-queued each cycle for a quiet recount and
                                             does not block later steps. The requester is the instance creator (auto-policy).
                                             Never queues manual or email steps, never jumps ahead of a Team step, and never
                                             re-queues failed or needs_input (a person re-queues those). Held steps (purchases,
@@ -79,7 +81,10 @@ Commands:
                                             Atera customer name, inside the AlphaCIS Clients site (cynet_api.py
                                             group_endpoint_count / endpoint_count; 'unknown' if that helper is missing).
                                             Prints recommended status (waiting / partial / done) and the result line
-                                            'Atera x/N' or 'Cynet y/N'. Never writes.
+                                            'Atera x/N' or 'Cynet y/N'. Honors /workspace/onboarding/state/test-proxies.json
+                                            (TEST only, read-only stand-in agents; never moves or retags them). Never writes.
+  inventory INSTANCE                       read-only: inventory table from Atera (or a TEST proxy agent). No scripts, no secrets.
+  network INSTANCE                         read-only: network facts visible on the Atera (or TEST proxy) agent. No scans, no installs.
   sync-steps [--instance ID] [--dry-run]   add any catalog steps missing from existing (non-archived, non-legacy)
                                             onboardings, as todo. Also repairs Sort (guide_order) and Title from the catalog
                                             on existing non-custom rows; never changes Status, queue or result. --instance limits to one.
@@ -98,7 +103,8 @@ import requests
 GRAPH = 'https://graph.microsoft.com/v1.0'
 WHO = 'Grok Bot'
 STATUSES = ['todo', 'in_progress', 'needs_input', 'partial', 'done', 'skipped']
-COMPLETE = ('done', 'skipped', 'partial')  # sequential gating: partial unblocks the next step
+COMPLETE = ('done', 'skipped')  # N/A. A partial agent check (PARTIAL_OK_STEPS only) also counts as complete.
+PARTIAL_OK_STEPS = ('nc-4.2', 'nc-3.agents')
 QSTATES = ['queued', 'running', 'completed', 'failed', 'paused']
 BOT_TAGS = ('BOT', 'BOT+CLIENT')
 LIVE_CATALOG = 'https://alphacisdev.github.io/onboarding-app/catalog.json'
@@ -404,6 +410,49 @@ NEW_CLIENT_GUIDE_ORDER = [
     'nc-6.reports',
 ]
 
+# Must match NC_STAGES in app.js. A later section must not start until every step in earlier sections is complete.
+NEW_CLIENT_STAGES = [
+    ('intake', ('nc-1.1', 'nc-1.2', 'nc-4.access')),
+    ('accounts', ('nc-2.1', 'nc-1.3', 'nc-1.4', 'nc-3.handoff', 'nc-3.6')),
+    ('billing', ('nc-2.invoice', 'nc-2.5')),
+    ('rollout', ('nc-4.1', 'nc-4.2', 'nc-4.12')),
+    ('cynet', ('nc-3.1', 'nc-3.2', 'nc-3.3', 'nc-3.agents')),
+    ('assess', ('nc-4.inventory', 'nc-4.network', 'nc-4.docs')),
+    ('migration', ('nc-5.1', 'nc-5.2', 'nc-5.3', 'nc-5.voip')),
+    ('reports', ('nc-6.reports',)),
+]
+
+
+def status_complete(sid, row=None, status=None):
+    '''Done, N/A (skipped), or a partial agent check (nc-4.2 / nc-3.agents only).'''
+    st = status if status is not None else (row or {}).get('Status')
+    if st in COMPLETE:
+        return True
+    return st == 'partial' and sid in PARTIAL_OK_STEPS
+
+
+def stage_index(sid):
+    for i, (_name, ids) in enumerate(NEW_CLIENT_STAGES):
+        if sid in ids:
+            return i
+    return None
+
+
+def earlier_section_incomplete(sid, rows, track):
+    '''Step ids in earlier guide sections that are not yet complete. New Client only.'''
+    if track != 'new-client':
+        return []
+    idx = stage_index(sid)
+    if not idx:
+        return []
+    out = []
+    for _name, ids in NEW_CLIENT_STAGES[:idx]:
+        for x in ids:
+            r = rows.get(x)
+            if r and not status_complete(x, row=r):
+                out.append(x)
+    return out
+
 
 def _catalog_ids(cat, leg, track, rows):
     """Step ids in the track's catalog/guide display order. Use the legacy catalog when the onboarding still has old-only step ids."""
@@ -432,21 +481,27 @@ def ordered_step_ids(cat, leg, track, rows):
 
 
 def waiting_on(cat, leg, track, d, rows, sid=None):
-    """Earlier steps in catalog order that are not done, skipped, or partial. depends is informational and is not used for gating.
-    rows: StepId -> row for the same instance. Missing catalog steps (not on this onboarding) are ignored."""
+    """Earlier steps in catalog / section order that are not complete (done, N/A, or a partial agent check).
+    depends is informational and is not used for gating. rows: StepId -> row for the same instance.
+    Missing catalog steps (not on this onboarding) are ignored. A later section waits on any incomplete
+    step in an earlier section."""
     sid = sid or (d or {}).get('id')
     if not sid:
         return []
     order = ordered_step_ids(cat, leg, track, rows)
-    if sid not in order:
-        return []
-    return [x for x in order[:order.index(sid)] if (rows.get(x) or {}).get('Status') not in COMPLETE]
+    earlier = []
+    if sid in order:
+        earlier = [x for x in order[:order.index(sid)] if not status_complete(x, row=rows.get(x))]
+    for x in earlier_section_incomplete(sid, rows, track):
+        if x not in earlier:
+            earlier.append(x)
+    return earlier
 
 
 def next_open_step(cat, leg, track, rows):
-    """First step in catalog order that is not done, skipped, or partial, or None if the onboarding is complete."""
+    """First step in catalog order that is not complete (done, N/A, or a partial agent check), or None."""
     for sid in ordered_step_ids(cat, leg, track, rows):
-        if (rows.get(sid) or {}).get('Status') not in COMPLETE:
+        if not status_complete(sid, row=rows.get(sid)):
             return sid
     return None
 
@@ -668,7 +723,7 @@ def _maybe_queue_bot_step(g, cat, leg, i, s, sid, who, dry_run, queued, held):
     _enqueue(g, i, s, sid, who, dry_run, queued, held)
 
 
-PARTIAL_RECHECK_STEPS = ('nc-4.2', 'nc-3.agents')
+PARTIAL_RECHECK_STEPS = PARTIAL_OK_STEPS
 
 
 def _requeue_partial_rollout(g, i, rows, who, dry_run, queued):
@@ -696,7 +751,10 @@ def _requeue_partial_rollout(g, i, rows, who, dry_run, queued):
 
 
 def auto_queue_steps(g, dry_run=False):
-    """Set BotQueue=queued on the single next Grokbot step (or needs_input if held / uncovered). Also re-queues a partial nc-4.2 or nc-3.agents for a recount. Never queues manual/email steps, later steps, or failed/needs_input/paused."""
+    """Set BotQueue=queued on the single next Grokbot step (or needs_input if held / uncovered).
+    The next section is never queued until every step in the current section is done, N/A, or a
+    partial agent check (nc-4.2 / nc-3.agents only). Also re-queues a partial nc-4.2 or nc-3.agents
+    for a recount. Never queues manual/email steps, later steps, or failed/needs_input/paused."""
     cat, leg = catalog(), legacy_catalog()
     insts = {i['OnbInstanceId']: i for i in g.items('instances')}
     allrows = {}
@@ -712,7 +770,9 @@ def auto_queue_steps(g, dry_run=False):
         rows = allrows.get(iid, {})
         who = requester(i, None)
         sid = next_open_step(cat, leg, i.get('Track'), rows)
-        if sid:
+        # Section gate: do not queue a step in a later section while any earlier-section step is incomplete.
+        # (next_open_step already walks guide order; this is an explicit check in case order and stages drift.)
+        if sid and not earlier_section_incomplete(sid, rows, i.get('Track')):
             _maybe_queue_bot_step(g, cat, leg, i, rows[sid], sid, who, dry_run, queued, held)
         _requeue_partial_rollout(g, i, rows, who, dry_run, queued)
     return {'ok': True, 'dry_run': dry_run, 'queued': queued, 'needs_input': held, 'skipped_instances': skipped}
@@ -1039,6 +1099,8 @@ def main():
             i = instance(g, A.instance); d = detail(catalog(), i.get('Track'), s, legacy_catalog()); man = is_manual(s, d)
             if man and A.queue in ('queued', 'running'):
                 raise SystemExit(f"refused: {A.step} is a manual step (a person does it; all client emails are sent by hand). The bot never queues or starts it.")
+            if A.status == 'partial' and A.step not in PARTIAL_OK_STEPS:
+                raise SystemExit(f"refused: only nc-4.2 and nc-3.agents may be marked partial (a partial agent check counts as complete). Use done or skipped (N/A).")
             gi = gate_info(g, i, s, d, man, catalog()); gated = gi['gate'] and not s.get('Approved')
             if A.status == 'done':
                 open_ck = checklist_open_items(d, s)
