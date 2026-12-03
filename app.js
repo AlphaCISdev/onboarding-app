@@ -388,24 +388,64 @@ function stepView(inst, s) {   // merge shared state with the static guide conte
   v.def = d;
   return v;
 }
-function depDone(inst, dep, rows) {
-  const r = rows.get(dep);
-  if (r) return FIN(r.status);
-  const d = catStep(inst.track, dep);               // a merged step that an old onboarding does not have: use the old steps it replaced
-  if (d && d.merged_from && d.merged_from.length) return d.merged_from.map(x => rows.get(x)).filter(Boolean).every(x => FIN(x.status));
-  return true;
+function catalogIds(track, rows) {
+  // Prefer the current catalog's guide/display order. Use the legacy 39-step order when this onboarding still has old-only step ids.
+  // New Client uses the 8-stage order (NC_STAGES / guide_order), not the order of objects in catalog.json. depends is informational only.
+  const t = S.catalog.tracks[track] || {};
+  const neu = (t.steps || []).map(s => s.id);
+  const old = (((S.legacy && S.legacy.tracks && S.legacy.tracks[track]) || {}).steps || []).map(s => s.id);
+  const inst = new Set([...rows.keys()]);
+  if (old.some(id => inst.has(id) && !neu.includes(id))) return old;
+  const staged = (typeof NC_STAGES !== 'undefined' && track === 'new-client') ? NC_STAGES.flatMap(st => st.ids) : [];
+  const explicit = (t.guide_order && t.guide_order.length) ? t.guide_order : staged;
+  if (explicit.length) {
+    const have = new Set(neu);
+    return explicit.filter(id => have.has(id)).concat(neu.filter(id => !explicit.includes(id)));
+  }
+  return neu.length ? neu : old;
+}
+function orderedIds(inst, rows) {
+  const seen = new Set(), out = [];
+  catalogIds(inst.track, rows).forEach(id => { if (rows.has(id) && !seen.has(id)) { out.push(id); seen.add(id); } });
+  const rest = [...rows.keys()].filter(id => !seen.has(id)).sort((a, b) => {
+    const ra = rows.get(a) || {}, rb = rows.get(b) || {};
+    return (ra.sort - rb.sort) || String(a).localeCompare(String(b));
+  });
+  return out.concat(rest);
+}
+function stepNum(inst, rows, sid) {
+  const ids = catalogIds(inst.track, rows);
+  const i = ids.indexOf(sid);
+  if (i >= 0) return i + 1;
+  const j = orderedIds(inst, rows).indexOf(sid);
+  return j >= 0 ? j + 1 : 0;
+}
+function waitingOn(inst, v, rows) {
+  const order = orderedIds(inst, rows);
+  const i = order.indexOf(v.id);
+  if (i <= 0) return [];
+  return order.slice(0, i).filter(id => !FIN((rows.get(id) || {}).status));
+}
+function waitLabel(inst, rows, waiting) {
+  if (!waiting.length) return '';
+  const id = waiting[0];
+  const n = stepNum(inst, rows, id);
+  return 'Waiting on step ' + n + ': ' + stepTitle(inst, id);
 }
 function stateOf(inst, v, rows) {
-  const waiting = (v.depends || []).filter(dep => !depDone(inst, dep, rows));
+  const waiting = waitingOn(inst, v, rows);
   let state;
   if (v.status === 'done') state = 'done';
   else if (v.status === 'skipped') state = 'na';
+  else if (waiting.length) {
+    if (v.status === 'in_progress' || v.botQueue === 'running') state = 'working';
+    else state = 'blocked';
+  }
   else if (v.botQueue === 'failed') state = 'failed';
   else if (v.status === 'needs_input') state = 'needs';
   else if (v.status === 'in_progress' || v.botQueue === 'running') state = 'working';
   else if (v.botQueue === 'paused') state = 'paused';
   else if (v.botQueue === 'queued') state = 'queued';
-  else if (waiting.length) state = 'blocked';
   else state = 'ready';
   return {state, waiting};
 }
@@ -413,9 +453,13 @@ const instSteps = id => S.steps.filter(s => s.instanceId === id).sort((a, b) => 
 const curInst = () => S.instances.find(i => i.id === S.cur);
 function buildSteps(I) {
   const rows = instSteps(I.id), map = new Map(rows.map(s => [s.id, s]));
-  const out = rows.map(s => { const v = stepView(I, s); return Object.assign(v, stateOf(I, v, map)); });
-  const next = out.find(v => ['failed', 'needs', 'working', 'ready'].includes(v.state));
-  out.forEach(v => { v.defOpen = ['failed', 'needs', 'working'].includes(v.state) || (next && next.id === v.id); });
+  const out = rows.map(s => { const v = stepView(I, s); return Object.assign(v, stateOf(I, v, map), {stepN: stepNum(I, map, s.id)}); });
+  const byId = new Map(out.map(v => [v.id, v]));
+  const current = orderedIds(I, map).map(id => byId.get(id)).find(v => v && v.state !== 'done' && v.state !== 'na');
+  out.forEach(v => {
+    v.current = !!(current && current.id === v.id);
+    v.defOpen = ['failed', 'needs', 'working'].includes(v.state) || (current && current.id === v.id);
+  });
   return out;
 }
 function progress(steps) {
@@ -430,10 +474,10 @@ function custStatus(P, steps) {
   if (P.done > 0 || steps.some(s => s.state === 'working' || s.state === 'queued')) return 'In progress';
   return 'Not started';
 }
-const nextStep = steps => steps.find(s => ['failed', 'needs', 'working', 'queued', 'ready'].includes(s.state));
+const nextStep = steps => steps.find(s => s.current) || steps.find(s => ['failed', 'needs', 'working', 'queued', 'ready'].includes(s.state));
 const bar = (p, big) => `<div class="bar ${big ? 'big' : ''} ${p === 100 ? 'complete' : ''}" role="progressbar" aria-valuenow="${p}" aria-valuemin="0" aria-valuemax="100"><i style="width:${p}%"></i></div>`;
 const ownerPills = v => `<span class="pill ${TAG_CLS[v.tag] || 'owner-team'}">${TAG_LABEL[v.tag] || 'Team'}</span>${v.withClient && v.tag !== 'CLIENT' ? ' <span class="pill owner-client">+ client</span>' : ''}`;
-const queueable = steps => steps.filter(s => s.bot && ['ready', 'failed'].includes(s.state));
+const queueable = steps => steps.filter(s => s.bot && s.current && ['ready', 'failed'].includes(s.state));
 
 
 // =====================================================================================================
@@ -564,8 +608,7 @@ function model(I) {
   let status = custStatus(P, steps);
   if (steps.some(s => s.state === 'queued' || s.state === 'working') && status === 'In progress') status = 'With Grokbot';
   if (needDetails && status !== 'Needs attention') status = steps.length ? 'Waiting on details' : 'Not started';
-  const order = stages.flatMap(s => s.steps);
-  const next = order.find(s => s.state === 'failed' || s.state === 'needs') || order.find(s => s.state === 'ready') || order.find(s => s.state === 'working' || s.state === 'queued');
+  const next = steps.find(s => s.current) || stages.flatMap(s => s.steps).find(s => s.state === 'failed' || s.state === 'needs' || s.state === 'ready' || s.state === 'working' || s.state === 'queued');
   const cur = next ? stages.find(s => s.steps.includes(next)) : stages.find(s => !['done', 'skip'].includes(stageState(s)));
   return {I, steps, stages, P, prof, needDetails, status, next, cur};
 }
@@ -707,6 +750,8 @@ function sentInfo(v) {
 const sentLabel = info => info ? `Sent by ${info.by || 'someone'} on ${fmtSent(info.at)}` : '';
 function markEmailSent(id) {
   const s = findStep(id); if (!s) return;
+  const I = curInst();
+  if (I && !(buildSteps(I).find(x => x.id === id) || {}).current) { toast('Finish the earlier step first'); return; }
   const at = nowIso();
   const line = `Email sent by hand. sent_by: ${S.who}; sent_at: ${at}`;
   setStatus(id, 'done', {notes: appendNote(s.notes, line), what: `email marked as sent. sent_by: ${S.who}; sent_at: ${at}`});
@@ -736,7 +781,7 @@ function mailHtml(v, m, sent) {
   const left = [...new Set((m.subject + m.body).match(/\[[A-Z ]{4,}\]/g) || [])];
   const mark = sent
     ? `<span class="sent-by">${esc(sentLabel(sent))}</span><button type="button" class="small" data-unsent="${esc(v.id)}">Undo</button>`
-    : `<button type="button" class="pri" data-sent="${esc(v.id)}">Mark as sent</button>`;
+    : (v.current ? `<button type="button" class="pri" data-sent="${esc(v.id)}">Mark as sent</button>` : '');
   return `<div class="mail"><div class="mh"><div><b>To:</b> ${esc(m.to || '(no address yet: add it in Client & agreement)')}</div><div><b>Subject:</b> <span data-subj="${esc(v.id)}">${esc(m.subject)}</span></div></div>
     ${m.note || left.length ? `<div class="mn">${left.length ? `Still to fill in: ${esc(left.join(', '))}. ` : ''}${esc(m.note)}</div>` : ''}
     <textarea id="m-${esc(v.id)}" data-mailbody="${esc(v.id)}" rows="${Math.min(14, m.body.split('\n').length + 1)}" aria-label="Email body">${esc(m.body)}</textarea>
@@ -750,8 +795,8 @@ function stepBody(M, v) {
   if (rb && M.I.track === 'new-client') parts.push(`<label for="eq-${esc(v.id)}">${rb.label}<select id="eq-${esc(v.id)}" data-equip="${esc(v.id)}" style="max-width:420px"><option value="">Choose…</option>${Object.keys(rb.opts).map(o => `<option${M.prof['eq_' + rb.k] === o ? ' selected' : ''}>${esc(o)}</option>`).join('')}</select></label>`);
   const m = mailOf(M, v) || (mail && !rb ? {to: '', subject: v.title, body: '', note: ''} : null);
   if (m) parts.push(mailHtml(v, m, sent)); else if (rb) parts.push('<div class="sm mute">Pick the equipment to get the email to the old provider.</div>');
-  if (v.gate && !closed) parts.push(`<div class="held"><b>${v.hold ? 'Held for approval.' : 'Approval needed.'}</b> ${esc(v.gateLabel)} ${v.approved ? `<span class="pill p-ok">Approved by ${esc(v.approvedBy || '')}</span> <button class="small" data-appr="${esc(v.id)}" data-v="0">Withdraw</button>` : `<button class="small pri" data-appr="${esc(v.id)}" data-v="1">Approve</button>`}</div>`);
-  else if (v.autoOk && !closed) parts.push(`<div class="sm mute">No approval needed (${esc(v.autoWhy)} requester). Duplicate checks still stop the change.</div>`);
+  if (v.gate && !closed && v.current) parts.push(`<div class="held"><b>${v.hold ? 'Held for approval.' : 'Approval needed.'}</b> ${esc(v.gateLabel)} ${v.approved ? `<span class="pill p-ok">Approved by ${esc(v.approvedBy || '')}</span> <button class="small" data-appr="${esc(v.id)}" data-v="0">Withdraw</button>` : `<button class="small pri" data-appr="${esc(v.id)}" data-v="1">Approve</button>`}</div>`);
+  else if (v.autoOk && !closed && v.current) parts.push(`<div class="sm mute">No approval needed (${esc(v.autoWhy)} requester). Duplicate checks still stop the change.</div>`);
   if (v.botResult) parts.push(`<div><b class="lbl">Grokbot result</b><pre class="res">${esc(v.botResult)}</pre></div>`);
   const how = (v.bot ? L('What Grokbot does', v.method, 'g') : '') + L(v.bot ? 'To do it by hand' : 'Steps', v.guide);
   if (how) parts.push(`<div class="how">${how}</div>`);
@@ -759,16 +804,17 @@ function stepBody(M, v) {
   if (v.done) parts.push(`<div class="doneline"><b>Done when:</b> ${esc(v.done)}</div>`);
   parts.push(`<div><b class="lbl">Notes</b>${notesHtml(v.notes || '', `data-key="${esc(v.id)}" id="n-${esc(v.id)}"`)}</div>`);
   const b = [];
-  if (v.state === 'blocked') parts.push(`<div class="sm mute">Waiting on: ${v.waiting.map(w => esc(stepTitle(M.I, w))).join(', ')}</div>`);
+  if (v.state === 'blocked') parts.push(`<div class="sm mute">${esc(waitLabel(M.I, new Map(M.steps.map(s => [s.id, s])), v.waiting))}</div>`);
   if (mail && sent) {
     b.push(`<span class="sent-by">${esc(sentLabel(sent))}</span><button type="button" class="small" data-unsent="${esc(v.id)}">Undo</button>`);
   } else if (v.state === 'done') {
     b.push(`<button type="button" class="small" data-stat="${esc(v.id)}" data-v="todo">Reopen</button>`);
-  } else {
-    if (v.state === 'na') b.push(`<button type="button" class="small" data-stat="${esc(v.id)}" data-v="todo">Reopen</button>`);
+  } else if (v.state === 'na') {
+    b.push(`<button type="button" class="small" data-stat="${esc(v.id)}" data-v="todo">Reopen</button>`);
+  } else if (v.current) {
     if (v.state === 'paused') {
       b.push(`<button type="button" class="small" data-resume="${esc(v.id)}">Resume</button>`);
-    } else if (v.state !== 'na') {
+    } else {
       if (v.bot && v.botQueue === 'queued') b.push(`<button type="button" class="small" data-pause="${esc(v.id)}">Pause</button>`);
       else if (v.bot && v.state === 'ready') {
         if (autoRunOf(M.I)) b.push(`<button type="button" class="small" data-pause="${esc(v.id)}">Pause</button>`);
@@ -787,14 +833,14 @@ function stepRow(M, v) {
   const key = 't-' + v.id, cls = STEP_CLS[v.state] || '', mail = isMailStep(v);
   const auto = v.state === 'na' && String(v.notes || '').includes(AUTO_SKIP);
   const sent = mail && v.state === 'done' ? (sentInfo(v) || (v.statusBy || v.statusAt ? {by: v.statusBy || 'someone', at: v.statusAt} : null)) : null;
-  const sub = v.state === 'na' ? (auto ? "Not in this client's agreement" : 'Marked N/A') : v.state === 'blocked' ? 'Waiting on: ' + v.waiting.map(w => stepTitle(M.I, w)).join(', ')
+  const sub = v.state === 'na' ? (auto ? "Not in this client's agreement" : 'Marked N/A') : v.state === 'blocked' ? waitLabel(M.I, new Map(M.steps.map(s => [s.id, s])), v.waiting)
     : v.state === 'paused' ? 'Paused — Grokbot will not start this until you resume it' : v.state === 'queued' ? 'Queued for Grokbot' : v.state === 'working' ? 'Grokbot is working on it' : v.state === 'failed' ? 'Grokbot could not finish: open for the result'
     : v.state === 'needs' ? 'Needs input' + (parseNotes(v.notes).slice(-1)[0] ? ': ' + parseNotes(v.notes).slice(-1)[0].text.split('\n')[0] : '')
     : v.state === 'done' && sent ? sentLabel(sent)
     : v.state === 'done' ? (String(v.botResult || '').split('\n')[0] || (v.statusBy ? `Done by ${v.statusBy} ${fmt(v.statusAt)}` : 'Done'))
     : v.gate && !v.approved ? 'Waiting for approval' : mail || v.email || mailOf(M, v) ? 'Email ready to send' : v.bot && autoRunOf(M.I) ? 'Grokbot will start this automatically' : v.bot ? 'Ready for Grokbot' : 'Ready';
   if (v.id === 'nc-3.handoff' && !['done', 'na', 'blocked', 'failed', 'needs', 'paused'].includes(v.state)) sub = handoffWait(M.I);
-  const mark = mail && v.state !== 'done' ? ` <button type="button" class="small pri" data-sent="${esc(v.id)}">Mark as sent</button>` : '';
+  const mark = mail && v.current && v.state !== 'done' ? ` <button type="button" class="small pri" data-sent="${esc(v.id)}">Mark as sent</button>` : '';
   const open = S.open[key] ?? (mail && v.state !== 'done');
   return `<details class="task ${cls}" data-key="${key}" id="${key}"${open ? ' open' : ''}><summary><span class="dot">${v.state === 'done' ? '✓' : cls === 'failed' ? '!' : ''}</span><span><span class="caret">▸</span>${esc(v.title)}</span>${owner(v)}<span class="sub">${esc(sub)}${mark}</span></summary>
     <div class="tbody">${stepBody(M, v)}</div></details>`;
@@ -926,16 +972,16 @@ function wireEvents() {
       await copyText(body); location.href = `mailto:${to}?subject=${encodeURIComponent(subj)}`;
       toast('The email is long, so the text was copied. Paste it into the new message.'); return;
     }
-    if (d.sent) { e.preventDefault(); markEmailSent(d.sent); return; }
+    if (d.sent) { e.preventDefault(); const st = buildSteps(I).find(x => x.id === d.sent); if (st && !st.current) { toast('Finish the earlier step first'); return; } markEmailSent(d.sent); return; }
     if (d.unsent) { e.preventDefault(); undoEmailSent(d.unsent); return; }
-    if (d.stat) { const id = d.stat; setStatus(id, d.v); if (d.v === 'needs_input') { S.open['t-' + id] = true; setTimeout(() => { const n = document.getElementById('n-' + id); if (n) n.focus(); }, 600); toast('Write what is missing in the notes'); } return; }
+    if (d.stat) { const id = d.stat; const st = buildSteps(I).find(x => x.id === id); if (d.v !== 'todo' && st && !st.current) { toast('Finish the earlier step first'); return; } setStatus(id, d.v); if (d.v === 'needs_input') { S.open['t-' + id] = true; setTimeout(() => { const n = document.getElementById('n-' + id); if (n) n.focus(); }, 600); toast('Write what is missing in the notes'); } return; }
     if (d.appr) { act(() => patchStep(d.appr, {approved: d.v === '1', approvedBy: d.v === '1' ? S.who : ''}, d.v === '1' ? 'approved' : 'approval withdrawn')); return; }
     if (d.unq) { act(() => patchStep(d.unq, {botQueue: autoRunOf(curInst()) ? 'paused' : ''}, autoRunOf(curInst()) ? 'paused auto-run' : 'taken back from Grokbot')); return; }
     if (d.pause) { act(() => patchStep(d.pause, {botQueue: 'paused'}, 'paused auto-run')); return; }
     if (d.resume) { act(() => patchStep(d.resume, {botQueue: ''}, 'resumed auto-run')); return; }
     if (d.q) {
       const M = model(I); let list = queueable(M.steps).filter(x => !x.gate || x.approved);
-      if (d.q === 'one') list = M.steps.filter(s => s.id === d.step && s.bot && ['ready', 'failed', 'needs'].includes(s.state));
+      if (d.q === 'one') list = M.steps.filter(s => s.id === d.step && s.current && s.bot && ['ready', 'failed', 'needs'].includes(s.state));
       if (d.q === 'stage') { const st = M.stages.find(s => s.id === d.stage); list = list.filter(s => st && st.steps.includes(s)); }
       act(async () => { await queueSteps(list); toast(`Queued ${list.length} step${list.length === 1 ? '' : 's'} for Grokbot`); }); return;
     }

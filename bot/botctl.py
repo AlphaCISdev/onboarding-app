@@ -24,7 +24,11 @@ Rules enforced here (the web app enforces the same):
     started by the bot, even if an old row still says BOT. list-queue skips them; set-status refuses to queue them.
   * A gate still applies (gate_required=true) only for held steps (purchases, report recipients, contact creation) and for requesters the
     policy does not cover. Such a step cannot be set to done/completed unless Approved is ticked on the row.
-  * list-queue flags blocked steps (waiting_on lists the steps they depend on). Do not start a blocked step.
+  * list-queue flags blocked steps (waiting_on lists earlier catalog steps that are not done or N/A). Do not start a blocked step.
+  * Steps run in strict catalog order on each track: a step is runnable only when every earlier step in that track's catalog
+    (the order the guide lists them) is done or skipped/N-A. This replaces depends for gating; depends is kept as information only.
+    auto-queue queues only the single next step, and only if it is a Grokbot step. A Team/manual step blocks later bot steps.
+    Steps already marked done out of order stay done.
 
 Commands:
   health
@@ -47,10 +51,11 @@ Commands:
                                             nothing, adds no address/ZIP/phone. Then it adds the request's main contact (the name and e-mail
                                             typed into "+ New client") to the new customer as its contact person, so Atera's own e-mail
                                             reaches them; a contact problem is noted but never undoes the customer. --dry-run only reports.
-  auto-queue [--dry-run]                   queue ready Grokbot steps (waiting_on satisfied, status todo, Auto-run on, not paused)
-                                            on active, non-archived onboardings. The requester is the instance creator (auto-policy).
-                                            Never queues manual or email steps, and never re-queues failed or needs_input (a person
-                                            re-queues those). Held steps (purchases, report recipients, contact
+  auto-queue [--dry-run]                   queue the single next Grokbot step per onboarding (every earlier catalog step done or
+                                            N/A, status todo, Auto-run on, not paused) on active, non-archived onboardings.
+                                            The requester is the instance creator (auto-policy). Never queues manual or email
+                                            steps, never jumps ahead of a Team step, and never re-queues failed or needs_input
+                                            (a person re-queues those). Held steps (purchases, report recipients, contact
                                             writes) and requesters the policy does not cover are set to needs_input, not queued.
                                             --dry-run reports and changes nothing.
   watch-customer-requests [--every 60] [--max 5] [--dry-run]
@@ -313,17 +318,64 @@ def gate_info(g, i, s, d, man, cat=None):
     return {'gated': True, 'gate': not auto, 'hold': hold, 'requester': req, 'auto_policy': (f'{req} ({pol["why"]})' if auto else '')}
 
 
-def waiting_on(cat, leg, track, d, rows):
-    """Dependencies of this step that are not done/skipped. rows: StepId -> row for the same instance."""
-    out = []
-    for dep in d.get('depends') or []:
-        r = rows.get(dep)
-        if r is not None: ok = r.get('Status') in ('done', 'skipped')
-        else:
-            dd, _ = find_def(cat, None, track, dep)
-            ok = all(rows[m].get('Status') in ('done', 'skipped') for m in dd.get('merged_from', []) if m in rows)   # no row and no replaced rows -> ignore
-        if not ok: out.append(dep)
-    return out
+# New Client guide order (the 8-stage order the app displays). Sequential gating uses this, not the
+# order of objects in catalog.json, and not `depends` (depends stays on the catalog as information only).
+NEW_CLIENT_GUIDE_ORDER = [
+    'nc-1.1', 'nc-1.2', 'nc-4.access',
+    'nc-2.1', 'nc-1.3', 'nc-1.4', 'nc-3.handoff', 'nc-3.6',
+    'nc-2.invoice', 'nc-2.5',
+    'nc-4.1', 'nc-4.2', 'nc-4.12',
+    'nc-3.1', 'nc-3.2', 'nc-3.3',
+    'nc-4.inventory', 'nc-4.network', 'nc-4.docs',
+    'nc-5.1', 'nc-5.2', 'nc-5.3', 'nc-5.voip',
+    'nc-6.reports',
+]
+
+
+def _catalog_ids(cat, leg, track, rows):
+    """Step ids in the track's catalog/guide display order. Use the legacy catalog when the onboarding still has old-only step ids."""
+    t = ((cat or {}).get('tracks', {}).get(track) or {})
+    new_ids = [s['id'] for s in t.get('steps', [])]
+    old_ids = [s['id'] for s in ((leg or {}).get('tracks', {}).get(track) or {}).get('steps', [])]
+    inst = set(rows or [])
+    if inst & (set(old_ids) - set(new_ids)):
+        return old_ids
+    explicit = t.get('guide_order') or (NEW_CLIENT_GUIDE_ORDER if track == 'new-client' else [])
+    if explicit:
+        have = set(new_ids)
+        return [x for x in explicit if x in have] + [x for x in new_ids if x not in explicit]
+    return new_ids or old_ids
+
+
+def ordered_step_ids(cat, leg, track, rows):
+    """Instance step ids in that track's catalog order. Custom / extra steps come last, by Sort."""
+    seen, out = set(), []
+    for sid in _catalog_ids(cat, leg, track, rows):
+        if sid in rows and sid not in seen:
+            out.append(sid); seen.add(sid)
+    rest = [sid for sid in rows if sid not in seen]
+    rest.sort(key=lambda s: ((rows[s] or {}).get('Sort') or 0, s or ''))
+    return out + rest
+
+
+def waiting_on(cat, leg, track, d, rows, sid=None):
+    """Earlier steps in catalog order that are not done/skipped. depends is informational and is not used for gating.
+    rows: StepId -> row for the same instance. Missing catalog steps (not on this onboarding) are ignored."""
+    sid = sid or (d or {}).get('id')
+    if not sid:
+        return []
+    order = ordered_step_ids(cat, leg, track, rows)
+    if sid not in order:
+        return []
+    return [x for x in order[:order.index(sid)] if (rows.get(x) or {}).get('Status') not in ('done', 'skipped')]
+
+
+def next_open_step(cat, leg, track, rows):
+    """First step in catalog order that is not done or skipped, or None if the onboarding is complete."""
+    for sid in ordered_step_ids(cat, leg, track, rows):
+        if (rows.get(sid) or {}).get('Status') not in ('done', 'skipped'):
+            return sid
+    return None
 
 
 def slim(s): return {k: s.get(k) for k in ('StepId', 'Title', 'Section', 'StepGroup', 'Tag', 'Auto', 'Status', 'BotQueue', 'ApprovalRequired', 'Approved', 'ApprovedBy', 'BotResult', 'Notes', 'UpdatedByName', 'UpdatedAtIso')}
@@ -483,7 +535,7 @@ def auto_run_enabled(i):
 
 
 def auto_queue_steps(g, dry_run=False):
-    """Set BotQueue=queued on ready Grokbot steps (or needs_input for held / uncovered requesters). Never queues manual/email steps, or failed/needs_input/paused."""
+    """Set BotQueue=queued on the single next Grokbot step (or needs_input if held / uncovered). Never queues manual/email steps, later steps, or failed/needs_input/paused."""
     cat, leg = catalog(), legacy_catalog()
     insts = {i['OnbInstanceId']: i for i in g.items('instances')}
     allrows = {}
@@ -498,59 +550,59 @@ def auto_queue_steps(g, dry_run=False):
             continue
         rows = allrows.get(iid, {})
         who = requester(i, None)
-        for sid, s in rows.items():
-            d = detail(cat, i.get('Track'), s, leg)
-            man = is_manual(s, d) if not s.get('IsCustom') else s.get('Tag') not in BOT_TAGS
-            if man:
+        sid = next_open_step(cat, leg, i.get('Track'), rows)
+        if not sid:
+            continue
+        s = rows[sid]
+        d = detail(cat, i.get('Track'), s, leg)
+        man = is_manual(s, d) if not s.get('IsCustom') else s.get('Tag') not in BOT_TAGS
+        if man:
+            continue
+        tag = s.get('Tag')
+        if not s.get('IsCustom') and d.get('lock_tag') and d.get('tag'):
+            tag = d.get('tag')
+        if tag not in BOT_TAGS:
+            continue
+        st = (s.get('Status') or 'todo').strip()
+        bq = (s.get('BotQueue') or '').strip()
+        if st != 'todo':
+            continue
+        if bq in ('queued', 'running', 'completed', 'failed', 'paused'):
+            continue
+        s2 = dict(s)
+        if who and not (s2.get('ApprovedBy') or '').strip():
+            s2['ApprovedBy'] = who
+        gi = gate_info(g, i, s2, d, man, cat)
+        rec = {'instance': iid, 'name': i.get('Title'), 'step': sid, 'title': s.get('Title'), 'requester': who or None}
+        if gi['hold'] or gi['gate']:
+            why = ('it is a held step (purchase / report recipients / contact creation)' if gi['hold']
+                   else f"the requester ({who or 'unknown'}) is not covered by the auto-approval policy")
+            rec.update(outcome='needs_input', reason=why)
+            held.append(rec)
+            if dry_run:
                 continue
-            tag = s.get('Tag')
-            if not s.get('IsCustom') and d.get('lock_tag') and d.get('tag'):
-                tag = d.get('tag')
-            if tag not in BOT_TAGS:
+            def go(iid=iid, sid=sid, who=who, why=why):
+                cur = step(g, iid, sid)
+                note = f'Auto-run did not queue this step: {why}. Approve it in the app; a person then re-queues it.'
+                g.update('steps', cur, {'Status': 'needs_input', 'StatusBy': WHO, 'StatusAtIso': now(), 'BotQueue': '',
+                    'ApprovedBy': who or cur.get('ApprovedBy') or '', 'BotResult': 'approve: ' + why,
+                    'UpdatedByName': WHO, 'UpdatedAtIso': now(),
+                    'Notes': ((cur.get('Notes') or '') + '\n' + f'[{now()} {WHO}] {note}').strip()})
+            with_retry(go)
+            event(g, iid, sid, 'auto-run: needs input — ' + why[:180])
+        else:
+            rec['outcome'] = 'queued'
+            queued.append(rec)
+            if dry_run:
                 continue
-            st = (s.get('Status') or 'todo').strip()
-            bq = (s.get('BotQueue') or '').strip()
-            if st != 'todo':
-                continue
-            if bq in ('queued', 'running', 'completed', 'failed', 'paused'):
-                continue
-            wait = waiting_on(cat, leg, i.get('Track'), d, rows)
-            if wait:
-                continue
-            s2 = dict(s)
-            if who and not (s2.get('ApprovedBy') or '').strip():
-                s2['ApprovedBy'] = who
-            gi = gate_info(g, i, s2, d, man, cat)
-            rec = {'instance': iid, 'name': i.get('Title'), 'step': sid, 'title': s.get('Title'), 'requester': who or None}
-            if gi['hold'] or gi['gate']:
-                why = ('it is a held step (purchase / report recipients / contact creation)' if gi['hold']
-                       else f"the requester ({who or 'unknown'}) is not covered by the auto-approval policy")
-                rec.update(outcome='needs_input', reason=why)
-                held.append(rec)
-                if dry_run:
-                    continue
-                def go(iid=iid, sid=sid, who=who, why=why):
-                    cur = step(g, iid, sid)
-                    note = f'Auto-run did not queue this step: {why}. Approve it in the app; a person then re-queues it.'
-                    g.update('steps', cur, {'Status': 'needs_input', 'StatusBy': WHO, 'StatusAtIso': now(), 'BotQueue': '',
-                        'ApprovedBy': who or cur.get('ApprovedBy') or '', 'BotResult': 'approve: ' + why,
-                        'UpdatedByName': WHO, 'UpdatedAtIso': now(),
-                        'Notes': ((cur.get('Notes') or '') + '\n' + f'[{now()} {WHO}] {note}').strip()})
-                with_retry(go)
-                event(g, iid, sid, 'auto-run: needs input — ' + why[:180])
-            else:
-                rec['outcome'] = 'queued'
-                queued.append(rec)
-                if dry_run:
-                    continue
-                def go(iid=iid, sid=sid, who=who):
-                    cur = step(g, iid, sid)
-                    note = f'Auto-queued for Grokbot. Requester: {who or "(none)"} (instance creator).'
-                    g.update('steps', cur, {'BotQueue': 'queued', 'ApprovedBy': who or cur.get('ApprovedBy') or '',
-                        'UpdatedByName': WHO, 'UpdatedAtIso': now(),
-                        'Notes': ((cur.get('Notes') or '') + '\n' + f'[{now()} {WHO}] {note}').strip()})
-                with_retry(go)
-                event(g, iid, sid, f'auto-queued (requester {who})')
+            def go(iid=iid, sid=sid, who=who):
+                cur = step(g, iid, sid)
+                note = f'Auto-queued for Grokbot. Requester: {who or "(none)"} (instance creator).'
+                g.update('steps', cur, {'BotQueue': 'queued', 'ApprovedBy': who or cur.get('ApprovedBy') or '',
+                    'UpdatedByName': WHO, 'UpdatedAtIso': now(),
+                    'Notes': ((cur.get('Notes') or '') + '\n' + f'[{now()} {WHO}] {note}').strip()})
+            with_retry(go)
+            event(g, iid, sid, f'auto-queued (requester {who})')
     return {'ok': True, 'dry_run': dry_run, 'queued': queued, 'needs_input': held, 'skipped_instances': skipped}
 
 
@@ -649,7 +701,7 @@ def main():
             d = detail(cat, i.get('Track'), s, leg); man = is_manual(s, d)
             if man:   # never hand a manual step (client email, physical work) to the bot, whatever the old row says
                 print(f"skipped manual step {s.get('StepId')} in {i['OnbInstanceId']}: a person does this one. Unqueue it in the app.", file=sys.stderr); continue
-            wait = waiting_on(cat, leg, i.get('Track'), d, allrows.get(i['OnbInstanceId'], {}))
+            wait = waiting_on(cat, leg, i.get('Track'), d, allrows.get(i['OnbInstanceId'], {}), s.get('StepId'))
             gi = gate_info(g, i, s, d, man, cat); gate = gi['gate']
             out.append(dict(slim(s), instance=i['OnbInstanceId'], instance_name=i.get('Title'), track=i.get('Track'), atera_customer_id=atera_info(i)[0], atera_status=atera_info(i)[1],
                             instance_notes=i.get('Notes'), method=d.get('method', []), inputs=d.get('inputs', []), done=d.get('done', ''), human=d.get('human', ''),
@@ -672,7 +724,7 @@ def main():
             d, src = find_def(cat, leg, i.get('Track'), s.get('StepId')); d = detail(cat, i.get('Track'), s, leg) if s.get('IsCustom') else d
             man = is_manual(s, d) if not s.get('IsCustom') else s.get('Tag') not in BOT_TAGS
             gi = gate_info(g, i, s, d, man, cat); gate = gi['gate']
-            steps.append(dict(slim(s), manual=man, gate_required=gate, hold=gi['hold'], requester=gi['requester'], auto_policy=gi['auto_policy'], gate_label=d.get('gate_label', '') if gate else '', waiting_on=waiting_on(cat, leg, i.get('Track'), d, rows),
+            steps.append(dict(slim(s), manual=man, gate_required=gate, hold=gi['hold'], requester=gi['requester'], auto_policy=gi['auto_policy'], gate_label=d.get('gate_label', '') if gate else '', depends=d.get('depends', []), waiting_on=waiting_on(cat, leg, i.get('Track'), d, rows, s.get('StepId')),
                               definition=src, new_id=(legmap.get(s.get('StepId')) if src == 'legacy' else None)))
         out = {'id': i['OnbInstanceId'], 'name': i.get('Title'), 'track': i.get('Track'), 'atera_customer_id': atera_info(i)[0], 'atera_status': atera_info(i)[1], 'notes': i.get('Notes'),
                'archived': bool(i.get('Archived')), 'auto_run': auto_run_enabled(i), 'progress': progress(st), 'steps': steps}
@@ -733,8 +785,10 @@ def main():
                                'CreatedByName': WHO, 'CreatedAtIso': ts, 'UpdatedByName': WHO, 'UpdatedAtIso': ts})
         custom = A.track == 'custom'
         reqs = []
+        order = _catalog_ids(cat, None, A.track, {s['id']: {} for s in t['steps']})
+        rank = {sid: n for n, sid in enumerate(order)}
         for n, s in enumerate(t['steps']):
-            f = {'Title': s['title'], 'OnbInstanceId': iid, 'StepId': s['id'], 'Sort': s.get('sort', n), 'Section': s['section'], 'StepGroup': s.get('group'),
+            f = {'Title': s['title'], 'OnbInstanceId': iid, 'StepId': s['id'], 'Sort': rank.get(s['id'], s.get('sort', n)), 'Section': s['section'], 'StepGroup': s.get('group'),
                  'Tag': s['tag'], 'Auto': s.get('auto', ''), 'ApprovalRequired': bool(s.get('approval')), 'Approved': False, 'Status': 'todo', 'BotQueue': '',
                  'BotResult': '', 'Notes': '', 'IsCustom': custom,
                  'Detail': json.dumps({k: s.get(k) for k in ('guide', 'method', 'inputs', 'done', 'human')}) if custom else ''}
