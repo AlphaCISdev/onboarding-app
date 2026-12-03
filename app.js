@@ -629,6 +629,7 @@ function boardHtml() {
 }
 
 // ---------- client page ----------
+const handoffWait = I => 'Waiting for the client to reply with subject: IT Information Document - ' + (I && I.name ? I.name : '[CLIENT NAME]');
 function nextHtml(M) {
   if (M.steps.length && M.P.applicable && M.P.done === M.P.applicable) return '<div class="next ok"><b>All steps done. Onboarding complete.</b></div>';
   if (M.needDetails) return `<div class="next"><span><b>Next up</b><br>Fill in the client details from the signed contract and click Confirm details. The emails, invoice amounts and Grokbot's instructions fill in from them.</span><a href="#" class="btn small" data-jump="setup">Go to details</a></div>`;
@@ -638,7 +639,8 @@ function nextHtml(M) {
   const auto = autoRunOf(M.I);
   const what = s.state === 'failed' ? 'Grokbot could not finish: ' : s.state === 'needs' ? 'Needs input: ' : s.state === 'queued' ? 'Waiting for Grokbot to pick up: ' : s.state === 'working' ? 'Grokbot is working on: ' : s.state === 'paused' ? 'Paused: ' : (s.bot && auto && s.state === 'ready') ? 'Grokbot will start this automatically: ' : s.bot ? 'Ready for Grokbot: ' : '';
   const run = s.bot && ((auto && ['failed', 'needs'].includes(s.state)) || (!auto && ['ready', 'failed', 'needs'].includes(s.state))) && !s.gate ? `<button class="btn small" data-q="one" data-step="${esc(s.id)}">Run Grokbot</button>` : '';
-  return `<div class="next${bad ? ' bad' : ''}"><span><b>Next up · ${st ? `${st.n}. ${esc(st.title)}` : ''}</b><br>${esc(what + s.title)}</span><span class="acts">${run}<a href="#" class="btn small" data-jump="t-${esc(s.id)}">Go to it</a></span></div>`;
+  const extra = (s.id === 'nc-3.handoff' && !bad) ? '<br>' + esc(handoffWait(M.I)) : '';
+  return `<div class="next${bad ? ' bad' : ''}"><span><b>Next up · ${st ? `${st.n}. ${esc(st.title)}` : ''}</b><br>${esc(what + s.title)}${extra}</span><span class="acts">${run}<a href="#" class="btn small" data-jump="t-${esc(s.id)}">Go to it</a></span></div>`;
 }
 function ateraHtml(M) {
   const I = M.I, a = ateraState(I); let h = '';
@@ -684,6 +686,7 @@ function ctxHtml(M, v) {
     case 'nc-4.1': { const l = installLink(M); return l ? `<div class="link"><b>Install link</b><code>${esc(l)}</code><button class="small" data-copy="${esc(l)}">Copy</button></div>` : ''; }
     case 'nc-4.2': return p.machines ? `<div class="kv"><div><span>Expected machines</span>${esc(p.machines)}</div><div><span>Users</span>${esc(p.users || '-')}</div></div>` : '<div class="mute">Add the number of machines in Client & agreement so Grokbot can compare the count.</div>';
     case 'nc-6.reports': return `<div class="kv"><div><span>Atera</span>System at a Glance, Customer Health, Agent Health</div><div><span>Cynet</span>${svcList(p).includes('cynet') ? 'Monthly security summary' : 'Not in scope'}</div><div><span>Schedule</span>1st of every month</div><div><span>Sent to</span>${esc(p.contact || '-')}<br>${esc(p.email || 'no email on file')}</div></div>`;
+    case 'nc-3.handoff': return `<div class="snote">${esc(handoffWait(I))}</div>`;
   }
   return '';
 }
@@ -790,6 +793,7 @@ function stepRow(M, v) {
     : v.state === 'done' && sent ? sentLabel(sent)
     : v.state === 'done' ? (String(v.botResult || '').split('\n')[0] || (v.statusBy ? `Done by ${v.statusBy} ${fmt(v.statusAt)}` : 'Done'))
     : v.gate && !v.approved ? 'Waiting for approval' : mail || v.email || mailOf(M, v) ? 'Email ready to send' : v.bot && autoRunOf(M.I) ? 'Grokbot will start this automatically' : v.bot ? 'Ready for Grokbot' : 'Ready';
+  if (v.id === 'nc-3.handoff' && !['done', 'na', 'blocked', 'failed', 'needs', 'paused'].includes(v.state)) sub = handoffWait(M.I);
   const mark = mail && v.state !== 'done' ? ` <button type="button" class="small pri" data-sent="${esc(v.id)}">Mark as sent</button>` : '';
   const open = S.open[key] ?? (mail && v.state !== 'done');
   return `<details class="task ${cls}" data-key="${key}" id="${key}"${open ? ' open' : ''}><summary><span class="dot">${v.state === 'done' ? '✓' : cls === 'failed' ? '!' : ''}</span><span><span class="caret">▸</span>${esc(v.title)}</span>${owner(v)}<span class="sub">${esc(sub)}${mark}</span></summary>

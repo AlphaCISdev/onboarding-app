@@ -93,21 +93,22 @@
      ],
      "email": {
       "subject": "Access and information we need to get started",
-      "note": "Replace [CLIENT CONTACT], [CLIENT NAME] and [YOUR NAME]. Attach the intake questionnaire. Credentials must never be sent by plain email.",
-      "body": "Hello [CLIENT CONTACT],\n\nTo finish setting up support for [CLIENT NAME], we need two things from you.\n\n1. Admin access (please do not email passwords)\n- Microsoft 365: accept our admin / partner relationship invite, or add us as a Global Admin\n- Firewall and Wi-Fi: SonicWall / UniFi, or whichever you use\n- Backup, internet provider, VoIP phone system and domain registrar accounts\n\n2. The attached intake questionnaire\n- Business information, key applications, vendors, printers, phones and pain points\n- A copy of your latest internet and phone bills\n\nReply to support@bestit.help with the completed questionnaire, or ask us any questions. Thank you!\n\n[YOUR NAME]"
+      "note": "Replace [CLIENT CONTACT], [CLIENT NAME] and [YOUR NAME]. Attach the intake questionnaire. Ask the client to reply to support@bestit.help with the subject \"IT Information Document - [CLIENT NAME]\" and the document attached. Credentials must never be sent by plain email.",
+      "body": "Hello [CLIENT CONTACT],\n\nTo finish setting up support for [CLIENT NAME], we need the following from you.\n\n1. Admin access (please do not email passwords)\n- Microsoft 365: accept our admin / partner relationship invite, or add us as a Global Admin\n- Firewall and Wi-Fi: SonicWall / UniFi, or whichever you use\n- Backup, internet provider, VoIP phone system and domain registrar accounts\n\n2. The attached intake questionnaire\n- Business information, key applications, vendors, printers, phones and pain points\n- A copy of your latest internet and phone bills\n\n3. Your IT Information Document\nPlease reply to support@bestit.help with the subject \"IT Information Document - [CLIENT NAME]\" and attach the document. This opens a ticket so we can file it.\n\nReply to support@bestit.help with the completed questionnaire, or ask us any questions. Thank you!\n\n[YOUR NAME]"
      },
      "method": [],
      "inputs": [
       "portals in scope (M365, firewall, backup, ISP, VoIP, domain registrar)",
       "client contact"
      ],
-     "done": "Request sent; admin access granted for each portal in scope; questionnaire returned. Credentials are never written to the app, notes or logs.",
+     "done": "Request sent; admin access granted for each portal in scope; questionnaire returned. The IT Information Document is returned by a reply to support@bestit.help with that subject. Credentials are never written to the app, notes or logs.",
      "human": "Send the email by hand. Client accepts the admin invites and returns the questionnaire. If Grokbot should read a portal, sign in on the box once (MFA).",
      "guide": [
       "Click Copy text, attach the intake questionnaire, fill in the placeholders and send it yourself.",
+      "Ask the client to reply to support@bestit.help with the subject \"IT Information Document - [CLIENT NAME]\" and the document attached.",
       "Client accepts the Microsoft 365 / GDAP and vendor invites.",
       "Sign in on the box browser once for any portal Grokbot should read (MFA).",
-      "Tick this step when access is granted and the questionnaire is back. The documentation step summarizes the answers."
+      "Tick this step when access is granted and the questionnaire is back. The IT Information Document is picked up from the Atera ticket (nc-3.handoff)."
      ],
      "section": "Client communication (manual: Team sends, Grokbot never emails)",
      "group": null,
@@ -564,17 +565,18 @@
       "nc-3.5"
      ],
      "inputs": [],
-     "done": "Document is in the Atera shared folder; Non-secret information entered in Atera.",
-     "human": "Outgoing provider or client returns the document. Passwords are entered by a person (next step); Grokbot never reads or types secrets.",
+     "done": "Document is in the Atera Shared Customer Folder; non-secret info is in the Client Overview KB. The result names the Atera ticket number.",
+     "human": "The client (or outgoing provider) replies to support@bestit.help with subject 'IT Information Document - <client>' and the document attached. Passwords are entered by a person (next step); Grokbot never reads or types secrets.",
      "guide": [
-      "[Upload document] Atera > Customers > client > Attachments / Shared folder > Upload.",
-      "[Enter non-secret info] Copy the non-secret sections into the Client Overview KB article."
+      "Run find-it-document (or in Atera, open the customer's tickets titled IT Information Document and download the attachment).",
+      "Upload the file to Atera > Customers > client > Shared Customer Folder.",
+      "Copy only the non-secret sections into the Client Overview KB article. Never copy passwords."
      ],
      "method": [
-      "[Upload document] Watch the mailbox (read-only search) for the returned IT Information Document; download it to the box.",
-      "[Upload document] Computer-use: upload to Atera > customer > Shared Customer Folder.",
-      "[Enter non-secret info] Extract non-secret info (ISP, domain registrar, vendors, LOB apps, network ranges) and add it to the Client Overview KB article (nc-4.11) via computer-use.",
-      "Grokbot never copies passwords or secrets anywhere."
+      "Run botctl.py find-it-document <instance> (read-only; uses the Atera API via atera_check key handling). It lists tickets for this customer's Atera id, created after the onboarding started, whose title contains 'IT Information Document' (case-insensitive) and that have an attachment. If the API returns a downloadable attachment, the helper saves the newest file under /workspace/onboarding/state/docs/<instance>/. If it only returns a ticket id or link, open that ticket in the signed-in Atera browser (computer-use) and download the attachment.",
+      "If nothing is found, leave this step queued and wait quietly: do not set needs_input and do not message anyone. Re-check on the next cycle.",
+      "When the document is found: computer-use to upload it to Atera > customer > Shared Customer Folder. Extract non-secret info (ISP, domain registrar, vendors, LOB apps, network ranges) and add it to the Client Overview KB article (nc-4.11) via computer-use. Never copy passwords or secrets anywhere.",
+      "Mark this step done with the Atera ticket number in the result."
      ],
      "section": "Deployment & assessment",
      "group": "Handoff & documentation",

@@ -61,6 +61,13 @@ Commands:
                                             Run it as a service on the bot's machine (docs/SETUP.md, 6e).
   policy-check EMAIL                        who the auto-approval policy covers (domain / guest); read-only
   catalog-info [--track new-client]        offline: step list (owner, manual, gate, depends) and the old-id -> new-id map; needs no env vars
+  find-it-document INSTANCE                read-only: list Atera tickets for the instance's customer created after the
+                                            instance date whose title contains "IT Information Document" and that have an
+                                            attachment. Downloads the newest file to /workspace/onboarding/state/docs/<instance>/
+                                            when the Atera API returns a downloadable URL; otherwise returns the ticket id and
+                                            link so the runner can open it in the signed-in Atera browser. If nothing is found,
+                                            prints found=false, waiting=true (leave the step queued; do not set needs_input).
+                                            Never prints the Atera token or attachment download URLs.
 Output is JSON. Requires: pip install requests
 """
 import argparse, datetime, json, os, pathlib, random, re, string, sys, time
@@ -574,6 +581,30 @@ def watch_customer_requests(A):
         except KeyboardInterrupt: return
 
 
+
+ATERA_CHECK = pathlib.Path('/workspace/onboarding/atera_check.py')
+DOCS_DIR = pathlib.Path('/workspace/onboarding/state/docs')
+
+
+def atera():
+    """Load the read-only Atera helper that owns the key handling. Never print the token."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('atera_check', ATERA_CHECK)
+    m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); return m
+
+
+def find_it_document_cmd(g, iid, dest=''):
+    i = instance(g, iid)
+    cid, st = atera_info(i)
+    if st != 'ready' or not str(cid).isdigit():
+        return {'found': False, 'waiting': False, 'reason': 'no_atera_customer',
+                'instance': i.get('OnbInstanceId'), 'atera_customer_id': cid, 'atera_status': st}
+    dest_dir = pathlib.Path(dest) if dest else (DOCS_DIR / i['OnbInstanceId'])
+    out = atera().find_it_document(int(cid), after_iso=i.get('CreatedAtIso'), dest_dir=dest_dir)
+    out['instance'] = i.get('OnbInstanceId')
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest='cmd', required=True)
@@ -593,6 +624,7 @@ def main():
     a = sp.add_parser('watch-customer-requests'); a.add_argument('--every', type=int, default=60); a.add_argument('--max', type=int, default=5)
     a.add_argument('--dry-run', action='store_true'); a.add_argument('--rounds', type=int, default=0, help=argparse.SUPPRESS)
     sp.add_parser('catalog-info').add_argument('--track', default='new-client')
+    a = sp.add_parser('find-it-document'); a.add_argument('instance'); a.add_argument('--dest', default='')
     A = ap.parse_args(); out = None
     if A.cmd == 'catalog-info':   # offline: no SharePoint, no env vars
         print(json.dumps(catalog_info(catalog(), legacy_catalog(), A.track), indent=1)); return
@@ -685,6 +717,8 @@ def main():
         out = auto_queue_steps(g, dry_run=A.dry_run)
     elif A.cmd == 'process-customer-requests':
         out = process_customer_requests(g, dry_run=A.dry_run, max_creates=A.max)
+    elif A.cmd == 'find-it-document':
+        out = find_it_document_cmd(g, A.instance, dest=A.dest)
     elif A.cmd == 'archive':
         def go():
             i = instance(g, A.instance)
