@@ -17,6 +17,12 @@ window.ONB_CONFIG = {
     steps: "OnboardingSteps",
     events: "OnboardingEvents"
   },
+  // Known list GUIDs on the root site. Used to tell "no access" from "list missing", and to hide Create lists.
+  listIds: {
+    instances: "3b1931a7-22a5-4dd4-9646-879109f71c1c",
+    steps: "b7de5456-7bab-452e-a62e-d5dae8f02142",
+    events: "af85397c-ad1e-4a83-969c-d59489fc85ae"
+  },
   // Delegated Graph scopes used for normal work. Sites.Manage.All is requested only when an admin clicks "Create lists".
   scopes: ["User.Read", "Sites.ReadWrite.All"],
   adminScopes: ["Sites.Manage.All"],

@@ -82,9 +82,47 @@ function fromItem(kind, item) {
   return o;
 }
 
+// Visibility of a SharePoint list for the signed-in user.
+// Graph's GET /sites/{id}/lists omits lists the user cannot read, so an empty result looks like "missing".
+function classifyListVisibility({inCollection, probeStatus, knownId}) {
+  if (inCollection || probeStatus === 200) return 'ok';
+  if (probeStatus === 403) return 'forbidden';
+  if (knownId) return 'notfound-known';
+  if (probeStatus === 404) return 'notfound';
+  return 'hidden';
+}
+function listsAccessState(accessByKey, isOwner, knownIdsConfigured) {
+  const keys = Object.keys(accessByKey || {});
+  const missing = keys.filter(k => accessByKey[k] !== 'ok');
+  if (!missing.length) return 'ok';
+  const allUnknown = missing.every(k => accessByKey[k] === 'notfound');
+  const allKnownGone = missing.every(k => accessByKey[k] === 'notfound-known');
+  if (knownIdsConfigured) {
+    if (isOwner && allKnownGone) return 'missing-confirm';
+    return 'no-access';
+  }
+  if (isOwner && allUnknown) return 'missing-create';
+  return 'no-access';
+}
+function listsKnownConfigured() {
+  return !!(CFG.listIds && Object.keys(CFG.lists || {}).every(k => CFG.listIds[k]));
+}
+function showAdmin(show) {
+  const btn = $('#adminbtn'), panel = $('#admin');
+  if (!btn || !panel) return;
+  if (show) {
+    btn.classList.remove('hide');
+    btn.onclick = () => panel.classList.toggle('hide');
+  } else {
+    btn.classList.add('hide');
+    panel.classList.add('hide');
+  }
+}
+const LISTS_NO_ACCESS = "You don't have access to the onboarding lists yet. Ask Allen (a site owner) to give you Edit access to the AlphaCIS SharePoint site's onboarding lists.";
+
 // ---------- Graph store ----------
 class GraphStore {
-  constructor(auth) { this.auth = auth; this.siteId = null; this.listIds = {}; this.missingCols = []; }
+  constructor(auth) { this.auth = auth; this.siteId = null; this.listIds = {}; this.missingCols = []; this.listAccess = {}; this.isOwner = false; }
   async req(method, path, body, extra = {}) {
     const token = await this.auth.token(extra.scopes || CFG.scopes);
     const headers = {Authorization: 'Bearer ' + token, Accept: 'application/json', Prefer: 'HonorNonIndexedQueriesWarningMayFailRandomly'};
@@ -97,6 +135,13 @@ class GraphStore {
     if (!r.ok) { const e = new Error((j.error && j.error.message) || ('HTTP ' + r.status)); e.status = r.status; throw e; }
     return j;
   }
+  async reqStatus(method, path, extra = {}) {
+    const token = await this.auth.token(extra.scopes || CFG.scopes);
+    const headers = {Authorization: 'Bearer ' + token, Accept: 'application/json'};
+    const r = await fetch(path.startsWith('http') ? path : GRAPH + path, {method, headers, cache: 'no-store'});
+    const j = await r.json().catch(() => ({}));
+    return {status: r.status, json: j};
+  }
   async all(path) {
     let out = [], next = path;
     while (next) { const j = await this.req('GET', next); out = out.concat(j.value || []); next = j['@odata.nextLink']; }
@@ -106,17 +151,62 @@ class GraphStore {
     if (!this.siteId) this.siteId = (await this.req('GET', (!CFG.sitePath || CFG.sitePath === '/') ? `/sites/${CFG.siteHostname}?$select=id,displayName,webUrl` : `/sites/${CFG.siteHostname}:${CFG.sitePath}?$select=id,displayName,webUrl`)).id;
     return this.siteId;
   }
+  async findList(sid, k, visible) {
+    const name = CFG.lists[k], knownId = CFG.listIds && CFG.listIds[k];
+    const hit = (visible || []).find(x => x.displayName === name || x.name === name || (knownId && x.id === knownId));
+    if (hit) return {id: hit.id, displayName: hit.displayName, name: hit.name, status: 200, inCollection: true};
+    const refs = [];
+    if (knownId) refs.push(knownId);
+    if (name && name !== knownId) refs.push(name);
+    let last = 0;
+    for (const ref of refs) {
+      const r = await this.reqStatus('GET', `/sites/${sid}/lists/${encodeURIComponent(ref)}?$select=id,displayName,name`);
+      last = r.status;
+      if (r.status === 200 && r.json && r.json.id) return {id: r.json.id, displayName: r.json.displayName, name: r.json.name, status: 200, inCollection: false};
+      if (r.status === 403) return {status: 403, blocked: true};
+    }
+    return {status: last || 0};
+  }
   async resolveLists() {
     const sid = await this.site();
-    const lists = await this.all(`/sites/${sid}/lists?$select=id,displayName,name`);
-    this.listIds = {};
+    this.listIds = {}; this.listAccess = {};
+    let visible = [];
+    try { visible = await this.all(`/sites/${sid}/lists?$select=id,displayName,name`); }
+    catch (e) { if (e.status !== 403) throw e; }
     for (const k of Object.keys(CFG.lists)) {
-      const l = lists.find(x => x.displayName === CFG.lists[k] || x.name === CFG.lists[k]);
-      if (l) this.listIds[k] = l.id;
+      const found = await this.findList(sid, k, visible);
+      const knownId = CFG.listIds && CFG.listIds[k];
+      const vis = classifyListVisibility({inCollection: !!(found && found.id && found.inCollection), probeStatus: found && found.id ? 200 : (found && found.status) || 0, knownId});
+      this.listAccess[k] = vis;
+      if (found && found.id) this.listIds[k] = found.id;
     }
     const missing = Object.keys(CFG.lists).filter(k => !this.listIds[k]);
     if (!missing.length) await this.resolveColumns();
-    return missing;   // missing lists; unresolved columns are in this.missingCols
+    return missing;
+  }
+  async isSiteOwner() {
+    const host = CFG.siteHostname;
+    if (!host || !this.auth || !this.auth.tokenSilentOnly) return false;
+    const web = 'https://' + host + ((!CFG.sitePath || CFG.sitePath === '/') ? '' : CFG.sitePath);
+    const scopes = ['https://' + host + '/AllSites.Manage', 'https://' + host + '/AllSites.Write', 'https://' + host + '/.default'];
+    let token = null;
+    for (const s of scopes) { token = await this.auth.tokenSilentOnly([s]); if (token) break; }
+    if (!token) return false;
+    const hdr = {Authorization: 'Bearer ' + token, Accept: 'application/json;odata=nometadata'};
+    try {
+      const r = await fetch(web + '/_api/web/currentuser?$select=IsSiteAdmin', {headers: hdr, cache: 'no-store'});
+      if (r.ok) { const j = await r.json(); if (j.IsSiteAdmin) return true; }
+    } catch {}
+    try {
+      const r = await fetch(web + '/_api/web/effectivebasepermissions', {headers: hdr, cache: 'no-store'});
+      if (r.ok) {
+        const j = await r.json();
+        const perms = j.EffectiveBasePermissions || j;
+        const low = Number(perms.Low != null ? perms.Low : 0) >>> 0;
+        if ((low & 0x40000) || (low & 0x800)) return true;   // ManageWeb or ManageLists
+      }
+    } catch {}
+    return false;
   }
   async columns(listId) {   // include hidden/readOnly so nothing is invisible to us
     return this.all(`/sites/${this.siteId}/lists/${listId}/columns?$select=id,name,displayName,hidden,readOnly,indexed`);
@@ -188,8 +278,15 @@ class GraphStore {
     const problems = [];
     for (const k of Object.keys(SCHEMA)) {
       const name = CFG.lists[k];
-      let l = lists.find(x => x.displayName === name || x.name === name);
-      if (!l) {
+      const found = await this.findList(sid, k, lists);
+      let l = found && found.id ? found : lists.find(x => x.displayName === name || x.name === name);
+      if (found && found.blocked) {
+        log(`List ${name} already exists or is hidden from this account; will not create a duplicate.`);
+        throw new Error('Refusing to create ' + name + ' because a list with that name may already exist. Grant access to the existing lists instead of creating new ones.');
+      }
+      if (l) {
+        log(`List ${name} already exists; will not create a duplicate.`);
+      } else {
         log(`Creating list ${name}…`);
         l = await this.req('POST', `/sites/${sid}/lists`, {displayName: name, list: {template: 'genericList'}}, {scopes: adm});
         log(`  created list ${name}`);
@@ -340,6 +437,14 @@ const Auth = {
       if (isRecoverableAuthError(e)) { await this.relogin(); }
       throw e;
     }
+  },
+  // Silent-only: never redirect or prompt for extra scopes (used to detect site-owner rights).
+  async tokenSilentOnly(scopes) {
+    if (!this.app || !this.account) return null;
+    try {
+      const res = await this.app.acquireTokenSilent(Object.assign(this.request(scopes), {account: this.account}));
+      return res && res.accessToken || null;
+    } catch { return null; }
   },
   name() { return this.account ? (this.account.name || this.account.username) : 'unknown'; }
 };
@@ -1862,8 +1967,7 @@ async function startApp() {
   $('#newf').onsubmit = ev => { ev.preventDefault(); const d = Object.fromEntries(new FormData(ev.target)); $('#createbtn').disabled = true;
     act(async () => { const id = await createInstance(d.name.trim(), d.track, (d.atera || '').trim()); S.tog.clear(); S.cur = id; location.hash = id; S.events = [];
       ev.target.reset(); $('#addDialog').close(); }).finally(() => $('#createbtn').disabled = false); };
-  $('#adminbtn').classList.remove('hide');
-  $('#adminbtn').onclick = () => $('#admin').classList.toggle('hide');
+  showAdmin(!!S.siteOwner);
   await refresh(true);
   clearInterval(S.timer);
   S.timer = setInterval(refresh, Math.max(30, Math.min(60, CFG.refreshSeconds || 45)) * 1000);
@@ -1880,9 +1984,9 @@ function wireAdmin() {
   };
 }
 async function boot() {
-  try { S.catalog = await (await fetch('catalog.json?v=20261204a', {cache: 'no-store'})).json(); }
+  try { S.catalog = await (await fetch('catalog.json?v=20261204b', {cache: 'no-store'})).json(); }
   catch (e) { screen('<h2>Could not load catalog.json</h2><p>' + esc(e.message) + '</p>'); return; }
-  try { const r = await fetch('catalog-legacy.json?v=20261204a', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
+  try { const r = await fetch('catalog-legacy.json?v=20261204b', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
   wireAdmin(); wireEvents(); wireRemoveDialog();
   if (MOCK) {
     $('#mode').textContent = 'TEST MODE · in memory · nothing is saved'; $('#mode').classList.remove('hide');
@@ -1916,17 +2020,50 @@ async function boot() {
   S.store = new GraphStore(Auth);
   try {
     const missing = await S.store.resolveLists();
+    const owner = await S.store.isSiteOwner();
+    S.siteOwner = owner; S.store.isOwner = owner;
+    const state = listsAccessState(S.store.listAccess, owner, listsKnownConfigured());
     if (!missing.length && S.store.missingCols.length) {
-      $('#adminbtn').classList.remove('hide'); $('#adminbtn').onclick = () => $('#admin').classList.toggle('hide');
+      if (!owner) {
+        showAdmin(false);
+        screen(`<h2>You don't have access yet</h2><p>${esc(LISTS_NO_ACCESS)}</p>`);
+        setSync('no list access'); return;
+      }
+      showAdmin(true);
       screen(`<h2>SharePoint columns missing</h2><p>Not found: <b>${S.store.missingCols.map(esc).join(', ')}</b>.</p>
-        <p>A site owner should click <b>Admin → Create lists</b> (top right). It adds the missing columns.</p>`);
+        <p>Click <b>Admin → Create lists</b> (top right) to add the missing columns. It will not create duplicate lists.</p>`);
       $('#admin').classList.remove('hide'); return;
     }
     if (missing.length) {
-      $('#adminbtn').classList.remove('hide'); $('#adminbtn').onclick = () => $('#admin').classList.toggle('hide');
-      screen(`<h2>SharePoint lists not found</h2><p>Missing on the site: <b>${missing.map(k => esc(CFG.lists[k])).join(', ')}</b>.</p>
-        <p>A site owner should click <b>Admin → Create lists</b> (top right) once. It creates the lists and columns automatically.</p>`);
-      $('#admin').classList.remove('hide'); return;
+      if (state === 'missing-create') {
+        showAdmin(true);
+        screen(`<h2>SharePoint lists not found</h2><p>Missing on the site: <b>${missing.map(k => esc(CFG.lists[k])).join(', ')}</b>.</p>
+          <p>You appear to be a site owner. Click <b>Admin → Create lists</b> (top right) once. It will not create a list that already exists.</p>`);
+        $('#admin').classList.remove('hide'); return;
+      }
+      showAdmin(false);
+      let html = `<h2>You don't have access yet</h2><p>${esc(LISTS_NO_ACCESS)}</p>`;
+      if (state === 'missing-confirm' && owner) {
+        html += `<details class="note" style="margin-top:16px"><summary>I am a site owner and I know the lists were deleted</summary>
+          <p>The app already has the list IDs for this site. Only continue if you are sure those lists no longer exist. Creating lists that still exist is blocked.</p>
+          <label class="check"><input type="checkbox" id="confirmMissing"> I know the lists are missing</label>
+          <p><button type="button" class="pri" id="forceCreate" disabled>Create lists</button></p>
+          <pre id="forceCreateLog" class="res hide"></pre></details>`;
+      }
+      screen(html);
+      const box = $('#confirmMissing'), btn = $('#forceCreate');
+      if (box && btn) {
+        box.onchange = () => { btn.disabled = !box.checked; };
+        btn.onclick = async () => {
+          if (!box.checked) return;
+          const out = $('#forceCreateLog'); out.classList.remove('hide'); out.textContent = '';
+          const log = s => { out.textContent += s + '\n'; };
+          btn.disabled = true;
+          try { await S.store.ensureLists(log); log('Done.'); await boot(); }
+          catch (e) { log('Error: ' + e.message + (e.status === 403 ? '\nYou need to be a site owner, and Sites.Manage.All must be consented.' : '')); btn.disabled = false; }
+        };
+      }
+      setSync('no list access'); return;
     }
   } catch (e) {
     if (isRecoverableAuthError(e)) { await Auth.relogin(); return; }
