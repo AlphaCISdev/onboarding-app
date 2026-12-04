@@ -66,7 +66,9 @@ Commands:
                                             link | ambiguous | create. --apply: link -> step done 'Existing <System> record #id linked'; ambiguous -> needs_input. QuickBooks:
                                             pass the customers you found with the connector as --candidates '[{"id":..,"name":..}]'. Never creates anything.
   remove-instance INSTANCE --confirm "<exact name>" [--dry-run]
-                                            delete one onboarding (instance row + its steps and events) from THIS TOOL only; never touches Atera, QuickBooks, Cynet or tickets. Audited in state/remove-instance-audit.jsonl.
+                                            delete one onboarding (instance row + its steps and events) from THIS TOOL only; never touches QuickBooks or Cynet, never deletes the Atera customer.
+                                            The ticket id is saved in state/ticket-map.json first. If ONB_RESOLVE_TICKET_ON_REMOVE is on, an internal Atera note is posted and the onboarding ticket is set to Resolved; default is off (map only). Audited in state/remove-instance-audit.jsonl.
+  reconcile-removed-tickets [--dry-run]    after a successful SharePoint load, resolve tickets for onboardings that are gone from the tool (2 successful polls, or a 'removed' marker). No-op while ONB_RESOLVE_TICKET_ON_REMOVE is off (default). The map is still updated.
   backfill-auto-run [--dry-run]            turn Auto-run on for every active (non-archived) onboarding that has it off (missing already means on)
   auto-queue [--dry-run]                   queue the single next Grokbot work step per onboarding (every earlier catalog step done,
                                             N/A, or a partial agent check, status todo, Auto-run on, not paused) on active, non-archived
@@ -98,7 +100,7 @@ Commands:
                                             comment once every step is Done or N/A. Never e-mails the client: comments are technician-only (IsInternal=true) and
                                             the ticket's requester is an internal @alphacis.com contact on the customer, never a client contact; with no such
                                             contact it waits (action waiting_internal_contact). auto-queue runs this on every pass and set-status runs it for the
-                                            changed onboarding. --dry-run reads Atera, writes nothing, and prints the exact payloads. ONB_ATERA_TICKETS=off disables it.
+                                            changed onboarding. --dry-run reads Atera, writes nothing, and prints the exact payloads. ONB_ATERA_TICKETS=off disables it. A local map (state/ticket-map.json) is kept of instance -> ticket id. ONB_RESOLVE_TICKET_ON_REMOVE (default off) is required before a removed onboarding's ticket is noted and Resolved.
   policy-check EMAIL                        who the auto-approval policy covers (domain / guest); read-only
   catalog-info [--track new-client]        offline: step list (owner, manual, gate, depends) and the old-id -> new-id map; needs no env vars
   agent-rollout INSTANCE [--step nc-4.2|nc-3.agents] [--write-detail]
@@ -1044,14 +1046,17 @@ def ticket_rows(cat, leg, i, rows):
 
 
 def ticket_sync_all(g, iid=None, dry_run=False, insts=None, allrows=None, request=None):
-    """Create / update / resolve the Atera onboarding ticket of every eligible onboarding (or just iid). Never raises."""
+    """Create / update / resolve the Atera onboarding ticket of every eligible onboarding (or just iid). Never raises.
+    Always refreshes the local ticket map from instance notes after a successful load (even when tickets are disabled)."""
     T = _ticket_mod(); out = []
-    if not T.enabled(): return {'ok': True, 'enabled': False, 'results': []}
     try:
-        cat, leg = catalog(), legacy_catalog()
         insts = insts if insts is not None else {x['OnbInstanceId']: x for x in g.items('instances')}
-        if iid and iid not in insts:   # removed from the tool (or never existed): nothing to sync, not an error. Any Atera ticket is left as it is.
-            return {'ok': True, 'dry_run': dry_run, 'results': [{'instance': iid, 'action': 'skipped', 'reason': 'instance not in the tool (removed); ticket left as is'}]}
+        if not isinstance(insts, dict): insts = {x['OnbInstanceId']: x for x in insts}
+        mp = T.load_ticket_map(); T.backfill_ticket_map(mp, insts.values()); T.save_ticket_map(mp)
+        if not T.enabled(): return {'ok': True, 'enabled': False, 'results': [], 'map_size': len(mp)}
+        cat, leg = catalog(), legacy_catalog()
+        if iid and iid not in insts:   # gone from the tool: ticket-sync itself does not resolve (the watcher reconcile does, and only when the setting is on).
+            return {'ok': True, 'dry_run': dry_run, 'results': [{'instance': iid, 'action': 'skipped', 'reason': 'instance not in the tool (removed); ticket left as is until reconcile-removed-tickets (ONB_RESOLVE_TICKET_ON_REMOVE)'}], 'map_size': len(mp)}
         if allrows is None:
             allrows = {}
             for r in g.items('steps'): allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
@@ -1074,6 +1079,10 @@ def ticket_sync_all(g, iid=None, dry_run=False, insts=None, allrows=None, reques
             inst = {'iid': k, 'name': (i.get('Title') or '').strip(), 'cid': int(atera_info(i)[0]), 'notes': i.get('Notes') or '',
                     'brand': T.brand_of(i.get('Notes')), 'created': i.get('CreatedAtIso')}
             r = T.sync_instance(at, inst, ticket_rows(cat, leg, i, rows), save)
+            tid = r.get('ticket_id') or r.get('adopted_existing_ticket')
+            if tid and not dry_run:
+                T.upsert_ticket_map(mp, k, tid, name=(i.get('Title') or '').strip(), brand=r.get('company') or T.brand_of(i.get('Notes')))
+                T.save_ticket_map(mp)
             if r.get('action') in ('created_ticket', 'synced') and not dry_run:
                 event(g, k, '', f"atera ticket #{r.get('ticket_id')}: " + ('opened' if r['action'] == 'created_ticket' else f"{r.get('comments', 0)} update(s)" + (', resolved' if r.get('resolved') else '')))
             if r.get('action') != 'no_change' or iid or r.get('adopted_existing_ticket'): out.append(r)
@@ -1334,6 +1343,13 @@ def watch_customer_requests(A):
         except (Exception, SystemExit) as e:
             g = None
             print(json.dumps({'ts': now(), 'ok': False, 'auto_queue_error': str(e)[:400]}), flush=True)
+        try:   # ticket map + resolve-on-remove (no-op for Atera writes while ONB_RESOLVE_TICKET_ON_REMOVE is off)
+            g = g or Graph()
+            tr = reconcile_removed_tickets(g, dry_run=A.dry_run)
+            if tr.get('resolved') or tr.get('pending') or tr.get('skipped') or not tr.get('loaded'):
+                print(json.dumps(dict(tr, ts=now(), watching='ticket-map'), default=str), flush=True)
+        except (Exception, SystemExit) as e:
+            print(json.dumps({'ts': now(), 'ok': False, 'ticket_map_error': str(e)[:300]}), flush=True)
         try:
             g = g or Graph()
             ch = check_viewed_agents(g, dry_run=A.dry_run)
@@ -1958,25 +1974,156 @@ def existing_record_cmd(g, A):
 
 
 
+
+REMOVED_ID = '_removed'   # OnboardingSteps rows written by the guide when someone clicks Remove from tool (the instance itself is about to be deleted)
+
+
+def _removed_markers(g):
+    """Read 'removed' marker rows the guide writes before deleting an onboarding. Missing list/rows -> []. Never raises."""
+    try:
+        rows = g.items('steps', f'fields/OnbInstanceId eq {q(REMOVED_ID)}')
+    except (Exception, SystemExit):
+        return []
+    out = []
+    for r in rows:
+        d = parse_detail_obj(r) or {}
+        iid = str(d.get('instance') or r.get('StepId') or '').strip()
+        if not iid or iid.startswith('_'): continue
+        tid = d.get('ticket_id') or d.get('ticketId')
+        out.append({'iid': iid, 'name': d.get('name') or r.get('Title') or '', 'ticket_id': int(tid) if str(tid or '').isdigit() else None,
+                    'brand': d.get('brand'), 'by': d.get('by') or r.get('UpdatedByName') or r.get('StatusBy') or '',
+                    'ts': d.get('ts') or r.get('UpdatedAtIso') or '', 'row': r,
+                    'processed': bool(d.get('processed'))})
+    return out
+
+
+def _mark_removed_marker(g, markers, iid, dry_run=False):
+    """Mark a used _removed row so a later pass does not treat it as new. A failure is ignored."""
+    if dry_run: return
+    for mk in markers or []:
+        if mk['iid'] != iid or not mk.get('row') or mk.get('processed'): continue
+        try:
+            d = parse_detail_obj(mk['row']) or {}
+            d['processed'] = True
+            cur = mk['row']
+            g.update('steps', cur, {'Detail': json.dumps(d, separators=(',', ':')), 'Notes': ((cur.get('Notes') or '') + '\nresolved-on-remove').strip(),
+                                    'UpdatedByName': WHO, 'UpdatedAtIso': now()})
+        except (Exception, SystemExit):
+            pass
+
+
+def reconcile_removed_tickets(g, insts=None, dry_run=False, request=None):
+    """Compare the ticket map to a successful SharePoint load. A mapped onboarding that is gone (and not merely archived)
+    is a candidate to resolve. Transient load failures return loaded=False and change no absence counts.
+    Absence must be seen on 2 consecutive successful polls, unless the guide already wrote a _removed marker
+    (then one successful absence is enough). While ONB_RESOLVE_TICKET_ON_REMOVE is off (default), the map is
+    updated and nothing is posted to Atera. Archived onboardings still in the list: the ticket is left alone."""
+    T = _ticket_mod()
+    out = {'ok': True, 'loaded': True, 'dry_run': dry_run, 'resolve_enabled': T.resolve_on_remove_enabled(),
+           'resolved': [], 'pending': [], 'skipped': []}
+    try:
+        if insts is None:
+            insts = {x['OnbInstanceId']: x for x in g.items('instances')}
+        elif not isinstance(insts, dict):
+            insts = {x['OnbInstanceId']: x for x in insts}
+    except (Exception, SystemExit) as e:
+        return {'ok': False, 'loaded': False, 'dry_run': dry_run, 'error': str(e)[:300], 'resolved': [], 'pending': [], 'skipped': []}
+    mp = T.load_ticket_map()
+    T.backfill_ticket_map(mp, insts.values())
+    try: markers = _removed_markers(g)
+    except (Exception, SystemExit): markers = []
+    for mk in markers:
+        if mk.get('processed') or not (mk.get('ticket_id') or mp.get(mk['iid'], {}).get('ticket_id')): continue
+        rec = mp.get(mk['iid'], {})
+        if mk.get('ticket_id'): rec['ticket_id'] = int(mk['ticket_id'])
+        if mk.get('name'): rec['name'] = mk['name']
+        if mk.get('brand'): rec['brand'] = mk['brand']
+        rec['removed_by'] = mk.get('by') or rec.get('removed_by') or 'a team member'
+        rec['removed_at'] = mk.get('ts') or rec.get('removed_at')
+        rec['confirmed_removed'] = True
+        if rec.get('ticket_id'): mp[mk['iid']] = rec
+    for iid, rec in list(mp.items()):
+        if rec.get('resolved_on_remove'):
+            mp.pop(iid, None); continue
+        i = insts.get(iid)
+        if i is not None:
+            rec['absent'] = 0
+            rec['archived'] = bool(i.get('Archived'))
+            mp[iid] = rec
+            continue
+        rec['absent'] = int(rec.get('absent') or 0) + 1
+        rec['archived'] = False
+        tid, who = rec.get('ticket_id'), rec.get('removed_by') or 'a team member'
+        ready = bool(rec.get('confirmed_removed') or rec['absent'] >= 2)
+        item = {'instance': iid, 'name': rec.get('name'), 'ticket_id': tid, 'absent': rec['absent'], 'who': who}
+        if not tid:
+            out['skipped'].append(dict(item, reason='no ticket id')); mp[iid] = rec; continue
+        if not ready:
+            out['pending'].append(dict(item, reason='waiting for a second successful poll')); mp[iid] = rec; continue
+        if not T.resolve_on_remove_enabled() or not T.enabled():
+            why = 'ONB_RESOLVE_TICKET_ON_REMOVE is off' if T.enabled() else 'ONB_ATERA_TICKETS is off'
+            out['pending'].append(dict(item, reason=why)); mp[iid] = rec; continue
+        r = T.resolve_ticket_on_remove(ticket_client(dry_run=dry_run, request=request), tid, who=who, when=rec.get('removed_at'), name=rec.get('name') or '')
+        item.update({k: r.get(k) for k in ('ok', 'action', 'comment', 'reason') if r.get(k) is not None})
+        if r.get('ok'):
+            out['resolved'].append(item)
+            if not dry_run:
+                mp.pop(iid, None)
+                _mark_removed_marker(g, markers, iid)
+            else:
+                mp[iid] = rec
+        else:
+            out['skipped'].append(item); mp[iid] = rec
+    T.save_ticket_map(mp)
+    out.update(ok=not any(x.get('action') == 'error' for x in out['skipped']), map_size=len(mp))
+    return out
+
+
 # ---------- remove-instance: delete one onboarding from THIS TOOL only ----------
 REMOVE_AUDIT = pathlib.Path(os.environ.get('ONB_REMOVE_AUDIT') or '/workspace/onboarding/state/remove-instance-audit.jsonl')
 
 
-def remove_instance_cmd(g, iid, confirm, dry_run=False, by='botctl'):
-    """Delete the instance row plus its OnboardingSteps and OnboardingEvents rows. Never calls Atera, QuickBooks or Cynet, never touches another
-    instance, the '_name-directory' cache rows or any Atera ticket (ticket-sync and the watcher simply stop seeing the instance).
-    Requires --confirm to equal the instance's name exactly. Writes one audit line to state/remove-instance-audit.jsonl."""
+def remove_instance_cmd(g, iid, confirm, dry_run=False, by='Grok Bot'):
+    """Delete the instance row plus its OnboardingSteps and OnboardingEvents rows. Never touches QuickBooks or Cynet, never deletes the Atera customer
+    or any other onboarding, and never touches the '_name-directory' cache. The ticket id (from the notes or the local map) is saved on the map first.
+    If ONB_RESOLVE_TICKET_ON_REMOVE is on, an internal note is posted and the onboarding ticket is set to Resolved after the SharePoint delete;
+    the default is off, so the ticket is left as it is until that setting is turned on. Requires --confirm to equal the name exactly.
+    Writes one audit line to state/remove-instance-audit.jsonl."""
     if not iid or iid.startswith('_'): raise SystemExit('refused: not a client onboarding id')
     i = instance(g, iid)
     name = (i.get('Title') or '')
     if (confirm or '') != name: raise SystemExit(f'refused: --confirm must equal the onboarding name exactly ("{name}"). Nothing was removed.')
     steps = g.items('steps', f'fields/OnbInstanceId eq {q(iid)}'); events = g.items('events', f'fields/OnbInstanceId eq {q(iid)}')
-    rec = {'ts': now(), 'by': by, 'instance': iid, 'name': name, 'atera_customer_id': atera_info(i)[0], 'atera_status': atera_info(i)[1], 'steps': len(steps), 'events': len(events),
-           'tool_only': True, 'dry_run': dry_run, 'note': 'SharePoint onboarding rows only; Atera, QuickBooks, Cynet and any Atera ticket untouched'}
+    T = _ticket_mod()
+    st = T.parse_state(i.get('Notes') or '')
+    mp = T.load_ticket_map()
+    tid = (st or {}).get('id') or (mp.get(iid) or {}).get('ticket_id')
+    rec = {'ts': now(), 'by': by, 'instance': iid, 'name': name, 'atera_customer_id': atera_info(i)[0], 'atera_status': atera_info(i)[1],
+           'atera_ticket_id': tid, 'steps': len(steps), 'events': len(events), 'tool_only': True, 'dry_run': dry_run,
+           'note': 'SharePoint onboarding rows only; Atera customer, QuickBooks and Cynet untouched'}
+    if tid:
+        T.upsert_ticket_map(mp, iid, tid, name=name, brand=T.brand_of(i.get('Notes')),
+                            confirmed_removed=True, removed_by=by, removed_at=now(), absent=2)
+        if not dry_run: T.save_ticket_map(mp)
+        rec['ticket_map'] = 'saved'
     if not dry_run:
         for kind, rows in (('steps', steps), ('events', events)):
             for r in rows: with_retry(lambda r=r, kind=kind: g.delete(kind, r))
         with_retry(lambda: g.delete('instances', i))
+    ticket = None
+    if tid and T.resolve_on_remove_enabled() and T.enabled() and not dry_run:
+        try:
+            ticket = T.resolve_ticket_on_remove(ticket_client(dry_run=False), tid, who=by, name=name)
+            if ticket.get('ok'):
+                mp = T.load_ticket_map(); mp.pop(iid, None); T.save_ticket_map(mp)
+        except (Exception, SystemExit) as e:
+            ticket = {'ok': False, 'action': 'error', 'ticket_id': tid, 'reason': str(e)[:300]}
+        rec['ticket'] = ticket
+        rec['note'] += ('; onboarding ticket #' + str(tid) + (' resolved with an internal note' if ticket.get('ok') else ' not resolved: ' + (ticket.get('reason') or ticket.get('action') or 'error')))
+    elif tid:
+        rec['ticket'] = {'action': 'deferred', 'ticket_id': tid, 'reason': 'ONB_RESOLVE_TICKET_ON_REMOVE is off' if T.enabled() else 'ONB_ATERA_TICKETS is off'}
+        rec['note'] += '; onboarding ticket #' + str(tid) + ' recorded in the ticket map (resolve-on-remove is off)'
+    if not dry_run:
         try:
             REMOVE_AUDIT.parent.mkdir(parents=True, exist_ok=True)
             with REMOVE_AUDIT.open('a') as f: f.write(json.dumps(rec, default=str) + '\n')
@@ -2009,6 +2156,7 @@ def main():
     sp.add_parser('catalog-info').add_argument('--track', default='new-client')
     a = sp.add_parser('directory-refresh'); a.add_argument('--force', action='store_true'); a.add_argument('--dry-run', action='store_true')
     a = sp.add_parser('remove-instance'); a.add_argument('instance'); a.add_argument('--confirm', required=True, help='the onboarding name, exactly'); a.add_argument('--dry-run', action='store_true')
+    a = sp.add_parser('reconcile-removed-tickets'); a.add_argument('--dry-run', action='store_true')
     a = sp.add_parser('existing-record'); a.add_argument('instance'); a.add_argument('--system', required=True, choices=['atera', 'quickbooks', 'cynet'])
     a.add_argument('--step', default=None); a.add_argument('--candidates', default=None, help='quickbooks: JSON list of {id,name} found by searching QuickBooks'); a.add_argument('--candidates-file', default=None)
     a.add_argument('--linked-id', default=None, help='quickbooks: an id already recorded for this client'); a.add_argument('--apply', action='store_true', help='link: mark the step done; ambiguous: set needs_input')
@@ -2119,6 +2267,8 @@ def main():
         out = auto_queue_steps(g, dry_run=A.dry_run)
     elif A.cmd == 'remove-instance':
         out = remove_instance_cmd(g, A.instance, A.confirm, dry_run=A.dry_run)
+    elif A.cmd == 'reconcile-removed-tickets':
+        out = reconcile_removed_tickets(g, dry_run=A.dry_run)
     elif A.cmd == 'directory-refresh':
         out = refresh_directory(g, force=A.force, dry_run=A.dry_run)
     elif A.cmd == 'existing-record':

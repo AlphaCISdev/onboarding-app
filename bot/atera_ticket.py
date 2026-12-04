@@ -32,8 +32,12 @@ The first line is what the guide header shows. The second line is the last-synce
 
 Env: ONB_ATERA_TICKETS=off disables everything. ONB_TICKET_TECH_ID (technician id for the ticket and the comments, default 2),
 ONB_TICKET_SKIP (instance ids to skip, default grok-test-g425x), ONB_TICKET_INTERNAL_DOMAINS (default alphacis.com,bestfitit.com).
+ONB_RESOLVE_TICKET_ON_REMOVE (default off): when on, a client removed from the tool gets an internal note on its Atera
+onboarding ticket ('Removed from the onboarding tool by <who> on <date>. Ticket resolved.') and the ticket is set to Resolved.
+The local ticket map (ONB_TICKET_MAP, default /workspace/onboarding/state/ticket-map.json) is maintained either way.
 """
 import datetime, importlib.util, json, os, pathlib, re, urllib.error, urllib.request
+from zoneinfo import ZoneInfo
 
 GUIDE_URL = 'https://alphacisdev.github.io/onboarding-app/'
 TICKET_URL = 'https://app.atera.com/#/ticket/{id}'
@@ -361,3 +365,116 @@ def _sync_existing(at, res, st, rows, tech, persist):
     res.update(action='synced' if payloads else 'no_change', ticket_id=st['id'], comments=len(changes), resolved=st['resolved'])
     if at.dry_run and payloads: res['payloads'] = payloads
     return res
+
+
+# ---------- resolve-on-remove (gated by ONB_RESOLVE_TICKET_ON_REMOVE, default off) ----------
+# A local map keeps instance id -> ticket id after the SharePoint notes are deleted. The watcher posts the
+# internal note and resolves the ticket only when the setting is on; the map is updated either way.
+TICKET_MAP_DEFAULT = '/workspace/onboarding/state/ticket-map.json'
+USER_TZ = ZoneInfo('America/New_York')
+
+
+def ticket_map_path():
+    return pathlib.Path(os.environ.get('ONB_TICKET_MAP') or TICKET_MAP_DEFAULT)
+
+
+def resolve_on_remove_enabled():
+    """Default OFF. Only 'on' / '1' / 'yes' / 'true' (any case) turns it on."""
+    return (os.environ.get('ONB_RESOLVE_TICKET_ON_REMOVE') or 'off').strip().lower() in ('on', '1', 'yes', 'true')
+
+
+def load_ticket_map():
+    """{instance_id: {ticket_id, name, brand, ...}}. Missing or unreadable file -> empty map. Never raises."""
+    p = ticket_map_path()
+    try:
+        raw = json.loads(p.read_text())
+        inst = raw.get('instances', raw) if isinstance(raw, dict) else {}
+        return {str(k): dict(v) for k, v in inst.items() if isinstance(v, dict)}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def save_ticket_map(mp):
+    """Atomic replace of the map file. Never raises (a failed write is retried next pass)."""
+    p = ticket_map_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix('.json.tmp')
+        tmp.write_text(json.dumps({'instances': mp}, indent=2, default=str) + '\n')
+        tmp.replace(p)
+    except OSError:
+        pass
+
+
+def upsert_ticket_map(mp, iid, ticket_id, name=None, brand=None, **extra):
+    """Insert or update one entry. ticket_id is required to keep the entry. Returns the map."""
+    if not iid or not ticket_id:
+        return mp
+    rec = mp.get(str(iid), {})
+    rec['ticket_id'] = int(ticket_id)
+    if name: rec['name'] = name
+    if brand: rec['brand'] = brand
+    rec.update({k: v for k, v in extra.items() if v is not None})
+    mp[str(iid)] = rec
+    return mp
+
+
+def map_entry_from_instance(i):
+    """Build a map entry from a live SharePoint instance (notes hold the ticket id), or None."""
+    st = parse_state((i or {}).get('Notes') or '')
+    if not st: return None
+    return {'ticket_id': int(st['id']), 'name': ((i.get('Title') or '').strip() or None),
+            'brand': brand_of(i.get('Notes')), 'ticket_number': st.get('number') or ''}
+
+
+def backfill_ticket_map(mp, insts):
+    """Add or refresh entries from current instances that already have a ticket in their notes. Does not drop absent ones."""
+    for i in insts or []:
+        if (i.get('OnbInstanceId') or '').startswith('_'): continue
+        ent = map_entry_from_instance(i)
+        if not ent: continue
+        rec = mp.get(i['OnbInstanceId'], {})
+        rec.update({k: v for k, v in ent.items() if v})
+        rec['absent'] = 0
+        rec['archived'] = bool(i.get('Archived'))
+        mp[i['OnbInstanceId']] = rec
+    return mp
+
+
+def removal_comment(who, when=None):
+    """Exact wording Allen asked for. Date is in America/New_York. who defaults to 'a team member'."""
+    who = re.sub(r'[\r\n]+', ' ', str(who or '')).strip() or 'a team member'
+    if when is None:
+        when = datetime.datetime.now(USER_TZ)
+    elif isinstance(when, str):
+        try:
+            when = datetime.datetime.fromisoformat(when.replace('Z', '+00:00')).astimezone(USER_TZ)
+        except ValueError:
+            when = datetime.datetime.now(USER_TZ)
+    elif getattr(when, 'tzinfo', None) is None:
+        when = when.replace(tzinfo=datetime.timezone.utc).astimezone(USER_TZ)
+    else:
+        when = when.astimezone(USER_TZ)
+    date = when.strftime('%B %d, %Y').replace(' 0', ' ')
+    return f'Removed from the onboarding tool by {who} on {date}. Ticket resolved.'
+
+
+def resolve_ticket_on_remove(at, ticket_id, who='a team member', when=None, name=''):
+    """Post the internal removal note and set TicketStatus Resolved. Uses the same TechnicianId and IsInternal=true as other comments.
+    Returns {ok, ticket_id, comment, payloads}. On Atera error, action=error (does not raise). dry_run posts nothing."""
+    tid = int(ticket_id)
+    text = removal_comment(who, when)
+    tech = tech_id()
+    comment = build_comment_payload(text, tech)
+    status = {'TicketStatus': 'Resolved'}
+    res = {'ok': True, 'action': 'resolved_on_remove', 'ticket_id': tid, 'comment': text, 'name': name, 'who': who}
+    payloads = [{'path': f'/tickets/{tid}/comments', 'body': comment}, {'path': f'/tickets/{tid}', 'body': status}]
+    try:
+        at.post(f'/tickets/{tid}/comments', comment, note='removed from the onboarding tool')
+        at.post(f'/tickets/{tid}', status, note='resolve on remove')
+        if at.dry_run: res['payloads'] = payloads; res['action'] = 'would_resolve_on_remove'
+        res['payloads'] = payloads if at.dry_run else res.get('payloads', payloads)
+        return res
+    except (RuntimeError, Exception) as e:
+        res.update(ok=False, action='error', reason=str(e)[:300], payloads=payloads)
+        return res

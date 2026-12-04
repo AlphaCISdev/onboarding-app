@@ -150,8 +150,12 @@ class GraphStore {
   }
   // Remove ONE onboarding from this tool: its steps, events and the instance row, in the three onboarding lists only (the signed-in user's token).
   // Never touches Atera, QuickBooks or Cynet, and never the shared name directory or any other client.
-  async removeInstance(instanceId) {
+  async removeInstance(I) {
+    const instanceId = (I && typeof I === 'object') ? I.id : I;
     if (!instanceId || String(instanceId).startsWith('_')) throw new Error('Refused: that is not a client onboarding.');
+    if (I && typeof I === 'object') {   // record who removed it (and the ticket id from the notes) so Grokbot can resolve the onboarding ticket later
+      try { await this.create('steps', removedMarker(I)); } catch (e) { console.warn('removed marker failed', e); }
+    }
     const q = k => `fields/${fld(k, 'OnbInstanceId')} eq '${String(instanceId).replace(/'/g, "''")}'`;
     const plan = [['steps', await this.items('steps', q('steps'))], ['events', await this.items('events', q('events'))], ['instances', await this.items('instances', q('instances'))]];
     if (plan[2][1].length !== 1) throw new Error(`Expected exactly one onboarding with this id, found ${plan[2][1].length}. Nothing was removed.`);
@@ -248,8 +252,10 @@ class MockStore {
   }
   async create(kind, obj) { const o = Object.assign({}, obj, {itemId: String(this.n++), etag: '"1"'}); this.db[kind].push(o); return this.clone(o); }
   async createMany(kind, objs) { for (const o of objs) await this.create(kind, o); }
-  async removeInstance(instanceId) {
+  async removeInstance(I) {
+    const instanceId = (I && typeof I === 'object') ? I.id : I;
     if (!instanceId || String(instanceId).startsWith('_')) throw new Error('Refused: that is not a client onboarding.');
+    if (I && typeof I === 'object') { try { await this.create('steps', removedMarker(I)); } catch (e) { console.warn('removed marker failed', e); } }
     const counts = {};
     for (const k of ['steps', 'events', 'instances']) { const key = k === 'instances' ? 'id' : 'instanceId'; const n0 = this.db[k].length; this.db[k] = this.db[k].filter(x => x[key] !== instanceId); counts[k] = n0 - this.db[k].length; }
     return counts;
@@ -583,7 +589,7 @@ const ateraTicketOf = i => { const m = String((i && i.notes) || '').match(/Atera
 // ---------- Atera name directory (read-only cache written by Grokbot's watcher: ids, names, domains, contact e-mails; never secrets) ----------
 // Rows of the steps list with OnbInstanceId '_name-directory'. Used only to suggest "Similar existing clients" on the + New client form; the watcher
 // still checks live Atera before it creates anything. A missing directory just means no suggestions.
-const DIR_ID = '_name-directory';
+const DIR_ID = '_name-directory', REMOVED_ID = '_removed';
 const S_DIR = {customers: [], contacts: [], at: '', ready: false, key: '', busy: false};
 async function unpackGz(b64) {
   const bin = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
@@ -1749,6 +1755,13 @@ async function createCustomerRequest(d) {
 
 
 // ---------- Remove from tool (tool only: never Atera, QuickBooks or Cynet) ----------
+
+function removedMarker(I) {
+  const ticket = ateraTicketOf(I);
+  return {title: 'Removed from the onboarding tool', instanceId: REMOVED_ID, id: I.id, sort: 0, status: 'skipped', botQueue: '', tag: '',
+    approved: false, approvalRequired: false, custom: false, notes: '', updatedBy: S.who, updatedAt: nowIso(),
+    detail: {instance: I.id, name: I.name, ticket_id: ticket ? Number(ticket) : null, brand: brandOf(I), by: (S.who || 'a team member'), ts: nowIso()}};
+}
 function openRemoveDialog(I) {
   const dlg = $('#rmDialog'); if (!dlg || !I) return;
   dlg.dataset.id = I.id; $('#rmName').textContent = I.name; $('#rmType').value = ''; $('#rmErr').textContent = ''; $('#rmGo').disabled = true;
@@ -1765,7 +1778,7 @@ function wireRemoveDialog() {
     if (!I || !rmMatches($('#rmType').value, I.name)) { $('#rmErr').textContent = 'Type the client name exactly to confirm.'; return; }
     $('#rmGo').disabled = true; S.busy = true;
     try {
-      const counts = await S.store.removeInstance(I.id);
+      const counts = await S.store.removeInstance(I);
       dlg.close(); S.cur = null; S.draft = null; S.open = {}; location.hash = '#/'; toast(`Removed ${I.name} from the tool (${counts.steps} steps, ${counts.events} activity entries). Atera, QuickBooks and Cynet were not touched.`);
     } catch (e) { $('#rmErr').textContent = e.message || String(e); }
     finally { S.busy = false; await refresh(true); }
@@ -1880,9 +1893,9 @@ function wireAdmin() {
   };
 }
 async function boot() {
-  try { S.catalog = await (await fetch('catalog.json?v=20261204a', {cache: 'no-store'})).json(); }
+  try { S.catalog = await (await fetch('catalog.json?v=20261204b', {cache: 'no-store'})).json(); }
   catch (e) { screen('<h2>Could not load catalog.json</h2><p>' + esc(e.message) + '</p>'); return; }
-  try { const r = await fetch('catalog-legacy.json?v=20261204a', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
+  try { const r = await fetch('catalog-legacy.json?v=20261204b', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
   wireAdmin(); wireEvents(); wireRemoveDialog();
   if (MOCK) {
     $('#mode').textContent = 'TEST MODE · in memory · nothing is saved'; $('#mode').classList.remove('hide');
