@@ -223,3 +223,17 @@ pre#adminlog { white-space: pre-wrap; font-size: 12px; }
 .check-item.ck-na { background: var(--soft); }
 .check-item.ck-na .ck-label { color: var(--mute); }
 @media (max-width: 700px) { .check-item { grid-template-columns: 1fr; } .check-item .ck-acts { justify-content: flex-start; } }
+
+/* similar existing clients / contacts prompt (+ New client) */
+.simbox { border: 1px solid var(--warn, #d6a100); border-radius: 8px; padding: 8px 12px 10px; margin: 8px 0 0; background: var(--warn-s, #fff8e1); }
+.simbox legend { font-weight: 600; font-size: 13px; padding: 0 6px; }
+.simopt { padding: 5px 0; cursor: pointer; font-weight: 400; color: var(--ink); }
+label.check.simopt input { width: 16px; height: 16px; margin: 2px 0 0; flex: none; }
+.simopt > span { flex: 1; text-align: left; }
+.simnote { padding: 4px 0 0; }
+.simrow { display: flex; justify-content: space-between; gap: 12px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--line, #e5e5e5); }
+.simlist { margin: 8px 0 2px; }
+
+.card.danger summary { color: var(--bad); }
+button.bad, .primary.bad { border-color: var(--bad); color: var(--bad); }
+.primary.bad:not(:disabled) { background: var(--bad); color: #fff; }

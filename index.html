@@ -8,12 +8,12 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&display=swap" rel="stylesheet">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22%3E%3Crect width=%2216%22 height=%2216%22 rx=%223%22 fill=%22%231f5fbf%22/%3E%3C/svg%3E">
-<link rel="stylesheet" href="styles.css?v=20261203w">
+<link rel="stylesheet" href="styles.css?v=20261204a">
 <!-- MSAL for Microsoft 365 sign-in (SPA + PKCE), pinned exact version with SRI -->
 <script src="https://cdn.jsdelivr.net/npm/@azure/msal-browser@4.30.0/lib/msal-browser.min.js"
         integrity="sha384-RGxxfG5yRS8DLU7ZJ8OoLhbV/BsJFHyPuMVHrTLbpj3t5Z15LnviJmaznKY/a7LZ"
         crossorigin="anonymous"></script>
-<script src="config.js?v=20261203w"></script>
+<script src="config.js?v=20261204a"></script>
 </head>
 <body>
 <header class="top">
@@ -41,12 +41,14 @@
 <dialog id="custDialog">
   <form id="custf" novalidate>
     <h2>New client</h2>
-    <p class="muted small">Grokbot creates the client in Atera within about a minute, after a duplicate check. The main contact's name and email are required. You fill in the rest of the contract details on the client page.</p>
+    <p class="muted small">Grokbot creates the client in Atera within about a minute, unless a similar client already exists. In that case you choose whether to use it or create a new one, and the onboarding is still added here. The main contact's name and email are required. You fill in the rest of the contract details on the client page.</p>
     <div class="grid2">
       <label class="span2">Client name * (exactly as it should appear in Atera)<input name="name" required maxlength="200" autocomplete="off"></label>
       <label>Primary domain (optional)<input name="domain" placeholder="example.com" maxlength="120" autocomplete="off"></label>
       <label>Main contact name *<input name="cname" required maxlength="120" autocomplete="name" placeholder="First and last name" aria-required="true"><span class="field-err" data-for="cname" hidden></span></label>
       <label>Main contact email *<input name="cemail" type="email" required maxlength="200" autocomplete="email" placeholder="name@example.com" aria-required="true"><span class="field-err" data-for="cemail" hidden></span></label>
+      <label>Machines / endpoints to onboard *<input name="machines" type="number" min="1" step="1" inputmode="numeric" required placeholder="e.g. 12" aria-required="true"><span class="field-err" data-for="machines" hidden></span></label>
+      <div class="span2" id="similar" hidden aria-live="polite"></div>
       <label class="span2">Company / brand<select name="brand"><option value="Alpha CIS" selected>Alpha CIS</option><option value="Best Fit IT">Best Fit IT</option></select><span class="muted small">Best Fit IT clients skip the QuickBooks and billing steps, and their onboarding ticket is filed under Best Fit IT.</span></label>
       <label class="span2">Notes<textarea name="notes" rows="3" maxlength="1000"></textarea></label>
     </div>
@@ -57,6 +59,16 @@
       <button type="button" class="ghost" id="custCancel">Cancel</button>
       <button type="submit" class="primary" id="custbtn">Create client</button>
     </div>
+  </form>
+</dialog>
+
+<dialog id="rmDialog">
+  <form id="rmForm" method="dialog" novalidate>
+    <h2>Remove from tool</h2>
+    <p><b>This removes the onboarding from this tool only.</b> Atera, QuickBooks and Cynet records are not touched, and any Atera ticket stays as it is. The steps and activity of <b id="rmName"></b> are deleted from this tool and cannot be brought back.</p>
+    <label>Type the client name to confirm<input id="rmType" autocomplete="off" aria-describedby="rmErr"></label>
+    <p id="rmErr" class="small err-text" role="alert"></p>
+    <div class="actions"><button type="button" class="ghost" id="rmCancel">Cancel</button><button type="submit" class="primary bad" id="rmGo" disabled>Remove from tool</button></div>
   </form>
 </dialog>
 
@@ -76,6 +88,7 @@
   </form>
 </dialog>
 <div id="toast" class="toast" hidden></div>
-<script src="app.js?v=20261203w"></script>
+<script src="namematch.js?v=20261204a"></script>
+<script src="app.js?v=20261204a"></script>
 </body>
 </html>

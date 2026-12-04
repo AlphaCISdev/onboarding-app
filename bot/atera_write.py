@@ -85,9 +85,10 @@ def get_paged(path):
 
 
 def norm(s):
-    s = re.sub(r'[^a-z0-9 ]+', ' ', (s or '').casefold())
-    s = re.sub(r'\b(inc|llc|ltd|llp|corp|corporation|co|company|pc|pllc|the)\b', ' ', s)
-    return ' '.join(s.split())
+    """Compact normalised name (namematch.compact): case, punctuation and filler words (Inc, LLC, Co, The ...) ignored, so
+    'MEM' == 'M.E.M. LLC'. Used for every 'is this the same customer' equality below."""
+    sys.path.insert(0, str(HERE)); import namematch
+    return namematch.compact(s)
 
 
 def dup_customers(name, domain, customers):
@@ -205,7 +206,10 @@ def tool_contact_check(instance, customer_id, email, approved_by):
     # the customer must be the one created for this request (same name)
     try:
         _, cur = http('GET', f'/customers/{int(customer_id)}')
-        if norm(cur.get('CustomerName')) != norm(i.get('Title')): res['problems'].append(f'Atera customer {customer_id} is "{cur.get("CustomerName")}", not "{i.get("Title")}"')
+        import namematch
+        chosen = namematch.parse_choice(i.get('Notes'), 'Customer')   # the user chose this existing client in the form: its name may differ from the typed one
+        if not (chosen and chosen[0] == 'existing' and str(chosen[1]) == str(customer_id)) and norm(cur.get('CustomerName')) != norm(i.get('Title')):
+            res['problems'].append(f'Atera customer {customer_id} is "{cur.get("CustomerName")}", not "{i.get("Title")}"')
     except Exception as e: res['problems'].append(f'could not read Atera customer {customer_id}: {str(e)[:100]}')
     res['ok'] = not res['problems']; return res
 

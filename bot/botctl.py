@@ -60,6 +60,13 @@ Commands:
                                             nothing, adds no address/ZIP/phone. Then it adds the request's main contact (the name and e-mail
                                             typed into "+ New client") to the new customer as its contact person, so Atera's own e-mail
                                             reaches them; a contact problem is noted but never undoes the customer. --dry-run only reports.
+  directory-refresh [--force] [--dry-run]  rebuild the read-only Atera name cache (_name-directory rows in OnboardingSteps) the + New client form reads; the watcher does this every 10 minutes
+  existing-record INSTANCE --system atera|quickbooks|cynet [--step S] [--candidates JSON] [--apply]
+                                            does this customer already exist in that system (live data; same normalised name / domain / linked id)? Prints decision
+                                            link | ambiguous | create. --apply: link -> step done 'Existing <System> record #id linked'; ambiguous -> needs_input. QuickBooks:
+                                            pass the customers you found with the connector as --candidates '[{"id":..,"name":..}]'. Never creates anything.
+  remove-instance INSTANCE --confirm "<exact name>" [--dry-run]
+                                            delete one onboarding (instance row + its steps and events) from THIS TOOL only; never touches Atera, QuickBooks, Cynet or tickets. Audited in state/remove-instance-audit.jsonl.
   backfill-auto-run [--dry-run]            turn Auto-run on for every active (non-archived) onboarding that has it off (missing already means on)
   auto-queue [--dry-run]                   queue the single next Grokbot work step per onboarding (every earlier catalog step done,
                                             N/A, or a partial agent check, status todo, Auto-run on, not paused) on active, non-archived
@@ -124,7 +131,7 @@ Commands:
                                             Never prints the Atera token or attachment download URLs.
 Output is JSON. Requires: pip install requests
 """
-import argparse, datetime, json, os, pathlib, random, re, string, sys, time
+import argparse, base64, datetime, gzip, hashlib, json, os, pathlib, random, re, string, sys, time
 import requests
 
 GRAPH = 'https://graph.microsoft.com/v1.0'
@@ -243,6 +250,8 @@ class Graph:
                      _created_by_email=((i.get('createdBy') or {}).get('user') or {}).get('email') or '') for i in self.all(self.lp(kind) + '/items' + q)]
 
     def create(self, kind, fields): return self.req('POST', self.lp(kind) + '/items', {'fields': self.tf(kind, fields)})
+
+    def delete(self, kind, item): return self.req('DELETE', self.lp(kind) + f"/items/{item['_id']}")
 
     def update(self, kind, item, fields): return self.req('PATCH', self.lp(kind) + f"/items/{item['_id']}/fields", self.tf(kind, fields), etag=item['_etag'])
 
@@ -559,6 +568,7 @@ def catalog_info(cat, leg, track):
 
 
 AT_PENDING, AT_REVIEW, AT_ERROR, AT_INPUT = 'pending_atera', 'needs_review', 'atera_error', 'needs_input'
+AT_CHOICE = 'needs_choice'   # similar / existing Atera client or contact found and the user has not chosen yet (the guide shows the buttons)
 
 
 def atera_info(i):
@@ -568,6 +578,7 @@ def atera_info(i):
     if a == AT_REVIEW: return None, 'needs_review'
     if a == AT_ERROR: return None, 'error'
     if a == AT_INPUT: return None, 'needs_input'
+    if a == AT_CHOICE: return None, 'needs_choice'
     return (a or None), ('ready' if a else 'none')
 
 
@@ -625,9 +636,55 @@ def add_request_contact(iid, cid, contact_line, who, helper):
         return {'added': False, 'email': email, 'note': f'The main contact {email} was NOT added ({str(e)[:150]}). Add them in Atera by hand.'}
 
 
+def _nm():
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent)); import namematch as N; return N
+
+
+def live_customers(W):
+    """Every Atera customer as {'id','name','domain'} (read-only GETs)."""
+    return [{'id': c['CustomerID'], 'name': (c.get('CustomerName') or '').strip(), 'domain': (c.get('Domain') or '').strip().lower()} for c in W.get_paged('/customers')]
+
+
+def live_contacts(W):
+    """Every non-archived Atera contact as {'id','cust','name','email'} (read-only GETs)."""
+    out = []
+    for c in W.get_paged('/contacts'):
+        if c.get('Archived'): continue
+        out.append({'id': c.get('EndUserID'), 'cust': c.get('CustomerID'), 'name': ' '.join(x for x in ((c.get('Firstname') or '').strip(), (c.get('Lastname') or '').strip()) if x),
+                    'email': (c.get('Email') or '').strip().lower()})
+    return out
+
+
+def candidates_note(kind, dec, extra=None):
+    """One JSON line the guide reads to show the buttons: Match candidates: {...}. Names, ids and domains only."""
+    c = [{k: m.get(k) for k in ('id', 'cust', 'name', 'email', 'domain', 'score', 'why', 'strong')} for m in (dec.get('candidates') or [])]
+    return 'Match candidates: ' + json.dumps(dict({'kind': kind, 'allow_new': bool(dec.get('allow_new', True)), 'why': dec.get('why'), 'candidates': c}, **(extra or {})), separators=(',', ':'))
+
+
+
+def decide_request(W, i, req, cname, cemail, cache):
+    """Pure-ish: what to do with one pending request, from LIVE Atera. cache holds the customers / contacts fetched once per run.
+    -> {'customer': decide_customer(...), 'contact': decide_contact(...) or None, 'matches': [...]}"""
+    N = _nm(); notes = i.get('Notes') or ''
+    name, domain = (i.get('Title') or '').strip(), (req.get('Domain') or '').strip().lower()
+    if 'customers' not in cache: cache['customers'] = live_customers(W)
+    matches = N.rank_customers(name, domain, cache['customers'], cemail)
+    c_choice, k_choice = N.parse_choice(notes, 'Customer'), N.parse_choice(notes, 'Contact')
+    cd = N.decide_customer(c_choice, matches)
+    if cd['action'] == 'link' and not any(str(c['id']) == cd['id'] for c in cache['customers']):
+        return {'customer': {'action': 'missing', 'id': cd['id'], 'why': f'the existing client you chose (#{cd["id"]}) is no longer in Atera'}, 'contact': None, 'matches': matches}
+    ct = None
+    if cd['action'] == 'link':
+        if 'contacts' not in cache: cache['contacts'] = live_contacts(W)
+        ct = N.decide_contact(k_choice, cemail, N.rank_contacts(cname, cemail, cache['contacts'], cd['id']), cd['id'])
+    elif cd['action'] == 'create' and k_choice and k_choice[0] == 'existing':
+        ct = {'action': 'skip', 'id': k_choice[1], 'why': 'chosen in the form'}
+    return {'customer': cd, 'contact': ct, 'matches': matches}
+
+
 def process_customer_requests(g, dry_run=False, max_creates=5):
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent)); import atera_write as W
-    results, creates = [], 0
+    results, creates, cache = [], 0, {}
     for i in g.items('instances'):
         if (i.get('AteraCustomerId') or '').strip() != AT_PENDING: continue
         iid, name = i['OnbInstanceId'], (i.get('Title') or '').strip()
@@ -649,13 +706,38 @@ def process_customer_requests(g, dry_run=False, max_creates=5):
         cname, cemail = parse_contact(req.get('Contact'))
         if not cname or not cemail:
             finish(AT_INPUT, 'Main contact name and email are required', 'needs_input: contact required'); continue
+        try: dec = decide_request(W, i, req, cname, cemail, cache)
+        except (Exception, SystemExit) as e:
+            r['outcome'] = 'deferred: could not read Atera (' + str(e)[:120] + ')'; continue   # stay pending, retry next round. Nothing created.
+        cd, ct = dec['customer'], dec['contact']
+        r['decision'] = {'customer': cd['action'], 'contact': (ct or {}).get('action'), 'why': cd.get('why')}
+        if cd['action'] == 'missing':
+            finish(AT_CHOICE, cd['why'] + '. Nothing was created. Choose again below.\n' + candidates_note('customer', {'candidates': dec['matches'], 'allow_new': True, 'why': cd['why']}), 'needs_choice: chosen client missing'); continue
+        if cd['action'] == 'ask':
+            lst = '; '.join(f"#{m['id']} {m['name']} ({m['score']}%, {m['why']})" for m in cd['candidates'])
+            finish(AT_CHOICE, f"{cd['why'][0].upper() + cd['why'][1:]}. Nothing was created or changed. Similar Atera clients: {lst}. Choose in the guide: use an existing client" + (' or create a new one.' if cd.get('allow_new') else '.') + '\n' + candidates_note('customer', cd),
+                   'needs_choice: similar or existing client'); r['candidates'] = cd['candidates']; continue
+        if cd['action'] == 'link':
+            cid = int(cd['id'])
+            if ct and ct['action'] == 'ask':
+                finish(AT_CHOICE, f"Client #{cid} is linked as the existing client, but {ct['why']}. Nothing was created. Choose below: use that contact or create a new one.\n" + candidates_note('contact', ct, {'customer_id': cid}), 'needs_choice: similar contact'); continue
+            if dry_run: r['outcome'] = f'would link existing Atera #{cid}, no customer created (dry run)'; r['contact_decision'] = ct; continue
+            contact = {'added': False, 'note': ''}
+            if ct and ct['action'] == 'create':
+                contact = add_request_contact(iid, cid, req.get('Contact'), who, _helper)
+            elif ct: contact['note'] = f'Main contact not created: {ct["why"]}' + (f' (existing Atera contact #{ct["id"]})' if ct.get('id') else '') + '.'
+            r['atera_customer_id'] = cid; r['contact'] = contact
+            nm = next((c['name'] for c in cache['customers'] if str(c['id']) == str(cid)), '')
+            finish(str(cid), f'Existing Atera customer #{cid} {nm} linked ({cd["why"]}). No Atera customer was created. ' + contact['note'], f'linked existing Atera #{cid}' + (' + contact' if contact.get('added') else ''))
+            continue
+        # action == create: the exact dry run first (its own duplicate guard still runs and is never relaxed)
         argv = ['--tool-request', iid, '--approved-by', who, 'customer-create', '--name', name] + (['--domain', domain] if domain else [])
         code, dry = _helper(argv)
         dups = ((dry.get('checks') or {}).get('duplicate_customer') or {}).get('matches') or []
         if dups:
-            lst = '; '.join(f"#{d.get('CustomerID')} {d.get('CustomerName')} ({', '.join(d.get('match') or [])})" for d in dups)
+            m = [{'id': d.get('CustomerID'), 'name': d.get('CustomerName'), 'domain': d.get('Domain'), 'score': 100, 'why': ', '.join(d.get('match') or []), 'strong': True} for d in dups]
             r['duplicates'] = dups
-            finish(AT_REVIEW, f'Duplicate in Atera, so nothing was created or changed. Possible match: {lst}. If it is the same customer, link it in the app; otherwise archive this request.', 'needs_review: duplicate'); continue
+            finish(AT_CHOICE, 'Atera already has a client with this name or domain, so nothing was created. Choose the existing client below.\n' + candidates_note('customer', {'candidates': m, 'allow_new': False, 'why': 'exact match in Atera'}), 'needs_choice: duplicate'); continue
         appr = (dry.get('checks') or {}).get('approval') or {}
         if code != 0 or not appr.get('ok') or dry.get('problems'):
             probs = (dry.get('problems') or []) + (appr.get('problems') or []) or [str(dry.get('raw') or 'helper failed')]
@@ -668,7 +750,7 @@ def process_customer_requests(g, dry_run=False, max_creates=5):
         if code != 0:
             probs = ex.get('problems') or ['helper refused']
             dup2 = ((ex.get('checks') or {}).get('duplicate_customer') or {}).get('matches') or []
-            finish(AT_REVIEW if dup2 else AT_ERROR, 'Atera customer not created: ' + '; '.join(probs)[:400], 'needs_review: duplicate' if dup2 else 'error: ' + '; '.join(probs)[:200]); continue
+            finish(AT_CHOICE if dup2 else AT_ERROR, 'Atera customer not created: ' + '; '.join(probs)[:400], 'needs_choice: duplicate' if dup2 else 'error: ' + '; '.join(probs)[:200]); continue
         if len(new) != 1:
             finish(AT_REVIEW, f'The Atera create call was accepted but the new customer could not be confirmed ({len(new)} matches by name). Check Atera before doing anything else. Nothing else was changed.', 'needs_review: could not confirm id'); continue
         cid = new[0]['CustomerID']
@@ -677,7 +759,8 @@ def process_customer_requests(g, dry_run=False, max_creates=5):
         if W.norm(cur.get('CustomerName')) != W.norm(name):
             finish(AT_REVIEW, f'Created Atera customer #{cid} but the check read back a different name. Check Atera. Nothing else was changed.', 'needs_review: verify failed'); continue
         r['atera_customer_id'] = cid
-        contact = add_request_contact(iid, cid, req.get('Contact'), who, _helper)
+        if ct and ct['action'] == 'skip': contact = {'added': False, 'note': f'Main contact not created: {ct["why"]}' + (f' (existing Atera contact #{ct["id"]})' if ct.get('id') else '') + '.'}
+        else: contact = add_request_contact(iid, cid, req.get('Contact'), who, _helper)
         r['contact'] = contact
         finish(str(cid), f'Atera customer created and verified: #{cid} {cur.get("CustomerName")}' + (f' (domain {cur.get("Domain")})' if cur.get('Domain') else '')
                + f'. Approved by {who} (submitted in the onboarding tool). ' + contact['note'] + ' No address, ZIP or phone was entered.', f'created Atera #{cid}' + (' + contact' if contact.get('added') else ''))
@@ -967,7 +1050,8 @@ def ticket_sync_all(g, iid=None, dry_run=False, insts=None, allrows=None, reques
     try:
         cat, leg = catalog(), legacy_catalog()
         insts = insts if insts is not None else {x['OnbInstanceId']: x for x in g.items('instances')}
-        if iid and iid not in insts: raise SystemExit(f'no instance {iid}')
+        if iid and iid not in insts:   # removed from the tool (or never existed): nothing to sync, not an error. Any Atera ticket is left as it is.
+            return {'ok': True, 'dry_run': dry_run, 'results': [{'instance': iid, 'action': 'skipped', 'reason': 'instance not in the tool (removed); ticket left as is'}]}
         if allrows is None:
             allrows = {}
             for r in g.items('steps'): allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
@@ -1236,6 +1320,12 @@ def watch_customer_requests(A):
         except (Exception, SystemExit) as e:   # Graph.token() exits on a sign-in error; a service must keep running
             g = None
             print(json.dumps({'ts': now(), 'ok': False, 'error': str(e)[:400]}), flush=True)
+        try:   # keep the + New client form's name directory fresh (a failure never blocks the rest of the round)
+            g = g or Graph()
+            dr = refresh_directory(g, dry_run=A.dry_run)
+            if dr.get('refreshed'): print(json.dumps(dict(dr, ts=now(), watching='name-directory')), flush=True)
+        except (Exception, SystemExit) as e:
+            print(json.dumps({'ts': now(), 'ok': False, 'directory_error': str(e)[:300]}), flush=True)
         try:
             g = g or Graph()
             aq = auto_queue_steps(g, dry_run=A.dry_run)
@@ -1697,6 +1787,204 @@ def sync_catalog_steps(g, iid=None, dry_run=False):
 
 
 
+def set_status_cmd(g, A):
+    """set-status (also used by existing-record --apply). A needs instance, step, status, queue, result, result_file."""
+    if not (A.status or A.queue or A.result is not None or A.result_file): raise SystemExit('nothing to set')
+    res = pathlib.Path(A.result_file).read_text() if A.result_file else A.result
+
+    def go():
+        s = step(g, A.instance, A.step); f = {'UpdatedByName': WHO, 'UpdatedAtIso': now()}
+        i = instance(g, A.instance); d = detail(catalog(), i.get('Track'), s, legacy_catalog()); man = is_manual(s, d)
+        if man and A.queue in ('queued', 'running'):
+            raise SystemExit(f"refused: {A.step} is a manual step (a person does it; all client emails are sent by hand). The bot never queues or starts it.")
+        if A.status == 'partial' and A.step not in PARTIAL_OK_STEPS:
+            raise SystemExit(f"refused: only nc-4.2 and nc-3.agents may be marked partial (a partial agent check counts as complete). Use done or skipped (N/A).")
+        gi = gate_info(g, i, s, d, man, catalog()); gated = gi['gate'] and not s.get('Approved')
+        if A.status == 'done':
+            open_ck = checklist_open_items(d, s)
+            if open_ck:
+                ids = ', '.join(it['id'] for it in open_ck)
+                raise SystemExit(
+                    f"refused: {A.step} has {len(open_ck)} open checklist item(s) ({ids}). "
+                    f"Mark each Done or N/A first: botctl checklist {A.instance} {A.step} ITEM --status done|skipped. "
+                    f"N/A (skipped) items are satisfied and do not block the parent step."
+                )
+        if gated and (A.status == 'done' or A.queue == 'completed'):
+            why = 'it is a held step (purchase / report recipients / contact creation)' if gi['hold'] else \
+                  (f"the requester ({gi['requester'] or 'unknown'}) is not covered by the auto-approval policy (@alphacis.com or guest)")
+            raise SystemExit(f"refused: {A.step} still needs the approval tick in the app because {why}. Set needs_input with what must be approved.")
+        if gi['gated'] and not gi['gate'] and not s.get('Approved') and (A.queue in ('running', 'completed') or A.status == 'done') and 'auto-policy: no approval needed' not in (s.get('Notes') or ''):
+            msg = f"auto-policy: no approval needed for {A.step}; requester {gi['auto_policy']}. Duplicate checks and the other safety rules still apply."
+            f['Notes'] = ((s.get('Notes') or '') + '\n' + f'[{now()} {WHO}] {msg}').strip(); f['_policy_event'] = msg
+        if A.status: f.update(Status=A.status, StatusBy=WHO, StatusAtIso=now())
+        if A.queue: f['BotQueue'] = '' if A.queue == 'none' else A.queue
+        if res is not None: f['BotResult'] = res[:60000]
+        pe = f.pop('_policy_event', None)
+        g.update('steps', s, f); f['_policy_event'] = pe; return f
+    f = with_retry(go)
+    if f.get('_policy_event'): event(g, A.instance, A.step, f['_policy_event'])
+    event(g, A.instance, A.step, ', '.join(x for x in (f"status → {A.status}" if A.status else '', f"bot {A.queue}" if A.queue else '', 'result updated' if res is not None else '') if x))
+    out = {'ok': True, 'set': {k: v for k, v in f.items() if k not in ('BotResult', 'Notes', '_policy_event')}}
+    if A.status:   # step status changed: add the Atera ticket comment now (a failure never undoes the status change)
+        ts = ticket_sync_all(g, iid=A.instance)
+        out['ticket_sync'] = [{k: v for k, v in r.items() if k in ('action', 'ticket_id', 'comments', 'resolved', 'reason')} for r in ts['results']]
+    return out
+
+
+# ---------- name directory: a read-only cache of Atera client / contact names for the + New client form ----------
+# The browser cannot call Atera (no CORS, no key), so this loop writes names, ids, domains and e-mails (no secrets, no phones or
+# addresses) into rows of the existing OnboardingSteps list under OnbInstanceId '_name-directory' (every instance loop ignores them).
+# 'customers' holds the client list; 'contacts-N' hold the contacts as gzip+base64 JSON. No new SharePoint list or column is needed,
+# so nothing breaks when the rows are missing: the form then simply shows no suggestions and the watcher still checks live Atera.
+DIR_ID = '_name-directory'
+DIR_MAX_AGE = 600        # seconds between refreshes by the watcher
+DIR_CHUNK = 40000        # max base64 characters per contacts row (a SharePoint text column holds ~63,000)
+
+
+def build_directory(W):
+    customers = live_customers(W); contacts = live_contacts(W)
+    by = {}
+    for c in contacts: by.setdefault(str(c['cust']), []).append([c['id'], c['name'], c['email']])
+    return customers, by
+
+
+def _pack(obj):
+    return base64.b64encode(gzip.compress(json.dumps(obj, separators=(',', ':'), ensure_ascii=False).encode('utf-8'), 9, mtime=0)).decode()
+
+
+def directory_rows(g):
+    return {r.get('StepId'): r for r in g.items('steps', f'fields/OnbInstanceId eq {q(DIR_ID)}')}
+
+
+def directory_age(rows):
+    r = rows.get('customers')
+    if not r: return None
+    try: return (now_dt() - parse_iso_dt(r.get('UpdatedAtIso'))).total_seconds()
+    except Exception: return None
+
+
+def refresh_directory(g, force=False, dry_run=False, max_age=DIR_MAX_AGE):
+    """Rebuild the cache rows from live Atera when older than max_age (or forced). Writes only changed rows; always bumps the freshness stamp."""
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent)); import atera_write as W
+    rows = directory_rows(g); age = directory_age(rows)
+    if not force and age is not None and age < max_age: return {'refreshed': False, 'age_seconds': int(age)}
+    customers, by = build_directory(W)
+    # chunk the contacts by client so a row holds whole clients
+    parts, cur, curlen = [], {}, 0
+    for cid, lst in sorted(by.items(), key=lambda kv: int(kv[0]) if kv[0].isdigit() else 0):
+        cur[cid] = lst; curlen += len(json.dumps(lst))
+        if curlen > 70000: parts.append(cur); cur, curlen = {}, 0
+    if cur: parts.append(cur)
+    packed = [_pack(p_) for p_ in parts]
+    while any(len(x) > DIR_CHUNK for x in packed):   # safety: split further
+        parts = [dict(list(p_.items())[:max(1, len(p_) // 2)]) for p_ in parts] + [dict(list(p_.items())[max(1, len(p_) // 2):]) for p_ in parts if len(p_) > 1]
+        packed = [_pack(p_) for p_ in parts]
+    ts = now()
+    docs = {'customers': {'v': 1, 'at': ts, 'parts': len(packed), 'n_contacts': sum(len(v) for v in by.values()), 'c': [[c['id'], c['name'], c['domain']] for c in customers]}}
+    for n, x in enumerate(packed, 1): docs[f'contacts-{n}'] = {'v': 1, 'at': ts, 'fmt': 'gz+b64', 'd': x}
+    out = {'refreshed': True, 'customers': len(customers), 'contacts': sum(len(v) for v in by.values()), 'contact_rows': len(packed), 'dry_run': dry_run}
+    if dry_run: return out
+    written = 0
+    for sid, doc in docs.items():
+        txt = json.dumps(doc, separators=(',', ':'), ensure_ascii=False)
+        h = hashlib.sha1(re.sub(r'"at":"[^"]*"', '', txt).encode()).hexdigest()[:12]
+        row = rows.get(sid)
+        if row and (row.get('Notes') or '') == h and sid != 'customers': continue
+        f = {'Detail': txt, 'Notes': h, 'UpdatedByName': WHO, 'UpdatedAtIso': ts}
+        if row and sid == 'customers' and (row.get('Notes') or '') == h:
+            g.update('steps', row, {'UpdatedByName': WHO, 'UpdatedAtIso': ts}); continue   # same names: only the freshness stamp changes. Detail is rewritten when names change
+        if row: g.update('steps', row, f)
+        else: g.create('steps', dict(f, Title='Name directory (cache of Atera names, written by Grok Bot)', OnbInstanceId=DIR_ID, StepId=sid, Sort=0, Status='skipped', BotQueue='', Tag='', Approved=False, ApprovalRequired=False, IsCustom=False))
+        written += 1
+    for sid, row in rows.items():   # contact rows beyond the new count: empty them (rows are never deleted)
+        if sid.startswith('contacts-') and sid not in docs and (row.get('Detail') or ''): g.update('steps', row, {'Detail': '', 'Notes': '', 'UpdatedAtIso': ts}); written += 1
+    out['rows_written'] = written
+    return out
+
+
+# ---------- existing-record: step runner helper for nc-1.3 Atera, nc-2.1 QuickBooks, nc-3.1 Cynet ----------
+EXISTING_STEP = {'atera': 'nc-1.3', 'quickbooks': 'nc-2.1', 'cynet': 'nc-3.1'}
+SYSTEM_LABEL = {'atera': 'Atera', 'quickbooks': 'QuickBooks', 'cynet': 'Cynet'}
+
+
+def existing_record_cmd(g, A):
+    """Decide whether the customer already exists in a system, from LIVE data. Read-only unless --apply.
+      link       -> the record exists (linked id, or exactly one exact normalised-name / same-domain match). With --apply the step is
+                    marked done with 'Existing <System> record #<id> linked'. (Cynet: run the token and install-script steps first, then --apply.)
+      ambiguous  -> only similar names (or several exact ones): --apply sets needs_input listing them. Nothing is linked.
+      create     -> nothing similar exists: the step may create the record as before."""
+    N = _nm(); sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    i = instance(g, A.instance); name = (i.get('Title') or '').strip(); req = parse_request(i.get('Notes')); domain = (req.get('Domain') or '').strip().lower()
+    system = A.system; sid = A.step or EXISTING_STEP[system]; linked = None; records = []
+    if system == 'atera':
+        import atera_write as W
+        linked = (atera_info(i)[0] or None)
+        records = live_customers(W)
+    elif system == 'cynet':
+        import atera_write as W, cynet_api as C
+        aid = atera_info(i)[0]
+        if aid and str(aid).isdigit():
+            try: _, cur = W.http('GET', f'/customers/{int(aid)}'); name = (cur.get('CustomerName') or name).strip() or name   # the Cynet group is named exactly like the Atera customer
+            except (Exception, SystemExit): pass
+        records = [{'id': x.get('DbId'), 'name': x.get('Name') or '', 'domain': ''} for x in C.list_groups(argparse.Namespace(parent_guid=None, clients_guid=None))]
+    elif system == 'quickbooks':
+        src = A.candidates_file and pathlib.Path(A.candidates_file).read_text() or A.candidates or '[]'
+        try: raw = json.loads(src)
+        except ValueError: raise SystemExit('--candidates must be JSON: [{"id": "58", "name": "Carlisle Inc."}, ...] (the customers you found by searching QuickBooks)')
+        records = [{'id': x.get('id') if 'id' in x else x.get('Id'), 'name': x.get('name') or x.get('DisplayName') or x.get('CompanyName') or '', 'domain': ''} for x in raw]
+        if A.linked_id: linked = A.linked_id
+    dec = N.decide_record(system, linked, records, name, domain if system == 'atera' else '')
+    out = {'ok': True, 'system': SYSTEM_LABEL[system], 'step': sid, 'instance': A.instance, 'looked_for': name, 'checked_records': len(records), **{k: dec[k] for k in ('decision', 'id', 'name', 'why')},
+           'candidates': [{k: m.get(k) for k in ('id', 'name', 'score', 'why', 'strong')} for m in dec['candidates']]}
+    if dec['decision'] == 'link':
+        out['result_text'] = f"Existing {SYSTEM_LABEL[system]} record #{dec['id']} linked" + (f" ({dec['name']})" if dec.get('name') else '') + f" ({dec['why']}). Nothing was created."
+        out['next'] = 'continue to the next step: run with --apply to mark this step done' + (' (after the Cynet token and install-script steps)' if system == 'cynet' else '')
+    elif dec['decision'] == 'ambiguous':
+        lst = '; '.join(f"#{m['id']} {m['name']} ({m['score']}%, {m['why']})" for m in dec['candidates'])
+        out['result_text'] = f"Possible existing {SYSTEM_LABEL[system]} record(s) found, but not an exact match: {lst}. Choose one to link or say 'create new'."
+        out['next'] = 'ask a person (needs_input); do not create anything'
+    else:
+        out['result_text'] = ''; out['next'] = f'no similar {SYSTEM_LABEL[system]} record exists: continue with the normal create flow for this step'
+    if not A.apply or dec['decision'] == 'create': return out
+    if system == 'atera' and dec['decision'] == 'link' and not (atera_info(i)[0] or None) and atera_info(i)[1] in ('none',):
+        def go():
+            cur = instance(g, A.instance); g.update('instances', cur, {'AteraCustomerId': str(dec['id']), 'UpdatedByName': WHO, 'UpdatedAtIso': now(),
+                'Notes': ((cur.get('Notes') or '') + '\n' + f"[{now()} {WHO}] Existing Atera customer #{dec['id']} linked by the step runner (no customer created).").strip()})
+        with_retry(go); out['linked_on_instance'] = True
+    ns = argparse.Namespace(instance=A.instance, step=sid, result_file=None, result=out['result_text'],
+                            status='done' if dec['decision'] == 'link' else 'needs_input', queue='completed' if dec['decision'] == 'link' else 'none')
+    out['set_status'] = set_status_cmd(g, ns)
+    return out
+
+
+
+# ---------- remove-instance: delete one onboarding from THIS TOOL only ----------
+REMOVE_AUDIT = pathlib.Path(os.environ.get('ONB_REMOVE_AUDIT') or '/workspace/onboarding/state/remove-instance-audit.jsonl')
+
+
+def remove_instance_cmd(g, iid, confirm, dry_run=False, by='botctl'):
+    """Delete the instance row plus its OnboardingSteps and OnboardingEvents rows. Never calls Atera, QuickBooks or Cynet, never touches another
+    instance, the '_name-directory' cache rows or any Atera ticket (ticket-sync and the watcher simply stop seeing the instance).
+    Requires --confirm to equal the instance's name exactly. Writes one audit line to state/remove-instance-audit.jsonl."""
+    if not iid or iid.startswith('_'): raise SystemExit('refused: not a client onboarding id')
+    i = instance(g, iid)
+    name = (i.get('Title') or '')
+    if (confirm or '') != name: raise SystemExit(f'refused: --confirm must equal the onboarding name exactly ("{name}"). Nothing was removed.')
+    steps = g.items('steps', f'fields/OnbInstanceId eq {q(iid)}'); events = g.items('events', f'fields/OnbInstanceId eq {q(iid)}')
+    rec = {'ts': now(), 'by': by, 'instance': iid, 'name': name, 'atera_customer_id': atera_info(i)[0], 'atera_status': atera_info(i)[1], 'steps': len(steps), 'events': len(events),
+           'tool_only': True, 'dry_run': dry_run, 'note': 'SharePoint onboarding rows only; Atera, QuickBooks, Cynet and any Atera ticket untouched'}
+    if not dry_run:
+        for kind, rows in (('steps', steps), ('events', events)):
+            for r in rows: with_retry(lambda r=r, kind=kind: g.delete(kind, r))
+        with_retry(lambda: g.delete('instances', i))
+        try:
+            REMOVE_AUDIT.parent.mkdir(parents=True, exist_ok=True)
+            with REMOVE_AUDIT.open('a') as f: f.write(json.dumps(rec, default=str) + '\n')
+        except OSError as e: rec['audit_warning'] = str(e)[:100]
+    return dict(rec, ok=True, removed=not dry_run)
+
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest='cmd', required=True)
@@ -1719,6 +2007,11 @@ def main():
     a = sp.add_parser('watch-customer-requests'); a.add_argument('--every', type=int, default=60); a.add_argument('--max', type=int, default=5)
     a.add_argument('--dry-run', action='store_true'); a.add_argument('--rounds', type=int, default=0, help=argparse.SUPPRESS)
     sp.add_parser('catalog-info').add_argument('--track', default='new-client')
+    a = sp.add_parser('directory-refresh'); a.add_argument('--force', action='store_true'); a.add_argument('--dry-run', action='store_true')
+    a = sp.add_parser('remove-instance'); a.add_argument('instance'); a.add_argument('--confirm', required=True, help='the onboarding name, exactly'); a.add_argument('--dry-run', action='store_true')
+    a = sp.add_parser('existing-record'); a.add_argument('instance'); a.add_argument('--system', required=True, choices=['atera', 'quickbooks', 'cynet'])
+    a.add_argument('--step', default=None); a.add_argument('--candidates', default=None, help='quickbooks: JSON list of {id,name} found by searching QuickBooks'); a.add_argument('--candidates-file', default=None)
+    a.add_argument('--linked-id', default=None, help='quickbooks: an id already recorded for this client'); a.add_argument('--apply', action='store_true', help='link: mark the step done; ambiguous: set needs_input')
     a = sp.add_parser('find-it-document'); a.add_argument('instance'); a.add_argument('--dest', default='')
     a = sp.add_parser('agent-rollout'); a.add_argument('instance'); a.add_argument('--step', default=None, choices=['nc-4.2', 'nc-3.agents', 'atera', 'cynet'])
     a.add_argument('--write-detail', action='store_true', help='save the machine list to Detail of nc-4.2 and nc-3.agents; does not change Status unless --apply-status')
@@ -1792,45 +2085,7 @@ def main():
         out = {'id': i['OnbInstanceId'], 'name': i.get('Title'), 'track': i.get('Track'), 'atera_customer_id': atera_info(i)[0], 'atera_status': atera_info(i)[1], 'notes': i.get('Notes'),
                'archived': bool(i.get('Archived')), 'auto_run': auto_run_enabled(i), 'progress': progress(st), 'steps': steps}
     elif A.cmd == 'set-status':
-        if not (A.status or A.queue or A.result is not None or A.result_file): raise SystemExit('nothing to set')
-        res = pathlib.Path(A.result_file).read_text() if A.result_file else A.result
-
-        def go():
-            s = step(g, A.instance, A.step); f = {'UpdatedByName': WHO, 'UpdatedAtIso': now()}
-            i = instance(g, A.instance); d = detail(catalog(), i.get('Track'), s, legacy_catalog()); man = is_manual(s, d)
-            if man and A.queue in ('queued', 'running'):
-                raise SystemExit(f"refused: {A.step} is a manual step (a person does it; all client emails are sent by hand). The bot never queues or starts it.")
-            if A.status == 'partial' and A.step not in PARTIAL_OK_STEPS:
-                raise SystemExit(f"refused: only nc-4.2 and nc-3.agents may be marked partial (a partial agent check counts as complete). Use done or skipped (N/A).")
-            gi = gate_info(g, i, s, d, man, catalog()); gated = gi['gate'] and not s.get('Approved')
-            if A.status == 'done':
-                open_ck = checklist_open_items(d, s)
-                if open_ck:
-                    ids = ', '.join(it['id'] for it in open_ck)
-                    raise SystemExit(
-                        f"refused: {A.step} has {len(open_ck)} open checklist item(s) ({ids}). "
-                        f"Mark each Done or N/A first: botctl checklist {A.instance} {A.step} ITEM --status done|skipped. "
-                        f"N/A (skipped) items are satisfied and do not block the parent step."
-                    )
-            if gated and (A.status == 'done' or A.queue == 'completed'):
-                why = 'it is a held step (purchase / report recipients / contact creation)' if gi['hold'] else \
-                      (f"the requester ({gi['requester'] or 'unknown'}) is not covered by the auto-approval policy (@alphacis.com or guest)")
-                raise SystemExit(f"refused: {A.step} still needs the approval tick in the app because {why}. Set needs_input with what must be approved.")
-            if gi['gated'] and not gi['gate'] and not s.get('Approved') and (A.queue in ('running', 'completed') or A.status == 'done') and 'auto-policy: no approval needed' not in (s.get('Notes') or ''):
-                msg = f"auto-policy: no approval needed for {A.step}; requester {gi['auto_policy']}. Duplicate checks and the other safety rules still apply."
-                f['Notes'] = ((s.get('Notes') or '') + '\n' + f'[{now()} {WHO}] {msg}').strip(); f['_policy_event'] = msg
-            if A.status: f.update(Status=A.status, StatusBy=WHO, StatusAtIso=now())
-            if A.queue: f['BotQueue'] = '' if A.queue == 'none' else A.queue
-            if res is not None: f['BotResult'] = res[:60000]
-            pe = f.pop('_policy_event', None)
-            g.update('steps', s, f); f['_policy_event'] = pe; return f
-        f = with_retry(go)
-        if f.get('_policy_event'): event(g, A.instance, A.step, f['_policy_event'])
-        event(g, A.instance, A.step, ', '.join(x for x in (f"status → {A.status}" if A.status else '', f"bot {A.queue}" if A.queue else '', 'result updated' if res is not None else '') if x))
-        out = {'ok': True, 'set': {k: v for k, v in f.items() if k not in ('BotResult', 'Notes', '_policy_event')}}
-        if A.status:   # step status changed: add the Atera ticket comment now (a failure never undoes the status change)
-            ts = ticket_sync_all(g, iid=A.instance)
-            out['ticket_sync'] = [{k: v for k, v in r.items() if k in ('action', 'ticket_id', 'comments', 'resolved', 'reason')} for r in ts['results']]
+        out = set_status_cmd(g, A)
     elif A.cmd == 'checklist':
         def go():
             i = instance(g, A.instance)
@@ -1862,6 +2117,12 @@ def main():
         out = ticket_sync_all(g, iid=(A.instance or None), dry_run=A.dry_run)
     elif A.cmd == 'auto-queue':
         out = auto_queue_steps(g, dry_run=A.dry_run)
+    elif A.cmd == 'remove-instance':
+        out = remove_instance_cmd(g, A.instance, A.confirm, dry_run=A.dry_run)
+    elif A.cmd == 'directory-refresh':
+        out = refresh_directory(g, force=A.force, dry_run=A.dry_run)
+    elif A.cmd == 'existing-record':
+        out = existing_record_cmd(g, A)
     elif A.cmd == 'process-customer-requests':
         out = process_customer_requests(g, dry_run=A.dry_run, max_creates=A.max)
     elif A.cmd == 'find-it-document':

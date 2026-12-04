@@ -148,6 +148,25 @@ class GraphStore {
     const j = await this.req('POST', this.lp(kind) + '/items', {fields: toFields(kind, obj)});
     return fromItem(kind, j);
   }
+  // Remove ONE onboarding from this tool: its steps, events and the instance row, in the three onboarding lists only (the signed-in user's token).
+  // Never touches Atera, QuickBooks or Cynet, and never the shared name directory or any other client.
+  async removeInstance(instanceId) {
+    if (!instanceId || String(instanceId).startsWith('_')) throw new Error('Refused: that is not a client onboarding.');
+    const q = k => `fields/${fld(k, 'OnbInstanceId')} eq '${String(instanceId).replace(/'/g, "''")}'`;
+    const plan = [['steps', await this.items('steps', q('steps'))], ['events', await this.items('events', q('events'))], ['instances', await this.items('instances', q('instances'))]];
+    if (plan[2][1].length !== 1) throw new Error(`Expected exactly one onboarding with this id, found ${plan[2][1].length}. Nothing was removed.`);
+    const counts = {};
+    for (const [kind, rows] of plan) {   // steps and events first, the instance row last (a half-finished removal can simply be run again)
+      counts[kind] = rows.length;
+      for (let i = 0; i < rows.length; i += 20) {
+        const body = {requests: rows.slice(i, i + 20).map((r, n) => ({id: String(n + 1), method: 'DELETE', url: this.lp(kind) + '/items/' + r.itemId}))};
+        const j = await this.req('POST', '/$batch', body);
+        const bad = (j.responses || []).filter(r => r.status >= 300 && r.status !== 404);
+        if (bad.length) throw new Error(`${bad.length} item(s) could not be removed (${(bad[0].body && bad[0].body.error && bad[0].body.error.message) || bad[0].status}). Run it again to finish.`);
+      }
+    }
+    return counts;
+  }
   async createMany(kind, objs) {   // $batch, 20 per request
     for (let i = 0; i < objs.length; i += 20) {
       const chunk = objs.slice(i, i + 20);
@@ -229,6 +248,12 @@ class MockStore {
   }
   async create(kind, obj) { const o = Object.assign({}, obj, {itemId: String(this.n++), etag: '"1"'}); this.db[kind].push(o); return this.clone(o); }
   async createMany(kind, objs) { for (const o of objs) await this.create(kind, o); }
+  async removeInstance(instanceId) {
+    if (!instanceId || String(instanceId).startsWith('_')) throw new Error('Refused: that is not a client onboarding.');
+    const counts = {};
+    for (const k of ['steps', 'events', 'instances']) { const key = k === 'instances' ? 'id' : 'instanceId'; const n0 = this.db[k].length; this.db[k] = this.db[k].filter(x => x[key] !== instanceId); counts[k] = n0 - this.db[k].length; }
+    return counts;
+  }
   async update(kind, obj, patch) {
     const o = this.db[kind].find(x => x.itemId === obj.itemId);
     if (!o) throw new Error('not found');
@@ -540,7 +565,7 @@ const STATUS_PILL = {'Complete': 'ok', 'Needs attention': 'bad', 'In progress': 
 
 // Atera link state of a customer. A request made in this tool stores a marker in AteraCustomerId until the runner
 // (botctl process-customer-requests) creates the customer in Atera and writes the real id back. No secret ever lives in this client.
-const AT_PENDING = 'pending_atera', AT_REVIEW = 'needs_review', AT_ERROR = 'atera_error', AT_INPUT = 'needs_input';
+const AT_PENDING = 'pending_atera', AT_REVIEW = 'needs_review', AT_ERROR = 'atera_error', AT_INPUT = 'needs_input', AT_CHOICE = 'needs_choice';
 function ateraState(i) {
   const a = String((i && i.atera) || '').trim();
   if (!a) return null;
@@ -548,11 +573,45 @@ function ateraState(i) {
   if (a === AT_REVIEW) return {k: 'review', cls: 'bad', text: 'Duplicate (needs review)'};
   if (a === AT_ERROR) return {k: 'error', cls: 'bad', text: 'Atera error (see notes)'};
   if (a === AT_INPUT) return {k: 'input', cls: 'warn', text: 'Needs contact'};
+  if (a === AT_CHOICE) return {k: 'choice', cls: 'warn', text: 'Needs your choice'};
   return {k: 'ready', cls: 'ok', text: /^\d+$/.test(a) ? `Ready (Atera #${a})` : `Atera ${a}`};
 }
 const ateraBadge = i => { const s = ateraState(i); return s ? `<span class="pill ${s.cls}" data-atera="${s.k}">${esc(s.text)}</span>` : ''; };
 // The Atera onboarding ticket (botctl ticket-sync) is recorded in the instance notes as 'Atera onboarding ticket: #<id> (...)'.
 const ateraTicketOf = i => { const m = String((i && i.notes) || '').match(/Atera onboarding ticket:\s*#(\d+)/); return m ? m[1] : ''; };
+
+// ---------- Atera name directory (read-only cache written by Grokbot's watcher: ids, names, domains, contact e-mails; never secrets) ----------
+// Rows of the steps list with OnbInstanceId '_name-directory'. Used only to suggest "Similar existing clients" on the + New client form; the watcher
+// still checks live Atera before it creates anything. A missing directory just means no suggestions.
+const DIR_ID = '_name-directory';
+const S_DIR = {customers: [], contacts: [], at: '', ready: false, key: '', busy: false};
+async function unpackGz(b64) {
+  const bin = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+  const stream = new Blob([bin]).stream().pipeThrough(new DecompressionStream('gzip'));
+  return JSON.parse(await new Response(stream).text());
+}
+async function loadDirectory() {
+  const rows = (S.steps || []).filter(r => r.instanceId === DIR_ID);
+  const key = rows.map(r => r.id + '|' + (r.updatedAt || '') + '|' + (r.notes || '')).sort().join(';');
+  if (key === S_DIR.key || S_DIR.busy) return;
+  S_DIR.busy = true;
+  try {
+    const head = rows.find(r => r.id === 'customers');
+    if (!head) { S_DIR.customers = []; S_DIR.contacts = []; S_DIR.ready = false; S_DIR.key = key; return; }
+    const hd = detailObj(head);
+    S_DIR.customers = (hd.c || []).map(([id, name, domain]) => ({id, name, domain}));
+    S_DIR.at = head.updatedAt || hd.at || '';
+    const contacts = [];
+    for (const r of rows.filter(r => /^contacts-\d+$/.test(r.id)).sort((a, b) => a.id.localeCompare(b.id, undefined, {numeric: true}))) {
+      const dd = detailObj(r); let by = dd.k;
+      if (!by && dd.d && typeof DecompressionStream !== 'undefined') { try { by = await unpackGz(dd.d); } catch (e) { console.warn('directory part failed', e); } }
+      for (const [cust, lst] of Object.entries(by || {})) for (const [id, name, email] of lst) contacts.push({id, cust: Number(cust), name, email});
+    }
+    S_DIR.contacts = contacts; S_DIR.ready = true; S_DIR.key = key;
+    if ($('#custDialog') && $('#custDialog').open) renderSimilar();
+  } finally { S_DIR.busy = false; }
+}
+let S_SIM = {cchoice: '', kchoice: '', userC: false};   // the user's picks in the + New client dialog: 'existing:<id>' | 'new'
 // Company / brand (Alpha CIS or Best Fit IT): a note line 'Company / brand: <name>' on the instance (latest wins, default Alpha CIS).
 // Best Fit IT clients are not billed through Alpha CIS QuickBooks: Grokbot marks their QuickBooks and billing steps N/A, and files the Atera ticket under Best Fit IT.
 const BRANDS = ['Alpha CIS', 'Best Fit IT'];
@@ -793,7 +852,8 @@ function profileOf(I) {
   for (const n of parseNotes(I.notes)) {
     const lines = n.text.split('\n');
     if (lines[0].startsWith('New customer request')) {
-      for (const l of lines) { const m = l.match(/^Contact:\s*(.*?)\s*(?:<([^>]+)>)?$/); if (m) { if (m[1] && !p.contact) p.contact = m[1]; if (m[2] && !p.email) p.email = m[2]; } }
+      for (const l of lines) { const m = l.match(/^Contact:\s*(.*?)\s*(?:<([^>]+)>)?$/); if (m) { if (m[1] && !p.contact) p.contact = m[1]; if (m[2] && !p.email) p.email = m[2]; }
+        const mm = l.match(/^Machines supported:\s*(\d+)\s*$/); if (mm && !p.machines) p.machines = mm[1]; }
     }
     if (lines[0].startsWith(PROFILE_HEAD)) {
       Object.assign(p, {confirmed: true, by: n.who, at: n.ts});
@@ -977,6 +1037,7 @@ async function refresh(force) {
   }
 }
 function render() {
+  loadDirectory().catch(e => console.warn('directory', e));
   const a = document.activeElement;
   if (a && a.dataset && a.dataset.dirty) return;                          // someone is typing a note
   if (a && a.closest && a.closest('#setupf')) return;                     // someone is editing the client details
@@ -1026,11 +1087,30 @@ function nextHtml(M) {
   const extra = (s.id === 'nc-3.handoff' && !bad) ? '<br>' + esc(handoffWait(M.I)) : '';
   return `<div class="next${bad ? ' bad' : ''}"><span><b>Next up · ${st ? `${st.n}. ${esc(st.title)}` : ''}</b><br>${esc(what + s.title)}${extra}</span><span class="acts">${run}<a href="#" class="btn small" data-jump="t-${esc(s.id)}">Go to it</a></span></div>`;
 }
+
+// The watcher found an existing or similar Atera client/contact and nothing was created: the last 'Match candidates: {json}' note line lists them.
+function matchCandidates(I) {
+  let last = null; const re = /Match candidates:\s*(\{.*\})/g; let m; const notes = String((I && I.notes) || '');
+  while ((m = re.exec(notes))) { try { last = JSON.parse(m[1]); } catch { /* ignore a damaged line */ } }
+  return last;
+}
+function choiceHtml(I) {
+  const mc = matchCandidates(I) || {kind: 'customer', candidates: [], allow_new: true};
+  const isContact = mc.kind === 'contact', list = (mc.candidates || []);
+  const rows = list.map(c => isContact
+    ? `<div class="simrow"><span><b>${esc(c.name)}</b> &lt;${esc(c.email || '')}&gt; <span class="sm mute">${esc(c.why || '')} · ${esc(c.score)}%</span></span><button class="pri small" data-choice="cont-existing" data-id="${esc(c.id)}">Use existing contact</button></div>`
+    : `<div class="simrow"><span><b>${esc(c.name)}</b> <span class="sm mute">Atera #${esc(c.id)} · ${esc(c.why || '')} · ${esc(c.score)}%</span></span><button class="pri small" data-choice="cust-existing" data-id="${esc(c.id)}" data-name="${esc(c.name)}">Use existing client #${esc(c.id)}</button></div>`).join('');
+  const nw = mc.allow_new === false ? '<div class="sm mute" style="margin-top:6px">Atera already has this exact name or domain, so a second one is never created.</div>'
+    : `<button class="small" data-choice="${isContact ? 'cont-new' : 'cust-new'}" style="margin-top:6px">${isContact ? 'Create new contact' : 'Create new client anyway'}</button>`;
+  return `<div class="card pad panel bad" id="choicepanel"><b>${isContact ? 'A similar contact already exists in Atera.' : 'Atera already has a client like this one.'}</b> Nothing was created. Choose what Grokbot should do; the onboarding continues right after.
+    <div class="simlist">${rows}</div>${nw} <button class="small" data-arch="1" style="margin-top:6px">Archive</button></div>`;
+}
 function ateraHtml(M) {
   const I = M.I, a = ateraState(I); let h = '';
   if (a && a.k === 'pending') h += `<div class="card pad panel"><b>Atera customer: on its way.</b> Grokbot creates it in Atera within about a minute, after checking for an existing customer with the same name or domain. This page updates by itself. If it still says this after 5 minutes, Grokbot's customer watcher is not running.</div>`;
   if (a && a.k === 'review') h += `<div class="card pad panel bad"><b>Possible duplicate in Atera.</b> Nothing was created or changed. The matches are in the onboarding notes below. If one of them is this client, enter its Atera ID; otherwise archive this client.
     <form id="linkf" class="acts" style="margin-top:8px"><input id="aid" name="aid" inputmode="numeric" pattern="[0-9]+" placeholder="Existing Atera customer ID" required style="max-width:240px"><button class="pri">Use this Atera customer</button><button type="button" data-arch="1">Archive</button></form></div>`;
+  if (a && a.k === 'choice') h += choiceHtml(I);
   if (a && a.k === 'error') h += `<div class="card pad panel bad"><b>Grokbot could not create the Atera customer.</b> The reason is in the onboarding notes below. Nothing was deleted. <button class="small" data-retry="1">Try again</button></div>`;
   if (a && a.k === 'input') h += `<div class="card pad panel bad"><b>Main contact name and email are required.</b> Nothing was created in Atera. Archive this request and submit it again from + New client, with both the contact name and email filled in.</div>`;
   if (!M.steps.length) h += `<div class="card pad panel"><b>Onboarding not started.</b> Starting adds the ${I.track === 'new-client' ? '24' : ''} steps to this client. Grokbot picks up its next step automatically when earlier steps are complete. <button class="pri small" data-start="1">Start onboarding</button></div>`;
@@ -1046,8 +1126,8 @@ function setupHtml(M) {
     ${fld('contact', 'Primary contact (gets the reports)')}${fld('email', 'Primary contact email', 'email')}
     ${fld('phone', 'Main phone', 'tel')}<label for="f-type">Contract type<select id="f-type" data-f="type">${TYPES.map(t => `<option${p.type === t ? ' selected' : ''}>${t}</option>`).join('')}</select></label>
     ${fld('address', 'Site address', 'text', 'span2')}
-    ${fld('users', 'Users supported', 'number')}${fld('machines', 'Machines supported', 'number')}
-    ${fld('fee', 'Monthly fee ($)', 'number')}${fld('onb', 'Onboarding fee ($)', 'number')}
+    ${fld('users', 'Users supported', 'number')}${fld('machines', 'Machines supported * (endpoints to onboard)', 'number')}
+    ${brandOf(I) === 'Best Fit IT' ? '<div class="span2 sm mute">Best Fit IT: no monthly or onboarding fee is needed here (billing is skipped).</div>' : `${fld('fee', 'Monthly fee ($) *', 'number')}${fld('onb', 'Onboarding fee ($)', 'number')}`}
     ${fld('start', 'Start date', 'date')}${fld('term', 'Term', 'text', '', '24 months')}
     ${fld('prov', 'Outgoing IT provider', 'text', '', 'Leave blank if none')}${fld('provContact', 'Provider contact name')}
     ${fld('provEmail', 'Provider email', 'email', 'span2')}
@@ -1243,6 +1323,9 @@ function pageHtml(M) {
     <div class="span2"><button class="pri">Add step</button></div></form></div></details>
   <details class="card plain" data-key="activity"${S.open.activity ? ' open' : ''}><summary><span class="caret">▸</span>Activity</summary><div class="cbody log">${S.events.slice().sort((a, b) => String(b.ts).localeCompare(String(a.ts))).slice(0, 60)
     .map(e => `<div><span class="mute">${fmt(e.ts)} · ${esc(e.who)} · </span>${e.stepId ? esc(stepTitle(I, e.stepId)) + ': ' : ''}${esc(e.what)}</div>`).join('') || '<div class="mute">No activity yet.</div>'}</div></details>
+  <details class="card plain danger" data-key="danger"${S.open.danger ? ' open' : ''}><summary><span class="caret">▸</span>Danger zone</summary><div class="cbody">
+    <p class="sm" style="margin:0 0 8px"><b>Remove from tool</b> deletes this onboarding (its steps and activity) from this tool only. Atera, QuickBooks and Cynet records, and any Atera ticket, are not touched.</p>
+    <button class="small bad" data-rm="1">Remove from tool…</button></div></details>
   <div class="acts" style="margin-top:16px"><button class="small" data-arch="1">${I.archived ? 'Unarchive client' : 'Archive client'}</button><span class="sm mute">Created by ${esc(I.createdBy || '')} ${fmt(I.createdAt)} · last change ${esc(I.updatedBy || '')} ${fmt(I.updatedAt)}</span></div>`;
 }
 
@@ -1460,7 +1543,7 @@ function wireEvents() {
     const d = t.dataset, I = curInst();
     if (d.open) { S.open = {}; S.draft = null; location.hash = d.open; return; }
     if (d.jump) { e.preventDefault(); jump(d.jump); return; }
-    if (d.act === 'newcust') { clearCustErrors(); $('#custDialog').showModal(); const n = $('#custf [name=name]'); if (n) n.focus(); return; }
+    if (d.act === 'newcust') { clearCustErrors(); S_SIM = {cchoice: '', kchoice: '', userC: false}; renderSimilar(); $('#custDialog').showModal(); const n = $('#custf [name=name]'); if (n) n.focus(); return; }
     if (d.act === 'other') { $('#addDialog').showModal(); return; }
     if (d.act === 'arch') { e.preventDefault(); S.showArch = !S.showArch; render(); return; }
     if (d.copy) { toast(await copyText(d.copy) ? 'Copied' : 'Select the text and copy it'); return; }
@@ -1492,7 +1575,13 @@ function wireEvents() {
     if (d.mrefresh) { e.preventDefault(); requestMachineRefresh(); return; }
     if (d.arch) { act(() => patchInst({archived: !I.archived}, I.archived ? 'unarchived' : 'archived')); return; }
     if (d.start) { act(async () => { await addSteps(I.id, I.track); await logEvent(I.id, '', 'started the onboarding'); }); return; }
+    if (d.rm) { openRemoveDialog(I); return; }
     if (d.retry) { act(() => patchInst({atera: AT_PENDING}, 'Atera request retried')); return; }
+    if (d.choice) {   // answer to a 'needs your choice' prompt: record it and send the request back to Grokbot (it never creates anything next to an exact match)
+      const line = {'cust-existing': `Customer choice: existing #${d.id}${d.name ? ' (' + oneLine(d.name) + ')' : ''}`, 'cust-new': 'Customer choice: new',
+        'cont-existing': `Contact choice: existing #${d.id}`, 'cont-new': 'Contact choice: new'}[d.choice];
+      if (line) act(() => patchInst({atera: AT_PENDING, notes: appendNote(I.notes, line)}, 'chose: ' + line.toLowerCase())); return;
+    }
   });
   document.addEventListener('input', e => {
     const el = e.target;
@@ -1522,7 +1611,9 @@ function wireEvents() {
     const f = e.target, I = curInst();
     if (f.id === 'setupf') { e.preventDefault();
       const p = Object.assign({}, profileOf(I), S.draft && S.draft.id === I.id ? S.draft.p : {});
-      const miss = [['contact', 'primary contact'], ['email', 'primary contact email']].filter(([k]) => !String(p[k] || '').trim());
+      const need = [['contact', 'primary contact'], ['email', 'primary contact email'], ['machines', 'number of machines supported']];
+      if (brandOf(I) !== 'Best Fit IT') need.push(['fee', 'monthly fee']);   // billing: Alpha CIS only
+      const miss = need.filter(([k]) => !String(p[k] || '').trim() || (['machines', 'fee'].includes(k) && !(Number(p[k]) > 0)));
       if (miss.length) { $('#setup-err').textContent = 'Add the ' + miss.map(m => m[1]).join(' and ') + ' to confirm.'; const x = $('#f-' + miss[0][0]); if (x) x.focus(); return; }
       if (p.email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(p.email)) { $('#setup-err').textContent = 'The primary contact email does not look right.'; $('#f-email').focus(); return; }
       const firstTime = !profileOf(I).confirmed; document.activeElement && document.activeElement.blur();
@@ -1560,6 +1651,54 @@ async function createInstance(name, track, atera, opts) {
   await logEvent(id, '', `created instance (${track})`);
   return id;
 }
+
+// ---------- "Similar existing clients / contacts" prompt on the + New client form ----------
+function chosenCustomerId(d) { const m = String((d && d.cchoice) || '').match(/^existing:(\d+)$/); return m ? m[1] : null; }
+function similarFor(d) {
+  d = d || {}; const name = oneLine(d.name), domain = oneLine(d.domain), cname = oneLine(d.cname), cemail = oneLine(d.cemail).toLowerCase();
+  const out = {customers: [], contacts: [], inTool: []};
+  if (!S_DIR.ready) return out;
+  if (name.length >= 2 || domain) out.customers = NM.rankCustomers(name, domain.toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, ''), S_DIR.customers, cemail);
+  if (cname.length >= 3 || EMAIL_RE.test(cemail)) out.contacts = NM.rankContacts(cname, EMAIL_RE.test(cemail) ? cemail : '', S_DIR.contacts, chosenCustomerId(d));
+  if (name) out.inTool = S.instances.filter(i => !i.archived && i.track === 'new-client' && NM.norm(i.name) === NM.norm(name));
+  return out;
+}
+function formValues() { const f = $('#custf'); return f ? Object.fromEntries(new FormData(f)) : {}; }
+function renderSimilar() {
+  const box = $('#similar'); if (!box) return;
+  const d = formValues(), sim = similarFor(d);
+  const hasC = sim.customers.length > 0, strong = sim.customers.some(m => m.strong);
+  let cs = (hasC && S_SIM.userC && d.cchoice) ? d.cchoice : '';   // only a click counts as the user's own choice
+  if (cs && cs !== 'new' && !sim.customers.some(m => 'existing:' + m.id === cs)) cs = '';
+  if (cs === 'new' && strong) cs = '';
+  if (hasC && strong && !cs) cs = 'existing:' + sim.customers[0].id;   // an exact match leaves one valid answer: use the existing client
+  S_SIM.cchoice = hasC ? cs : '';
+  sim.contacts = similarFor(Object.assign({}, d, {cchoice: cs})).contacts;   // contacts are matched against the client that is now chosen
+  const cNames = new Map(S_DIR.customers.map(c => [String(c.id), c.name]));
+  let h = '';
+  if (sim.inTool.length) h += `<p class="sm mute">Already in this tool: <b>${sim.inTool.map(i => esc(i.name)).join(', ')}</b>. You can still add a new onboarding for it.</p>`;
+  if (!S_DIR.ready && ((d.name || '').length >= 2)) h += '<p class="sm mute">The Atera name list is not available right now. Grokbot still checks Atera for an existing client before it creates anything.</p>';
+  if (hasC) {
+    h += `<fieldset class="simbox"><legend>Similar existing clients in Atera</legend><span class="field-err" data-for="cchoice" hidden></span>`
+      + sim.customers.map(m => `<label class="check simopt"><input type="radio" name="cchoice" value="existing:${esc(m.id)}"${cs === 'existing:' + m.id ? ' checked' : ''}> <span>Use existing client <b>${esc(m.name)}</b> (#${esc(m.id)}) <span class="sm mute">${esc(m.score)}% match · ${esc(m.why)}${m.domain ? ' · ' + esc(m.domain) : ''}</span></span></label>`).join('')
+      + (strong ? '<div class="sm mute simnote">Atera already has this exact name or domain, so a second client is not created: the onboarding is added here and linked to the existing client.</div>'
+        : `<label class="check simopt"><input type="radio" name="cchoice" value="new"${cs === 'new' ? ' checked' : ''}> <span>Create new client anyway <span class="sm mute">(<b>${esc(oneLine(d.name))}</b>)</span></span></label>`)
+      + '</fieldset>';
+  }
+  const cid = chosenCustomerId({cchoice: cs});
+  if (sim.contacts.length) {
+    let ks = d.kchoice || ''; if (ks && ks !== 'new' && !sim.contacts.some(m => 'existing:' + m.id === ks)) ks = '';
+    const same = sim.contacts.find(m => m.strong && cid && String(m.cust) === cid), sameEmail = !!same;
+    if (same) ks = 'existing:' + same.id;   // that e-mail is already a contact on the chosen client: the only valid answer is to use it
+    S_SIM.kchoice = ks;
+    h += `<fieldset class="simbox"><legend>Similar existing contacts in Atera</legend><span class="field-err" data-for="kchoice" hidden></span>`
+      + sim.contacts.map(m => `<label class="check simopt"><input type="radio" name="kchoice" value="existing:${esc(m.id)}"${ks === 'existing:' + m.id ? ' checked' : ''}> <span>Use existing contact <b>${esc(m.name)}</b> &lt;${esc(m.email)}&gt; <span class="sm mute">${esc(m.score)}% · ${esc(m.why)}${cNames.get(String(m.cust)) ? ' · at ' + esc(cNames.get(String(m.cust))) : ''}</span></span></label>`).join('')
+      + (sameEmail ? '<div class="sm mute simnote">That e-mail is already a contact on this client, so a duplicate is not created.</div>'
+        : `<label class="check simopt"><input type="radio" name="kchoice" value="new"${ks === 'new' ? ' checked' : ''}> <span>Create new contact <span class="sm mute">(${esc(oneLine(d.cname))} &lt;${esc(oneLine(d.cemail))}&gt;)</span></span></label>`)
+      + '</fieldset>';
+  } else S_SIM.kchoice = '';
+  box.innerHTML = h; box.hidden = !h;
+}
 // New customer: records the request (name, required contact name and email, optional domain/notes). The runner creates the Atera customer later; this client never talks to Atera.
 const oneLine = s => String(s || '').replace(/[\[\]\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
@@ -1571,7 +1710,7 @@ function clearCustErrors() {
 }
 function setCustFieldError(name, msg) {
   const form = $('#custf'), inp = form && form.elements[name];
-  if (inp) { inp.setAttribute('aria-invalid', 'true'); inp.classList.add('invalid'); }
+  if (inp && inp.setAttribute) { inp.setAttribute('aria-invalid', 'true'); inp.classList.add('invalid'); }
   const el = form && form.querySelector(`.field-err[data-for="${name}"]`);
   if (el) { el.textContent = msg; el.hidden = false; }
 }
@@ -1580,12 +1719,17 @@ function validateCustomerForm(d) {
   const name = oneLine(d.name), domain = oneLine(d.domain).toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
   const cname = oneLine(d.cname), cemail = oneLine(d.cemail).toLowerCase();
   let first = '';
-  const fail = (field, msg) => { setCustFieldError(field, msg); if (!first) first = msg; const inp = $('#custf') && $('#custf').elements[field]; if (inp && !document.querySelector('#custf [aria-invalid="true"]:focus')) inp.focus(); return msg; };
+  const fail = (field, msg) => { setCustFieldError(field, msg); if (!first) first = msg; const inp = $('#custf') && $('#custf').elements[field]; if (inp && inp.focus && !document.querySelector('#custf [aria-invalid="true"]:focus')) inp.focus(); return msg; };
   if (!name) return fail('name', 'Enter the customer name.');
   if (domain && !/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(domain)) return fail('domain', 'The domain should look like example.com.');
   if (!cname) return fail('cname', 'Enter the main contact name.');
   if (!cemail) return fail('cemail', 'Enter the main contact email.');
   if (!EMAIL_RE.test(cemail)) return fail('cemail', 'The contact email does not look right.');
+  if (!(parseInt(d.machines, 10) >= 1) || !/^\d+$/.test(String(d.machines).trim())) return fail('machines', 'Enter how many machines (endpoints) will be onboarded. It is required for every company.');
+  const sim = similarFor(d);
+  if (sim.customers.length && !d.cchoice) return fail('cchoice', 'Choose: use an existing client, or create a new client anyway.');
+  if (sim.customers.length && d.cchoice === 'new' && sim.customers.some(m => m.strong)) return fail('cchoice', 'Atera already has a client with this exact name or domain. Use the existing client.');
+  if (sim.contacts.length && !d.kchoice) return fail('kchoice', 'Choose: use the existing contact, or create a new contact.');
   return '';
 }
 async function createCustomerRequest(d) {
@@ -1593,16 +1737,48 @@ async function createCustomerRequest(d) {
   if (err) throw new Error(err);
   const name = oneLine(d.name), domain = oneLine(d.domain).toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
   const cname = oneLine(d.cname), cemail = oneLine(d.cemail).toLowerCase(), notes = oneLine(d.notes);
-  if (S.instances.some(i => !i.archived && normName(i.name) === normName(name))) throw new Error('A customer with that name already exists in this tool. Open it from the list instead.');
   const brand = BRANDS.includes(d.brand) ? d.brand : BRANDS[0];
+  const choiceLine = (kind, v) => !v ? '' : v === 'new' ? `${kind} choice: new` : /^existing:\d+$/.test(v) ? `${kind} choice: existing #${v.split(':')[1]}` : '';
+  const cc = choiceLine('Customer', d.cchoice), kc = choiceLine('Contact', d.kchoice);
+  const exName = cc.startsWith('Customer choice: existing') ? ((S_DIR.customers.find(c => String(c.id) === d.cchoice.split(':')[1]) || {}).name || '') : '';
   const note = ['New customer request (pending Atera)', `Customer: ${name}`, domain && `Domain: ${domain}`, `Contact: ${cname} <${cemail}>`,
-    `Company / brand: ${brand}`, `Requested by: ${S.email || S.who}`, notes && `Notes: ${notes}`].filter(Boolean).join('\n');
+    `Machines supported: ${parseInt(d.machines, 10)}`, `Company / brand: ${brand}`, cc && (cc + (exName ? ` (${oneLine(exName)})` : '')), kc, `Requested by: ${S.email || S.who}`, notes && `Notes: ${notes}`].filter(Boolean).join('\n');
   return createInstance(name, 'new-client', AT_PENDING, {withSteps: d.start === 'on' || d.start === true, note});
 }
 
 
+
+// ---------- Remove from tool (tool only: never Atera, QuickBooks or Cynet) ----------
+function openRemoveDialog(I) {
+  const dlg = $('#rmDialog'); if (!dlg || !I) return;
+  dlg.dataset.id = I.id; $('#rmName').textContent = I.name; $('#rmType').value = ''; $('#rmErr').textContent = ''; $('#rmGo').disabled = true;
+  dlg.showModal(); $('#rmType').focus();
+}
+const rmMatches = (typed, name) => String(typed || '').trim().toLowerCase() === String(name || '').trim().toLowerCase() && !!String(name || '').trim();
+function wireRemoveDialog() {
+  const dlg = $('#rmDialog'); if (!dlg) return;
+  $('#rmType').oninput = () => { const I = S.instances.find(i => i.id === dlg.dataset.id); $('#rmGo').disabled = !(I && rmMatches($('#rmType').value, I.name)); };
+  $('#rmCancel').onclick = () => dlg.close();
+  $('#rmForm').onsubmit = async ev => {
+    ev.preventDefault();
+    const I = S.instances.find(i => i.id === dlg.dataset.id);
+    if (!I || !rmMatches($('#rmType').value, I.name)) { $('#rmErr').textContent = 'Type the client name exactly to confirm.'; return; }
+    $('#rmGo').disabled = true; S.busy = true;
+    try {
+      const counts = await S.store.removeInstance(I.id);
+      dlg.close(); S.cur = null; S.draft = null; S.open = {}; location.hash = '#/'; toast(`Removed ${I.name} from the tool (${counts.steps} steps, ${counts.events} activity entries). Atera, QuickBooks and Cynet were not touched.`);
+    } catch (e) { $('#rmErr').textContent = e.message || String(e); }
+    finally { S.busy = false; await refresh(true); }
+  };
+}
+
 // Test mode only: one example client so the page shows a run in progress. Nothing here touches SharePoint.
 async function seedMock() {
+  const ts0 = nowIso();   // a sample Atera name directory (test mode only; the live one is written by Grokbot's watcher)
+  S.store.db.steps.push({instanceId: DIR_ID, id: 'customers', title: 'Name directory', updatedAt: ts0, notes: 'mock', detail: {v: 1, at: ts0, parts: 1, c: [
+    [10, 'Carlisle Inc.', 'carlisleinc.com'], [11, 'M.E.M. LLC', 'mem-ins.example'], [12, 'Buckhead America Corp', 'buckheadamerica.example'], [13, 'Carlton Dental', ''], [14, 'Fernway', 'fernway.example'], [15, 'Best Fit IT', '']]}});
+  S.store.db.steps.push({instanceId: DIR_ID, id: 'contacts-1', title: 'Name directory', updatedAt: ts0, notes: 'mock', detail: {v: 1, at: ts0, k: {
+    10: [[1, 'Maya Chen', 'maya@carlisleinc.com'], [2, 'Dan Ruiz', 'dan@carlisleinc.com']], 11: [[3, 'Pat Lee', 'pat@mem-ins.example']], 12: [[4, 'Maya T. Chen', 'mchen@buckheadamerica.example']]}}});
   const id = await createInstance('Example: Brightwater Veterinary Clinic', 'new-client', '231', {note: 'New customer request (pending Atera)\nCustomer: Example: Brightwater Veterinary Clinic\nDomain: brightwatervet.example\nContact: Dr. Maya Chen <maya@brightwatervet.example>\nRequested by: test.user@alphacis.com'});
   const I = S.store.db.instances.find(i => i.id === id);
   I.notes = appendNote(I.notes, profileText({contact: 'Dr. Maya Chen', email: 'maya@brightwatervet.example', phone: '(678) 555-0137', address: '27 Lakeview Dr, Alpharetta, GA', type: 'Security + Unlimited',
@@ -1673,11 +1849,14 @@ async function startApp() {
   $('#trackSel').innerHTML = Object.entries(S.catalog.tracks).map(([k, v]) => `<option value="${k}">${esc(v.title)} (${v.steps.length} steps)</option>`).join('');
   $('#addCancel').onclick = () => $('#addDialog').close();
   $('#custCancel').onclick = () => $('#custDialog').close();
+  let simTimer = null;
+  $('#custf').addEventListener('input', ev => { const t = ev.target; if (t && t.type === 'radio') { if (t.name === 'cchoice') S_SIM.userC = true; renderSimilar(); return; } clearTimeout(simTimer); simTimer = setTimeout(renderSimilar, 150); });
+  $('#custf').addEventListener('change', ev => { if (ev.target && ev.target.type === 'radio') renderSimilar(); });
   $('#custf').onsubmit = ev => { ev.preventDefault(); const form = ev.target, d = Object.fromEntries(new FormData(form));
     const err = validateCustomerForm(d); if (err) { $('#custErr').textContent = err; return; }
     $('#custbtn').disabled = true; $('#custErr').textContent = '';
     S.busy = true;
-    createCustomerRequest(d).then(async id => { S.tog.clear(); S.cur = id; location.hash = id; S.events = []; form.reset(); clearCustErrors(); $('#custDialog').close(); banner(''); })
+    createCustomerRequest(d).then(async id => { S.tog.clear(); S.cur = id; location.hash = id; S.events = []; form.reset(); S_SIM = {cchoice: '', kchoice: '', userC: false}; renderSimilar(); clearCustErrors(); $('#custDialog').close(); banner(''); })
       .catch(e => { $('#custErr').textContent = e.message; })
       .finally(async () => { S.busy = false; $('#custbtn').disabled = false; await refresh(true); }); };
   $('#newf').onsubmit = ev => { ev.preventDefault(); const d = Object.fromEntries(new FormData(ev.target)); $('#createbtn').disabled = true;
@@ -1701,10 +1880,10 @@ function wireAdmin() {
   };
 }
 async function boot() {
-  try { S.catalog = await (await fetch('catalog.json?v=20261203w', {cache: 'no-store'})).json(); }
+  try { S.catalog = await (await fetch('catalog.json?v=20261204a', {cache: 'no-store'})).json(); }
   catch (e) { screen('<h2>Could not load catalog.json</h2><p>' + esc(e.message) + '</p>'); return; }
-  try { const r = await fetch('catalog-legacy.json?v=20261203w', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
-  wireAdmin(); wireEvents();
+  try { const r = await fetch('catalog-legacy.json?v=20261204a', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
+  wireAdmin(); wireEvents(); wireRemoveDialog();
   if (MOCK) {
     $('#mode').textContent = 'TEST MODE · in memory · nothing is saved'; $('#mode').classList.remove('hide');
     S.store = new MockStore(); S.who = 'Test User'; S.email = new URLSearchParams(location.search).get('as') || 'test.user@alphacis.com'; $('#user').textContent = S.who;
