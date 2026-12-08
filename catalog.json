@@ -36,7 +36,7 @@
     "Client communication (manual: Team sends, Grokbot never emails)": "Team sends these emails by hand from their own mailbox. Grokbot never drafts, queues or sends email. Use Copy text or Open in mail app on each step.",
     "Accounts & tenants": "Grokbot starts here, after the manual emails are ticked. Customer and Cynet steps need no approval when the requester is on @alphacis.com or a guest; duplicates always stop the write.",
     "Billing setup": "Grokbot saves the first invoice as a draft and never sends it. The draft and recurring invoicing need no approval for @alphacis.com or guest requesters; the recurring template bills monthly on the 20th and auto-sends like the other clients.",
-    "Deployment & assessment": "Agents are installed by the client or a tech. Grokbot confirms, inventories and documents. The Cynet push and Network Discovery need no approval for @alphacis.com or guest requesters.",
+    "Deployment & assessment": "Agents are installed by the client or a tech. Grokbot confirms, inventories and documents. The Cynet push and Network Discovery need no approval for @alphacis.com or guest requesters. The Cynet group, token, push and check-in steps run anytime, in parallel with these.",
     "Migration of services": "Mostly vendor and client actions. Each can be marked N/A.",
     "Report configuration": "Held: saving the schedules sends reports to the client contact, so the approval tick is still needed."
    },
@@ -617,6 +617,7 @@
      "auto": "api",
      "approval": true,
      "method": [
+      "Runs anytime (Dec 8 2026 rule): this Cynet step does not wait for earlier steps or sections, and no other step waits for it (nc-3.2 still needs nc-3.1). It needs only the Atera customer link (the exact Atera name comes from it). Order inside the Cynet track: group, token, install script (nc-3.1), then the push (nc-3.3), then the check-in count (nc-3.agents).",
       "Uses the Cynet API, not the browser: python3 /workspace/onboarding-site/bot/cynet_api.py (API user credentials are read from /home/box/.config/cynet and are never printed). Existing clients are GROUPS (Windows) inside the Cynet site \"AlphaCIS Clients\"; a new client is set up the same way. Never create a Cynet site.",
       "Look up the official customer name in Atera (the onboarding's Atera customer ID from nc-1.3, python3 /workspace/onboarding/atera_check.py customer <id>). The group name must be identical to that Atera customer name. Never invent, shorten or otherwise change it.",
       "Search first: botctl existing-record --system cynet (and cynet_api.py find-group --name \"<Atera name>\"). An existing group is linked ('Existing Cynet record #id linked') and the step continues; only a similar-but-not-exact name asks a person. Never create a duplicate (create-group repeats the exact, case-insensitive duplicate check and refuses).",
@@ -638,7 +639,8 @@
       "nc-1.3"
      ],
      "merged_from": [],
-     "sort": 13
+     "sort": 13,
+     "anytime": true
     },
     {
      "id": "nc-3.2",
@@ -677,11 +679,14 @@
      "auto": "browser",
      "approval": true,
      "method": [
-      "Computer-use in Atera per KB 148: deploy the Cynet agent to all of the customer's devices (IT Automation / software deployment).",
-      "Verify coverage: every agent shows Cynet in software inventory or in the Cynet console."
+      "Runs anytime (Dec 8 2026 rule): this Cynet step does not wait for earlier steps or sections, and no other step waits for it (nc-3.2 still needs nc-3.1). It needs only the Atera customer link (the exact Atera name comes from it). Order inside the Cynet track: group, token, install script (nc-3.1), then the push (nc-3.3), then the check-in count (nc-3.agents).",
+      "Auto-queue queues this step only when nc-3.1 is done, the Atera customer link exists, and Atera shows at least one agent under that customer id. With 0 agents it simply waits (no needs_input, no message).",
+      "Targets: run python3 bot/botctl.py cynet-targets <instance> (read-only). Deploy ONLY to targets[]: the machines Atera currently shows under this onboarding's Atera customer id that are not yet in the client's Cynet group. If it returns ok=false (for example name_mismatch: the Atera customer under that id is not named like this onboarding), do not deploy: set needs_input with the reason. If targets is empty because every Atera machine is already in the group, mark the step done ('Already in Cynet').",
+      "Deploy: computer-use in the signed-in Atera session per KB 148 (IT Automation / run a script on those machines). Use the Windows install command saved by nc-3.1 (cynet_api.py get-install-script, box-only file; its -group64 argument puts each agent into this client's group) and the Atera customer field \"Cynet Token\" if the script needs it. Scope strictly to the targets; never another customer's machines. Never print the command or the token. If the Atera browser session is signed out, set needs_input 'Atera browser sign-in needed' and carry on with other work.",
+      "Done when the script has been dispatched to every target and Atera shows it ran or queued (offline machines install when they check in). Write 'Pushed to N machine(s)' in the result. The Cynet check-in count is nc-3.agents (watcher only)."
      ],
      "inputs": [],
-     "done": "Every agent shows Cynet installed.",
+     "done": "Cynet install was pushed to every machine Atera shows for this client (the Cynet check-in count follows in nc-3.agents).",
      "human": "",
      "guide": [
       "Open https://app.atera.com/new/kb/article/148.",
@@ -690,11 +695,11 @@
      "template_note": "Follow this KB article to push Cynet through Atera: https://app.atera.com/new/kb/article/148",
      "gate_label": "Runs without approval when the requester is on @alphacis.com or is a guest. Any other requester must tick here first.",
      "depends": [
-      "nc-4.2",
       "nc-3.1"
      ],
      "merged_from": [],
-     "sort": 15
+     "sort": 15,
+     "anytime": true
     },
     {
      "id": "nc-3.agents",
@@ -705,6 +710,7 @@
      "auto": "api",
      "approval": false,
      "method": [
+      "Runs anytime (Dec 8 2026 rule): this Cynet step does not wait for earlier steps or sections, and no other step waits for it (nc-3.2 still needs nc-3.1). It needs only the Atera customer link (the exact Atera name comes from it). Order inside the Cynet track: group, token, install script (nc-3.1), then the push (nc-3.3), then the check-in count (nc-3.agents).",
       "python3 bot/botctl.py agent-rollout <instance> --step nc-3.agents --write-detail (counts endpoints and lists hosts in the client's Cynet group, named exactly the Atera customer name, inside the 'AlphaCIS Clients' site, via cynet_api.py group_hosts / group_endpoint_count). Never write to Atera or Cynet. --write-detail only updates the step Detail.",
       "Expected count is 'Machines supported' from the onboarding's Client & agreement notes.",
       "Zero Cynet agents: leave the step as todo. The customer watcher re-checks while someone has the guide open, or when they click Refresh. Do not set needs_input and do not message anyone.",
@@ -727,7 +733,8 @@
       "nc-3.3"
      ],
      "merged_from": [],
-     "sort": 16
+     "sort": 16,
+     "anytime": true
     },
     {
      "id": "nc-4.inventory",

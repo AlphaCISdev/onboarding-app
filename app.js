@@ -588,6 +588,15 @@ async function addNoteFrom(el) {
 
 // ---------- catalog lookups (new catalog first, then the frozen legacy catalog for onboardings made from the old 39 steps) ----------
 const AGENT_PARTIAL_IDS = {'nc-4.2': 1, 'nc-3.agents': 1};
+// Allen, Dec 8 2026: the Cynet track (group + token + install script, push to the client's Atera machines, Cynet check-in count) runs ANYTIME. It does not
+// wait for earlier steps or sections and nothing else waits for it. It needs only the Atera customer link and its own earlier Cynet step; nc-3.2 (M365
+// integration) keeps its guide place but still needs the group. Must match CYNET_TRACK / CYNET_AFTER / MAIN_AFTER_CYNET in bot/botctl.py.
+const ANYTIME_IDS = {'nc-3.1': 1, 'nc-3.3': 1, 'nc-3.agents': 1};
+const ANYTIME_AFTER = {'nc-3.3': ['nc-3.1'], 'nc-3.agents': ['nc-3.3']};
+const MAIN_AFTER_ANYTIME = {'nc-3.2': ['nc-3.1']};
+const ANYTIME_WAIT_FOR = {'nc-3.1': 'the Cynet group', 'nc-3.3': 'the Cynet push'};
+const anytimeOn = (inst, rows) => !!inst && inst.track === 'new-client' && !!rows && rows.has('nc-3.agents');   // older 39-step onboardings keep the old order
+const ateraLinked = i => /^\d+$/.test(String((i && i.atera) || '').trim());
 const isAgentPartial = (id, st) => st === 'partial' && !!AGENT_PARTIAL_IDS[id];
 const FIN = (st, id) => st === 'done' || st === 'skipped' || isAgentPartial(id, st);  // only agent-check partials unblock the next step
 
@@ -811,18 +820,25 @@ function stepNum(inst, rows, sid) {
   return j >= 0 ? j + 1 : 0;
 }
 function waitingOn(inst, v, rows) {
+  const any = anytimeOn(inst, rows);
+  const open = id => { const row = rows.get(id); if (!row) return false; if (FIN(row.status, id)) return false; if (outOfScope(inst, row) && row.botQueue !== 'running') return false; return true; };
+  if (any && ANYTIME_IDS[v.id]) {   // Cynet track: only the Atera link and its own earlier Cynet step
+    const w = (ANYTIME_AFTER[v.id] || []).filter(open);
+    if (!ateraLinked(inst) && rows.has('nc-1.3')) w.unshift('_atera');
+    return w;
+  }
   const order = orderedIds(inst, rows);
   const i = order.indexOf(v.id);
   if (i <= 0) return [];
-  return order.slice(0, i).filter(id => {
-    const row = rows.get(id) || {};
-    if (FIN(row.status, id)) return false;
-    if (outOfScope(inst, row) && row.botQueue !== 'running') return false;
-    return true;
-  });
+  const keep = MAIN_AFTER_ANYTIME[v.id] || [];
+  return order.slice(0, i).filter(id => !(any && ANYTIME_IDS[id] && !keep.includes(id)) && open(id));
 }
-function waitLabel(inst, rows, waiting) {
+function waitLabel(inst, rows, waiting, v) {
   if (!waiting.length) return '';
+  if (v && ANYTIME_IDS[v.id] && anytimeOn(inst, rows)) {   // runs anytime: say what it waits for, never "Waiting on step N"
+    const w = waiting[waiting.length - 1];
+    return 'Waits only for ' + (w === '_atera' ? 'the Atera customer link' : (ANYTIME_WAIT_FOR[w] || 'the earlier Cynet step'));
+  }
   // Nearest unfinished earlier step (the immediate predecessor), not the first incomplete step in the whole guide.
   // So nc-3.agents (after the Cynet push) waits on nc-3.3, not on an earlier Cynet step like nc-3.1.
   const id = waiting[waiting.length - 1];
@@ -857,12 +873,14 @@ const instSteps = id => S.steps.filter(s => s.instanceId === id).sort((a, b) => 
 const curInst = () => S.instances.find(i => i.id === S.cur);
 function buildSteps(I) {
   const rows = instSteps(I.id), map = new Map(rows.map(s => [s.id, s]));
-  const out = rows.map(s => { const v = stepView(I, s); return Object.assign(v, stateOf(I, v, map), {stepN: stepNum(I, map, s.id)}); });
+  const out = rows.map(s => { const v = stepView(I, s); return Object.assign(v, stateOf(I, v, map), {stepN: stepNum(I, map, s.id), anytime: !!(ANYTIME_IDS[s.id] && anytimeOn(I, map))}); });
   const byId = new Map(out.map(v => [v.id, v]));
-  const current = orderedIds(I, map).map(id => byId.get(id)).find(v => v && v.state !== 'done' && v.state !== 'na' && !isAgentPartial(v.id, v.state));
+  const first = orderedIds(I, map).map(id => byId.get(id)).find(v => v && !v.anytime && v.state !== 'done' && v.state !== 'na' && !isAgentPartial(v.id, v.state));
+  const current = first && first.state !== 'blocked' ? first : null;   // the Cynet track is not "the" current step; a step held by nc-3.1 is not runnable yet
   out.forEach(v => {
     v.current = !!(current && current.id === v.id);
-    v.defOpen = ['failed', 'needs', 'working', 'partial'].includes(v.state) || (current && current.id === v.id);
+    v.act = v.current || (v.anytime && v.state !== 'blocked');   // may be run / ticked now: the current step, or a Cynet-track step that is not waiting on its own prerequisite
+    v.defOpen = ['failed', 'needs', 'working', 'partial'].includes(v.state) || (current && current.id === v.id) || (v.anytime && v.act && v.state !== 'done' && v.state !== 'na');
   });
   return out;
 }
@@ -882,7 +900,7 @@ function custStatus(P, steps) {
 const nextStep = steps => steps.find(s => s.current) || steps.find(s => ['failed', 'needs', 'working', 'queued', 'ready'].includes(s.state));
 const bar = (p, big) => `<div class="bar ${big ? 'big' : ''} ${p === 100 ? 'complete' : ''}" role="progressbar" aria-valuenow="${p}" aria-valuemin="0" aria-valuemax="100"><i style="width:${p}%"></i></div>`;
 const ownerPills = v => `<span class="pill ${TAG_CLS[v.tag] || 'owner-team'}">${TAG_LABEL[v.tag] || 'Team'}</span>${v.withClient && v.tag !== 'CLIENT' ? ' <span class="pill owner-client">+ client</span>' : ''}`;
-const queueable = steps => steps.filter(s => s.bot && s.current && ['ready', 'failed'].includes(s.state));
+const queueable = steps => steps.filter(s => s.bot && (s.current || (s.act && !AGENT_PARTIAL_IDS[s.id])) && ['ready', 'failed'].includes(s.state));   // nc-3.agents is a watcher-only check, never queued
 
 
 // =====================================================================================================
@@ -900,7 +918,7 @@ const NC_STAGES = [
   {id: 'billing', title: 'Billing', blurb: 'First invoice saved as a draft for you to send, then the recurring invoice.',
     note: 'Invoices are saved as drafts and never sent by Grokbot. Recurring invoicing is set up as a normal Grokbot step (monthly on the 20th, auto-send).', ids: ['nc-2.invoice', 'nc-2.5']},
   {id: 'rollout', title: 'Agent rollout', blurb: 'Send the install link, then Grokbot counts Atera check-ins. One verified Atera agent is enough to continue; the step stays partially complete until every expected endpoint is in Atera.', ids: ['nc-4.1', 'nc-4.2', 'nc-4.robin', 'nc-4.12']},
-  {id: 'cynet', title: 'Cynet security', blurb: 'Cynet group with the exact Atera name, Microsoft 365 integration, the agent pushed through Atera, then a Cynet check-in count. One Cynet agent is enough to continue; the step stays partially complete until every expected endpoint is in the Cynet group.', ids: ['nc-3.1', 'nc-3.2', 'nc-3.3', 'nc-3.agents']},
+  {id: 'cynet', title: 'Cynet security', blurb: 'Cynet group with the exact Atera name, Microsoft 365 integration, the agent pushed through Atera, then a Cynet check-in count. The group, the push and the check-in run anytime (they do not wait for earlier steps and nothing waits for them); the Microsoft 365 integration keeps its place in the guide order. One Cynet agent is enough to continue; the step stays partially complete until every expected endpoint is in the Cynet group.', ids: ['nc-3.1', 'nc-3.2', 'nc-3.3', 'nc-3.agents']},
   {id: 'assess', title: 'Assessment', blurb: 'Inventory, network scan and Wi-Fi survey, then the Client Overview, recommendations and network map.', ids: ['nc-4.inventory', 'nc-4.network', 'nc-4.docs']},
   {id: 'migration', title: 'Migration', blurb: 'Pick the equipment for each service. The email to the old provider fills in from the runbook.',
     note: 'Mostly vendor and client actions. Each one can be marked N/A.', ids: ['nc-5.1', 'nc-5.2', 'nc-5.3', 'nc-5.voip']},
@@ -1331,8 +1349,8 @@ function stepBody(M, v) {
   if (rb && M.I.track === 'new-client') parts.push(`<label for="eq-${esc(v.id)}">${rb.label}<select id="eq-${esc(v.id)}" data-equip="${esc(v.id)}" style="max-width:420px"><option value="">Choose…</option>${Object.keys(rb.opts).map(o => `<option${M.prof['eq_' + rb.k] === o ? ' selected' : ''}>${esc(o)}</option>`).join('')}</select></label>`);
   const m = mailOf(M, v) || (mail && !rb ? {to: '', subject: v.title, body: '', note: ''} : null);
   if (m) parts.push(mailHtml(v, m, sent)); else if (rb) parts.push('<div class="sm mute">Pick the equipment to get the email to the old provider.</div>');
-  if (v.gate && !closed && v.current) parts.push(`<div class="held"><b>${v.hold ? 'Held for approval.' : 'Approval needed.'}</b> ${esc(v.gateLabel)} ${v.approved ? `<span class="pill p-ok">Approved by ${esc(v.approvedBy || '')}</span> <button class="small" data-appr="${esc(v.id)}" data-v="0">Withdraw</button>` : `<button class="small pri" data-appr="${esc(v.id)}" data-v="1">Approve</button>`}</div>`);
-  else if (v.autoOk && !closed && v.current) parts.push(`<div class="sm mute">No approval needed (${esc(v.autoWhy)} requester). Duplicate checks still stop the change.</div>`);
+  if (v.gate && !closed && v.act) parts.push(`<div class="held"><b>${v.hold ? 'Held for approval.' : 'Approval needed.'}</b> ${esc(v.gateLabel)} ${v.approved ? `<span class="pill p-ok">Approved by ${esc(v.approvedBy || '')}</span> <button class="small" data-appr="${esc(v.id)}" data-v="0">Withdraw</button>` : `<button class="small pri" data-appr="${esc(v.id)}" data-v="1">Approve</button>`}</div>`);
+  else if (v.autoOk && !closed && v.act) parts.push(`<div class="sm mute">No approval needed (${esc(v.autoWhy)} requester). Duplicate checks still stop the change.</div>`);
   if (v.botResult) parts.push(`<div><b class="lbl">Grokbot result</b><pre class="res">${esc(v.botResult)}</pre></div>`);
   const how = (v.bot ? L('What Grokbot does', v.method, 'g') : '') + L(v.bot ? 'To do it by hand' : 'Steps', v.guide);
   if (how) parts.push(`<div class="how">${how}</div>`);
@@ -1341,8 +1359,9 @@ function stepBody(M, v) {
   const ck = checklistHtml(v); if (ck) parts.push(ck);
   parts.push(`<div><b class="lbl">Notes</b>${notesHtml(v.notes || '', `data-key="${esc(v.id)}" id="n-${esc(v.id)}"`)}</div>`);
   const b = [];
-  if (v.state === 'blocked') parts.push(`<div class="sm mute">${esc(waitLabel(M.I, new Map(M.steps.map(s => [s.id, s])), v.waiting))}</div>`);
-  const canTick = v.current || v.state === 'partial';
+  if (v.anytime) parts.push(`<div class="sm mute"><span class="pill p-blue">Runs anytime</span> This step does not wait for earlier steps or sections, and later steps do not wait for it. ${v.id === 'nc-3.1' ? 'It needs only the Atera customer link (the Cynet group is named exactly like the Atera customer).' : v.id === 'nc-3.3' ? 'It goes out only to the machines Atera shows for this client, once the Cynet group exists and Atera shows at least one machine.' : 'It counts the machines that checked in to the client\'s Cynet group.'}</div>`);
+  if (v.state === 'blocked') parts.push(`<div class="sm mute">${esc(waitLabel(M.I, new Map(M.steps.map(s => [s.id, s])), v.waiting, v))}</div>`);
+  const canTick = v.act || v.state === 'partial';
   if (mail && sent) {
     b.push(`<span class="sent-by">${esc(sentLabel(sent))}</span><button type="button" class="small" data-unsent="${esc(v.id)}">Undo</button>`);
   } else if (v.state === 'done') {
@@ -1351,9 +1370,9 @@ function stepBody(M, v) {
     b.push(`<button type="button" class="small" data-stat="${esc(v.id)}" data-v="todo">Reopen</button>`);
   } else if (canTick) {
     if (v.state === 'partial') b.push(`<button type="button" class="small" data-stat="${esc(v.id)}" data-v="todo">Reopen</button>`);
-    if (v.current && v.state === 'paused') {
+    if (v.act && v.state === 'paused') {
       b.push(`<button type="button" class="small" data-resume="${esc(v.id)}">Resume</button>`);
-    } else if (v.current) {
+    } else if (v.act) {
       if (v.bot && v.botQueue === 'queued') b.push(`<button type="button" class="small" data-pause="${esc(v.id)}">Pause</button>`);
       else if (v.bot && v.state === 'ready') {
         if (autoRunOf(M.I)) b.push(`<button type="button" class="small" data-pause="${esc(v.id)}">Pause</button>`);
@@ -1375,7 +1394,7 @@ function stepRow(M, v) {
   const key = 't-' + v.id, cls = STEP_CLS[v.state] || '', mail = isMailStep(v);
   const auto = v.state === 'na' && String(v.notes || '').includes(AUTO_SKIP);
   const sent = mail && v.state === 'done' ? (sentInfo(v) || (v.statusBy || v.statusAt ? {by: v.statusBy || 'someone', at: v.statusAt} : null)) : null;
-  let sub = v.state === 'na' ? (auto ? "Not in this client's agreement" : 'Marked N/A') : v.state === 'blocked' ? waitLabel(M.I, new Map(M.steps.map(s => [s.id, s])), v.waiting)
+  let sub = v.state === 'na' ? (auto ? "Not in this client's agreement" : 'Marked N/A') : v.state === 'blocked' ? waitLabel(M.I, new Map(M.steps.map(s => [s.id, s])), v.waiting, v)
     : v.state === 'paused' ? 'Paused — Grokbot will not start this until you resume it' : v.state === 'queued' ? 'Queued for Grokbot' : v.state === 'working' ? 'Grokbot is working on it' : v.state === 'failed' ? 'Grokbot could not finish: open for the result'
     : v.state === 'needs' ? 'Needs input' + (parseNotes(v.notes).slice(-1)[0] ? ': ' + parseNotes(v.notes).slice(-1)[0].text.split('\n')[0] : '')
     : v.state === 'partial' ? (String(v.botResult || '').trim().split('\n')[0] || '')
@@ -1389,7 +1408,8 @@ function stepRow(M, v) {
   const ckProg = checklistProgress(v);
   const ckBit = ckProg && ckProg.open && v.state !== 'na' ? ` <span class="pill p-warn">${ckProg.open} checklist ${ckProg.open === 1 ? 'item' : 'items'} left</span>` : '';
   const naPill = v.state === 'na' ? '<span class="pill">N/A</span> ' : '';
-  const subInner = (v.state === 'partial'
+  const anyPill = v.anytime && v.state !== 'done' && v.state !== 'na' ? '<span class="pill p-blue" title="Not held up by earlier steps or sections">Runs anytime</span> ' : '';
+  const subInner = anyPill + (v.state === 'partial'
     ? `<span class="pill partial">Partially complete</span>${sub ? ` <span class="part-counts">${esc(sub)}</span>` : ''}`
     : (naPill + esc(sub))) + ckBit;
   const dot = v.state === 'done' ? '✓' : v.state === 'na' ? '–' : v.state === 'partial' ? '◑' : cls === 'failed' ? '!' : '';
@@ -1666,14 +1686,14 @@ function wireEvents() {
     if (d.sent) { e.preventDefault(); const st = buildSteps(I).find(x => x.id === d.sent); if (st && !st.current) { toast('Finish the earlier step first'); return; } markEmailSent(d.sent); return; }
     if (d.unsent) { e.preventDefault(); undoEmailSent(d.unsent); return; }
     if (d.ck) { e.preventDefault(); S.open['t-' + d.ck] = true; const labels = {done: 'Marked done', skipped: 'Marked N/A', todo: 'Reopened'}; act(async () => { await setChecklist(d.ck, d.item, d.v); toast(labels[d.v] || 'Updated'); }); return; }
-    if (d.stat) { const id = d.stat; const st = buildSteps(I).find(x => x.id === id); if (d.v === 'partial' && !AGENT_PARTIAL_IDS[id]) { toast('Only the Atera and Cynet agent checks can be partially complete'); return; } const allow = !st || st.current || d.v === 'todo' || d.v === 'skipped' || (st.state === 'partial' && (d.v === 'done' || d.v === 'partial')); if (!allow) { toast('Finish the earlier step first'); return; } setStatus(id, d.v); if (d.v === 'needs_input') { S.open['t-' + id] = true; setTimeout(() => { const n = document.getElementById('n-' + id); if (n) n.focus(); }, 600); toast('Write what is missing in the notes'); } return; }
+    if (d.stat) { const id = d.stat; const st = buildSteps(I).find(x => x.id === id); if (d.v === 'partial' && !AGENT_PARTIAL_IDS[id]) { toast('Only the Atera and Cynet agent checks can be partially complete'); return; } const allow = !st || st.act || d.v === 'todo' || d.v === 'skipped' || (st.state === 'partial' && (d.v === 'done' || d.v === 'partial')); if (!allow) { toast('Finish the earlier step first'); return; } setStatus(id, d.v); if (d.v === 'needs_input') { S.open['t-' + id] = true; setTimeout(() => { const n = document.getElementById('n-' + id); if (n) n.focus(); }, 600); toast('Write what is missing in the notes'); } return; }
     if (d.appr) { act(() => patchStep(d.appr, {approved: d.v === '1', approvedBy: d.v === '1' ? S.who : ''}, d.v === '1' ? 'approved' : 'approval withdrawn')); return; }
     if (d.unq) { act(() => patchStep(d.unq, {botQueue: autoRunOf(curInst()) ? 'paused' : ''}, autoRunOf(curInst()) ? 'paused auto-run' : 'taken back from Grokbot')); return; }
     if (d.pause) { act(() => patchStep(d.pause, {botQueue: 'paused'}, 'paused auto-run')); return; }
     if (d.resume) { act(() => patchStep(d.resume, {botQueue: ''}, 'resumed auto-run')); return; }
     if (d.q) {
       const M = model(I); let list = queueable(M.steps).filter(x => !x.gate || x.approved);
-      if (d.q === 'one') list = M.steps.filter(s => s.id === d.step && s.current && s.bot && ['ready', 'failed', 'needs'].includes(s.state));
+      if (d.q === 'one') list = M.steps.filter(s => s.id === d.step && s.act && s.bot && !AGENT_PARTIAL_IDS[s.id] && ['ready', 'failed', 'needs'].includes(s.state));
       if (d.q === 'stage') { const st = M.stages.find(s => s.id === d.stage); list = list.filter(s => st && st.steps.includes(s)); }
       act(async () => { await queueSteps(list); toast(`Queued ${list.length} step${list.length === 1 ? '' : 's'} for Grokbot`); }); return;
     }

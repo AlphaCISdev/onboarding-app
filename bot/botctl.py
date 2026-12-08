@@ -28,6 +28,9 @@ Rules enforced here (the web app enforces the same):
   * Steps run in strict catalog / guide-section order on each track: a step is runnable only when every earlier step in
     that track's catalog (the order the guide lists them) is done, skipped/N-A, or a partial agent check (nc-4.2 or
     nc-3.agents only). The next section never starts until every step in the current section is complete under that rule.
+    EXCEPTION (Allen, Dec 8 2026): the Cynet track (nc-3.1 group + token + install script, nc-3.3 push to the machines Atera shows for that
+    client, nc-3.agents check) runs anytime: it waits only for the Atera customer link and for its own earlier Cynet step (nc-3.3 also needs
+    at least one Atera agent), and no other step waits on it (nc-3.2 still needs nc-3.1). auto-queue queues it in parallel with the main track.
     This replaces depends for gating; depends is kept as information only. auto-queue queues only the single next step,
     and only if it is a Grokbot step. A Team/manual step blocks later bot steps. Steps already marked done or (for the
     two agent checks) partially complete out of order stay that way. set-status refuses `partial` on any other step.
@@ -117,6 +120,12 @@ Commands:
                                             any checklist), even when the recommended status has not changed, so the guide
                                             table stays current. --apply-status (used by the customer watcher) also sets
                                             Status/BotResult: a partial step becomes done when the count reaches expected.
+  cynet-targets INSTANCE                   read-only: the machines Atera shows under this instance's Atera customer id that are not yet in its Cynet group
+                                            (the nc-3.3 deployment targets). Refuses (ok=false) when the Atera customer name does not match the instance name.
+                                            Machines pushed to in the last 12 hours are left out (recently_pushed); --mark-pushed records the returned targets after the install was dispatched.
+  cynet-retrigger [--instance ID] [--dry-run]
+                                            re-open nc-3.3 / nc-3.agents (done -> todo) when Atera shows machines not in the client's Cynet group (new agents after the
+                                            first push). For the hourly Atera discovery. Never deploys itself; auto-queue then queues nc-3.3.
   inventory INSTANCE                       read-only: inventory table from Atera (or a TEST proxy agent). No scripts, no secrets.
   network INSTANCE                         read-only: network facts visible on the Atera (or TEST proxy) agent. No scans, no installs.
   sync-steps [--instance ID] [--dry-run]   add any catalog steps missing from existing (non-archived, non-legacy)
@@ -139,6 +148,14 @@ WHO = 'Grok Bot'
 STATUSES = ['todo', 'in_progress', 'needs_input', 'partial', 'done', 'skipped']
 COMPLETE = ('done', 'skipped')  # N/A. A partial agent check (PARTIAL_OK_STEPS only) also counts as complete.
 PARTIAL_OK_STEPS = ('nc-4.2', 'nc-3.agents')
+# Allen, Dec 8 2026: the Cynet track (create the client's group + token + install script, push Cynet to the machines Atera shows for that client,
+# then the Cynet check-in count) runs ANYTIME: it does not wait for earlier steps or sections, and later steps do not wait for it. It keeps its own
+# internal order (CYNET_AFTER) and needs only the Atera customer link. nc-3.2 (M365 integration) stays in the normal guide order but also needs the group.
+CYNET_TRACK = ('nc-3.1', 'nc-3.3', 'nc-3.agents')
+CYNET_AFTER = {'nc-3.3': ('nc-3.1',), 'nc-3.agents': ('nc-3.3',)}
+MAIN_AFTER_CYNET = {'nc-3.2': ('nc-3.1',)}
+CYNET_QUEUEABLE = ('nc-3.1', 'nc-3.3')   # nc-3.agents is a watcher-only check, never queued
+ATERA_LINK_STEP = 'nc-1.3'
 # Waiting checks: poll external/manual input. Auto-queue never queues these; the customer watcher
 # runs them only while someone has the guide open (or after Refresh). The Grok runner must not
 # re-check them in the background. Agent partials still count as complete for gating.
@@ -478,6 +495,11 @@ def stage_index(sid):
     return None
 
 
+def cynet_anytime(track, rows):
+    '''True when the Cynet track runs outside the strict order: New Client onboardings that have the nc-3.agents step (older 39-step onboardings keep the old order).'''
+    return track == 'new-client' and 'nc-3.agents' in (rows or {})
+
+
 def earlier_section_incomplete(sid, rows, track):
     '''Step ids in earlier guide sections that are not yet complete. New Client only.'''
     if track != 'new-client':
@@ -488,6 +510,8 @@ def earlier_section_incomplete(sid, rows, track):
     out = []
     for _name, ids in NEW_CLIENT_STAGES[:idx]:
         for x in ids:
+            if cynet_anytime(track, rows) and x in CYNET_TRACK:
+                continue   # parallel track: later sections do not wait on it
             r = rows.get(x)
             if r and not status_complete(x, row=r):
                 out.append(x)
@@ -520,18 +544,32 @@ def ordered_step_ids(cat, leg, track, rows):
     return out + rest
 
 
-def waiting_on(cat, leg, track, d, rows, sid=None):
+def atera_linked(i):
+    cid, st = atera_info(i)
+    return st == 'ready' and str(cid or '').isdigit()
+
+
+def waiting_on(cat, leg, track, d, rows, sid=None, inst=None):
     """Earlier steps in catalog / section order that are not complete (done, N/A, or a partial agent check).
     depends is informational and is not used for gating. rows: StepId -> row for the same instance.
     Missing catalog steps (not on this onboarding) are ignored. A later section waits on any incomplete
-    step in an earlier section."""
+    step in an earlier section.
+    Cynet track (nc-3.1, nc-3.3, nc-3.agents) is exempt: it waits only for its own earlier Cynet step and, when inst is given, for the
+    Atera customer link (reported as nc-1.3). Other steps ignore the Cynet track, except nc-3.2 which still needs nc-3.1."""
     sid = sid or (d or {}).get('id')
     if not sid:
         return []
+    if cynet_anytime(track, rows):
+        if sid in CYNET_TRACK:
+            w = [x for x in CYNET_AFTER.get(sid, ()) if rows.get(x) and not status_complete(x, row=rows.get(x))]
+            if inst is not None and not atera_linked(inst) and ATERA_LINK_STEP in rows:
+                w.insert(0, ATERA_LINK_STEP)
+            return w
     order = ordered_step_ids(cat, leg, track, rows)
     earlier = []
+    skip = set(CYNET_TRACK) - set(MAIN_AFTER_CYNET.get(sid, ())) if cynet_anytime(track, rows) else set()
     if sid in order:
-        earlier = [x for x in order[:order.index(sid)] if not status_complete(x, row=rows.get(x))]
+        earlier = [x for x in order[:order.index(sid)] if x not in skip and not status_complete(x, row=rows.get(x))]
     for x in earlier_section_incomplete(sid, rows, track):
         if x not in earlier:
             earlier.append(x)
@@ -540,7 +578,10 @@ def waiting_on(cat, leg, track, d, rows, sid=None):
 
 def next_open_step(cat, leg, track, rows):
     """First step in catalog order that is not complete (done, N/A, or a partial agent check), or None."""
+    skip = set(CYNET_TRACK) if cynet_anytime(track, rows) else set()   # the Cynet track is its own parallel track (cynet_next_steps)
     for sid in ordered_step_ids(cat, leg, track, rows):
+        if sid in skip:
+            continue
         if not status_complete(sid, row=rows.get(sid)):
             return sid
     return None
@@ -1132,6 +1173,50 @@ def backfill_auto_run(g, dry_run=False):
     return {'ok': True, 'dry_run': dry_run, 'updated': updated, 'skipped': skipped}
 
 
+# ---------- Cynet track (runs anytime, parallel to the guide order) ----------
+_ATERA_COUNT_CACHE = {}
+ATERA_COUNT_TTL = datetime.timedelta(minutes=5)
+
+
+def atera_agent_count(cid, fresh=False):
+    """Number of agents Atera currently shows under this customer id (read-only; cached 5 minutes in-process). None if Atera could not be read."""
+    key = str(cid); hit = _ATERA_COUNT_CACHE.get(key)
+    if hit and not fresh and now_dt() - hit[0] < ATERA_COUNT_TTL:
+        return hit[1]
+    try:
+        info = atera().cmd_customer(key)
+        n = int(info.get('agent_count') if info.get('agent_count') is not None else len(slim_atera_agents(info)))
+    except Exception:
+        return None
+    _ATERA_COUNT_CACHE[key] = (now_dt(), n)
+    return n
+
+
+def cynet_next_step(i, rows):
+    """The single next Cynet-track step auto-queue may queue for this onboarding: (step_id, why_not).
+    why_not is '' when it is ready to queue (still subject to status / queue / approval checks in _maybe_queue_bot_step).
+    Needs only the Atera customer link; nc-3.3 (push) also needs nc-3.1 complete and at least one agent under that Atera customer id.
+    nc-3.agents is a watcher-only check and is never queued here."""
+    if not cynet_anytime(i.get('Track'), rows):
+        return None, ''
+    for sid in CYNET_QUEUEABLE:
+        r = rows.get(sid)
+        if not r or status_complete(sid, row=r):
+            continue
+        if not atera_linked(i):
+            return sid, 'waiting for the Atera customer link'
+        if sid == 'nc-3.3':
+            if rows.get('nc-3.1') and not status_complete('nc-3.1', row=rows.get('nc-3.1')):
+                return sid, 'waiting for nc-3.1 (group, token, install script)'
+            n = atera_agent_count(atera_info(i)[0])
+            if n is None:
+                return sid, 'could not read Atera agents'
+            if n < 1:
+                return sid, 'waiting: Atera shows 0 agents for this customer'
+        return sid, ''
+    return None, ''
+
+
 def auto_queue_steps(g, dry_run=False):
     """Set BotQueue=queued on the single next Grokbot step (or needs_input if held / uncovered).
     The next section is never queued until every step in the current section is done, N/A, or a
@@ -1167,7 +1252,16 @@ def auto_queue_steps(g, dry_run=False):
             skipped.append({'instance': iid, 'step': sid, 'outcome': 'skipped: view-gated waiting check'})
             continue
         if sid and not earlier_section_incomplete(sid, rows, i.get('Track')):
-            _maybe_queue_bot_step(g, cat, leg, i, rows[sid], sid, who, dry_run, queued, held)
+            if sid in MAIN_AFTER_CYNET and waiting_on(cat, leg, i.get('Track'), None, rows, sid, inst=i):
+                skipped.append({'instance': iid, 'step': sid, 'outcome': 'skipped: waiting for the Cynet group (nc-3.1)'})
+            else:
+                _maybe_queue_bot_step(g, cat, leg, i, rows[sid], sid, who, dry_run, queued, held)
+        # Cynet track: runs anytime, in parallel with the main track (its own single next step).
+        csid, why = cynet_next_step(i, rows)
+        if why:
+            skipped.append({'instance': iid, 'step': csid, 'outcome': 'cynet track: ' + why})
+        if csid and not why:
+            _maybe_queue_bot_step(g, cat, leg, i, rows[csid], csid, who, dry_run, queued, held)
     res = {'ok': True, 'dry_run': dry_run, 'queued': queued, 'needs_input': held, 'skipped_instances': skipped}
     if brand_all: res['brand_na'] = brand_all
     ts = ticket_sync_all(g, dry_run=dry_run, insts=insts, allrows=allrows)   # Atera onboarding ticket: never breaks queueing
@@ -1664,6 +1758,96 @@ def _atera_counts(g, i):
     return out
 
 
+PUSH_RETRY_AFTER = datetime.timedelta(hours=12)   # a machine we already pushed to is not targeted again until this long has passed without it showing up in the Cynet group
+
+
+def _pushed_map(g, iid):
+    """{machine: iso} of machines the Cynet push (nc-3.3) was already sent to (kept in that step's Detail JSON as 'pushed')."""
+    try:
+        return dict(parse_detail_obj(step(g, iid, 'nc-3.3')).get('pushed') or {})
+    except (Exception, SystemExit):
+        return {}
+
+
+def cynet_targets_cmd(g, iid, mark_pushed=False):
+    """Read-only (unless --mark-pushed) deployment target list for nc-3.3: the machines Atera currently shows under THIS instance's Atera customer id
+    that are not yet in the client's Cynet group and were not pushed to in the last 12 hours. Verifies the Atera customer name matches the instance name.
+    It is stateless about the machine list, so it can be re-run any time new Atera agents appear (hourly discovery, Refresh): only the new ones come back.
+    --mark-pushed records the returned targets in nc-3.3's Detail ('pushed') after the runner has dispatched the install. No IPs, ids or secrets."""
+    i = instance(g, iid)
+    out = _atera_counts(g, i)
+    res = {'ok': True, 'instance': iid, 'name': i.get('Title'), 'atera_customer_id': out.get('atera_customer_id'), 'atera_name': out.get('atera_name'),
+           'atera_count': out.get('atera_count'), 'cynet_count': out.get('cynet_count'), 'cynet_reason': out.get('cynet_reason'), 'targets': [], 'already_in_cynet': [], 'recently_pushed': []}
+    if out.get('reason') in ('no_atera_customer', 'atera_error'):
+        return dict(res, ok=False, reason=out.get('reason'))
+    a, b = _norm_name(i.get('Title')), _norm_name(out.get('atera_name'))
+    res['name_matches'] = bool(a and a == b)
+    if not res['name_matches']:
+        return dict(res, ok=False, reason='name_mismatch: the Atera customer under this id is not named like this onboarding; do not deploy, set needs_input')
+    known = out.get('cynet_reason') == 'ok'
+    pushed = _pushed_map(g, iid)
+    for m in out.get('machines') or []:
+        if not m.get('atera'):
+            continue
+        row = {'machine': m.get('machine'), 'online': m.get('online')}
+        t = parse_iso_dt(pushed.get(m.get('machine') or ''))
+        if known and m.get('cynet'):
+            res['already_in_cynet'].append(row)
+        elif t and now_dt() - t < PUSH_RETRY_AFTER:
+            res['recently_pushed'].append(row)
+        else:
+            res['targets'].append(row)
+    res['cynet_known'] = known
+    res['note'] = ('Deploy only to targets[] (the machines under this Atera customer id). Offline machines get it when they check in.'
+                   + ('' if known else ' Cynet group hosts could not be read, so every Atera machine is listed.'))
+    if mark_pushed and res['targets']:
+        cur = step(g, iid, 'nc-3.3'); obj = parse_detail_obj(cur); pm = dict(obj.get('pushed') or {})
+        for r in res['targets']: pm[r['machine']] = now()
+        obj['pushed'] = pm
+        g.update('steps', cur, {'Detail': json.dumps(obj, ensure_ascii=False), 'UpdatedByName': WHO, 'UpdatedAtIso': now()})
+        res['marked_pushed'] = len(res['targets'])
+    return res
+
+
+def cynet_retrigger(g, iid=None, dry_run=False, fresh=True):
+    """Re-open the Cynet push (nc-3.3) and the Cynet check (nc-3.agents) when Atera shows machines that are not in the client's Cynet group yet
+    (new agents appeared after the first push). Only touches onboardings whose nc-3.1 is complete and whose nc-3.3 / nc-3.agents is done, N/A-free and idle;
+    a step that is already todo / queued / running is left alone. Safe to call from the hourly Atera discovery or by hand. Never deploys anything itself:
+    the reopened nc-3.3 is queued by auto-queue and the runner pushes only to cynet-targets."""
+    out = []
+    insts = {x['OnbInstanceId']: x for x in g.items('instances')}
+    allrows = {}
+    for r in g.items('steps'): allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
+    for k, i in insts.items():
+        if (iid and k != iid) or i.get('Archived') or not auto_run_enabled(i): continue
+        rows = allrows.get(k, {})
+        if not cynet_anytime(i.get('Track'), rows) or not atera_linked(i): continue
+        c1, c3 = rows.get('nc-3.1'), rows.get('nc-3.3')
+        if not c1 or not c3 or (c1.get('Status') or 'todo') != 'done' or (c3.get('Status') or 'todo') != 'done': continue   # N/A (skipped) means no Cynet for this client
+        n = atera_agent_count(atera_info(i)[0], fresh=fresh)
+        if not n: continue
+        t = cynet_targets_cmd(g, k)
+        rec = {'instance': k, 'name': i.get('Title'), 'atera_count': t.get('atera_count'), 'new_machines': [m['machine'] for m in t.get('targets', [])]}
+        if not t.get('ok') or not t.get('targets'): continue
+        rec['outcome'] = 'would_reopen' if dry_run else 'reopened'
+        out.append(rec)
+        if dry_run: continue
+        for sid in ('nc-3.3', 'nc-3.agents'):
+            r = rows.get(sid)
+            if not r or (r.get('Status') or 'todo') not in ('done', 'partial'): continue
+            def go(k=k, sid=sid):
+                cur = step(g, k, sid)
+                g.update('steps', cur, {'Status': 'todo', 'StatusBy': WHO, 'StatusAtIso': now(), 'BotQueue': '', 'UpdatedByName': WHO, 'UpdatedAtIso': now(),
+                    'Notes': ((cur.get('Notes') or '') + '\n' + f"[{now()} {WHO}] Reopened: Atera shows {len(rec['new_machines'])} machine(s) not in the client's Cynet group yet.").strip()})
+            with_retry(go)
+            event(g, k, sid, f"reopened: {len(rec['new_machines'])} new Atera machine(s) without Cynet")
+    return {'ok': True, 'dry_run': dry_run, 'reopened': out}
+
+
+def _norm_name(x):
+    return re.sub(r'[^a-z0-9]+', '', (x or '').lower())
+
+
 def agent_rollout_cmd(g, iid, which=None, write_detail=False, apply_status=False):
     """Agent check: Atera (nc-4.2) and/or Cynet (nc-3.agents) vs Machines supported, plus a per-machine list.
     --write-detail updates Detail.machines / checked_at. --apply-status also sets Status/BotResult
@@ -2013,6 +2197,8 @@ def main():
     a.add_argument('--step', default=None); a.add_argument('--candidates', default=None, help='quickbooks: JSON list of {id,name} found by searching QuickBooks'); a.add_argument('--candidates-file', default=None)
     a.add_argument('--linked-id', default=None, help='quickbooks: an id already recorded for this client'); a.add_argument('--apply', action='store_true', help='link: mark the step done; ambiguous: set needs_input')
     a = sp.add_parser('find-it-document'); a.add_argument('instance'); a.add_argument('--dest', default='')
+    a = sp.add_parser('cynet-targets'); a.add_argument('instance'); a.add_argument('--mark-pushed', action='store_true', help='record the returned targets as pushed (after the install was dispatched)')
+    a = sp.add_parser('cynet-retrigger'); a.add_argument('--instance', default=None); a.add_argument('--dry-run', action='store_true')
     a = sp.add_parser('agent-rollout'); a.add_argument('instance'); a.add_argument('--step', default=None, choices=['nc-4.2', 'nc-3.agents', 'atera', 'cynet'])
     a.add_argument('--write-detail', action='store_true', help='save the machine list to Detail of nc-4.2 and nc-3.agents; does not change Status unless --apply-status')
     a.add_argument('--apply-status', action='store_true', help='also set Status/BotResult from the verdict (watcher: partial becomes done at N)')
@@ -2043,7 +2229,7 @@ def main():
             d = detail(cat, i.get('Track'), s, leg); man = is_manual(s, d)
             if man:   # never hand a manual step (client email, physical work) to the bot, whatever the old row says
                 print(f"skipped manual step {s.get('StepId')} in {i['OnbInstanceId']}: a person does this one. Unqueue it in the app.", file=sys.stderr); continue
-            wait = waiting_on(cat, leg, i.get('Track'), d, allrows.get(i['OnbInstanceId'], {}), s.get('StepId'))
+            wait = waiting_on(cat, leg, i.get('Track'), d, allrows.get(i['OnbInstanceId'], {}), s.get('StepId'), inst=i)
             gi = gate_info(g, i, s, d, man, cat); gate = gi['gate']
             ck = checklist_info(d, s)
             row = dict(slim(s), instance=i['OnbInstanceId'], instance_name=i.get('Title'), track=i.get('Track'), atera_customer_id=atera_info(i)[0], atera_status=atera_info(i)[1],
@@ -2071,7 +2257,7 @@ def main():
             d, src = find_def(cat, leg, i.get('Track'), s.get('StepId')); d = detail(cat, i.get('Track'), s, leg) if s.get('IsCustom') else d
             man = is_manual(s, d) if not s.get('IsCustom') else s.get('Tag') not in BOT_TAGS
             gi = gate_info(g, i, s, d, man, cat); gate = gi['gate']
-            rec = dict(slim(s), manual=man, gate_required=gate, hold=gi['hold'], requester=gi['requester'], auto_policy=gi['auto_policy'], gate_label=d.get('gate_label', '') if gate else '', depends=d.get('depends', []), waiting_on=waiting_on(cat, leg, i.get('Track'), d, rows, s.get('StepId')),
+            rec = dict(slim(s), manual=man, gate_required=gate, hold=gi['hold'], requester=gi['requester'], auto_policy=gi['auto_policy'], gate_label=d.get('gate_label', '') if gate else '', depends=d.get('depends', []), waiting_on=waiting_on(cat, leg, i.get('Track'), d, rows, s.get('StepId'), inst=i),
                               definition=src, new_id=(legmap.get(s.get('StepId')) if src == 'legacy' else None))
             ck = checklist_info(d, s)
             if ck:
@@ -2130,6 +2316,10 @@ def main():
     elif A.cmd == 'agent-rollout':
         apply = bool(getattr(A, 'apply_status', False))
         out = agent_rollout_cmd(g, A.instance, which=A.step, write_detail=bool(getattr(A, 'write_detail', False)) or apply, apply_status=apply)
+    elif A.cmd == 'cynet-targets':
+        out = cynet_targets_cmd(g, A.instance, mark_pushed=bool(getattr(A, 'mark_pushed', False)))
+    elif A.cmd == 'cynet-retrigger':
+        out = cynet_retrigger(g, iid=(A.instance or None), dry_run=A.dry_run)
     elif A.cmd == 'check-agents':
         out = check_viewed_agents(g, iid=(A.instance or None), dry_run=A.dry_run)
     elif A.cmd == 'backfill-auto-run':
