@@ -596,6 +596,22 @@ const ANYTIME_AFTER = {'nc-3.3': ['nc-3.1'], 'nc-3.agents': ['nc-3.3']};
 const MAIN_AFTER_ANYTIME = {'nc-3.2': ['nc-3.1']};
 const ANYTIME_WAIT_FOR = {'nc-3.1': 'the Cynet group', 'nc-3.3': 'the Cynet push'};
 const anytimeOn = (inst, rows) => !!inst && inst.track === 'new-client' && !!rows && rows.has('nc-3.agents');   // older 39-step onboardings keep the old order
+// Cynet push (Dec 8 2026). Per-client toggle 'Grokbot pushes Cynet: On/Off' = instance note line, latest wins, DEFAULT OFF. Master kill switch ONB_CYNET_PUSH=off (Grokbot
+// mirrors it into the '_settings' row) overrides every client. Off / paused = manual install: nc-3.3 is one checkbox per Atera machine (Grokbot keeps the list current),
+// Grokbot never pushes, and the step completes when every box is Done or N/A. Must match cynet_manual() in bot/botctl.py.
+const CYNET_PUSH_RE = /Grokbot pushes Cynet:\s*(on|off)\b/gi;
+function cynetPushFlag(I) {
+  let last = 'off'; const re = new RegExp(CYNET_PUSH_RE.source, 'gi'); let m; const notes = String((I && I.notes) || '');
+  while ((m = re.exec(notes))) last = m[1].toLowerCase();
+  return last === 'on';
+}
+const cynetMasterOff = () => { const r = (S.steps || []).find(x => x.instanceId === '_settings' && x.id === 'cynet-push'); return !!r && String(r.notes || '').trim() === 'off'; };
+const cynetManualOf = I => cynetMasterOff() || !cynetPushFlag(I);
+function cynetToggleHtml(I) {
+  const master = cynetMasterOff(), ok = policyNow().ok, on = cynetPushFlag(I) && !master;
+  return `<label class="check autorun"><input type="checkbox" data-cynetpush="1"${on ? ' checked' : ''}${master || !ok ? ' disabled' : ''}> Grokbot pushes Cynet: ${master ? 'Off (paused for all clients)' : on ? 'On' : 'Off'}</label>`
+    + `<div class="sm mute">${master ? 'Cynet push is paused for every client (master switch). Install by hand and tick each machine on the Cynet push step.' : !ok ? 'Only @alphacis.com users and tenant guests can change this.' : on ? 'Grokbot may install Cynet on this client\'s Atera machines.' : 'Off: the team installs Cynet by hand. The Cynet push step shows one checkbox per Atera machine.'}</div>`;
+}
 const ateraLinked = i => /^\d+$/.test(String((i && i.atera) || '').trim());
 const isAgentPartial = (id, st) => st === 'partial' && !!AGENT_PARTIAL_IDS[id];
 const FIN = (st, id) => st === 'done' || st === 'skipped' || isAgentPartial(id, st);  // only agent-check partials unblock the next step
@@ -608,7 +624,8 @@ function detailObj(s) {
 }
 function checklistItems(v) {
   const list = (v && (v.checklist || (v.def && v.def.checklist))) || [];
-  return Array.isArray(list) ? list.filter(it => it && it.id && it.label) : [];
+  const extra = v && v.manualInstall ? detailObj(v).checklist_items : null;   // per-instance items (Cynet manual install: one per Atera machine)
+  return (Array.isArray(list) ? list : []).concat(Array.isArray(extra) ? extra : []).filter(it => it && it.id && it.label);
 }
 function checklistState(s) {
   const ch = detailObj(s).checklist;
@@ -775,6 +792,7 @@ function stepView(inst, s) {   // merge shared state with the static guide conte
   v.manualOnly = !!(d && d.manual_only);
   v.manual = v.manualOnly || !BOT_TAGS.includes(v.tag);
   v.bot = !v.manual;
+  if (v.id === 'nc-3.3' && inst && inst.track === 'new-client' && cynetManualOf(inst)) { v.manual = true; v.bot = false; v.tag = 'MANUAL'; v.manualInstall = true; }   // Grokbot never pushes for this client
   v.withClient = !!(d && d.with_client) || v.tag === 'BOT+CLIENT';
   v.gated = v.bot && !!(s.approvalRequired || (d && d.approval));      // the catalog adds gates the old rows never had
   v.hold = v.gated && !!(d && (d.hold || (d.merged_into && (catStep(inst.track, d.merged_into) || {}).hold)));
@@ -1359,7 +1377,8 @@ function stepBody(M, v) {
   const ck = checklistHtml(v); if (ck) parts.push(ck);
   parts.push(`<div><b class="lbl">Notes</b>${notesHtml(v.notes || '', `data-key="${esc(v.id)}" id="n-${esc(v.id)}"`)}</div>`);
   const b = [];
-  if (v.anytime) parts.push(`<div class="sm mute"><span class="pill p-blue">Runs anytime</span> This step does not wait for earlier steps or sections, and later steps do not wait for it. ${v.id === 'nc-3.1' ? 'It needs only the Atera customer link (the Cynet group is named exactly like the Atera customer).' : v.id === 'nc-3.3' ? 'It goes out only to the machines Atera shows for this client, once the Cynet group exists and Atera shows at least one machine.' : 'It counts the machines that checked in to the client\'s Cynet group.'}</div>`);
+  if (v.id === 'nc-3.3' && M.I.track === 'new-client') parts.push(cynetToggleHtml(M.I) + (v.manualInstall ? '<div class="sm mute">Install Cynet by hand on each machine below and tick it Done (or N/A). New Atera machines appear as new unticked boxes.</div>' : ''));
+  if (v.anytime) parts.push(`<div class="sm mute"><span class="pill p-blue">Runs anytime</span> This step does not wait for earlier steps or sections, and later steps do not wait for it. ${v.id === 'nc-3.1' ? 'It needs only the Atera customer link (the Cynet group is named exactly like the Atera customer).' : v.id === 'nc-3.3' ? (v.manualInstall ? (cynetMasterOff() ? 'Cynet push paused. ' : 'Manual install: Grokbot never pushes Cynet to this client. ') : '') + 'It goes out only to the machines Atera shows for this client, once the Cynet group exists and Atera shows at least one machine.' : 'It counts the machines that checked in to the client\'s Cynet group.'}</div>`);
   if (v.state === 'blocked') parts.push(`<div class="sm mute">${esc(waitLabel(M.I, new Map(M.steps.map(s => [s.id, s])), v.waiting, v))}</div>`);
   const canTick = v.act || v.state === 'partial';
   if (mail && sent) {
@@ -1400,7 +1419,7 @@ function stepRow(M, v) {
     : v.state === 'partial' ? (String(v.botResult || '').trim().split('\n')[0] || '')
     : v.state === 'done' && sent ? sentLabel(sent)
     : v.state === 'done' ? (String(v.botResult || '').split('\n')[0] || (v.statusBy ? `Done by ${v.statusBy} ${fmt(v.statusAt)}` : 'Done'))
-    : v.gate && !v.approved ? 'Waiting for approval' : mail || v.email || mailOf(M, v) ? 'Email ready to send' : v.bot && autoRunOf(M.I) ? 'Grokbot will start this automatically' : v.bot ? 'Ready for Grokbot' : 'Ready';
+    : v.gate && !v.approved ? 'Waiting for approval' : mail || v.email || mailOf(M, v) ? 'Email ready to send' : v.manualInstall ? (cynetMasterOff() ? 'Cynet push paused: install by hand, tick each machine' : 'Grokbot pushes Cynet: Off. Install by hand, tick each machine') : v.bot && autoRunOf(M.I) ? 'Grokbot will start this automatically' : v.bot ? 'Ready for Grokbot' : 'Ready';
   if (v.id === 'nc-3.handoff' && !['done', 'na', 'blocked', 'failed', 'needs', 'paused'].includes(v.state)) sub = handoffWait(M.I);
   const mark = mail && v.current && v.state !== 'done' && v.state !== 'na' ? ` <button type="button" class="small pri" data-sent="${esc(v.id)}">Mark as sent</button>` : '';
   const naBtn = (v.state !== 'done' && v.state !== 'na') ? ` <button type="button" class="small" data-stat="${esc(v.id)}" data-v="skipped" title="N/A or skip if this is not available or not required">N/A / Skip</button>` : '';
@@ -1408,7 +1427,8 @@ function stepRow(M, v) {
   const ckProg = checklistProgress(v);
   const ckBit = ckProg && ckProg.open && v.state !== 'na' ? ` <span class="pill p-warn">${ckProg.open} checklist ${ckProg.open === 1 ? 'item' : 'items'} left</span>` : '';
   const naPill = v.state === 'na' ? '<span class="pill">N/A</span> ' : '';
-  const anyPill = v.anytime && v.state !== 'done' && v.state !== 'na' ? '<span class="pill p-blue" title="Not held up by earlier steps or sections">Runs anytime</span> ' : '';
+  const pausePill = v.manualInstall && v.state !== 'done' && v.state !== 'na' ? `<span class="pill p-warn">${cynetMasterOff() ? 'Cynet push paused' : 'Manual install'}</span> ` : '';
+  const anyPill = pausePill + (v.anytime && v.state !== 'done' && v.state !== 'na' ? '<span class="pill p-blue" title="Not held up by earlier steps or sections">Runs anytime</span> ' : '');
   const subInner = anyPill + (v.state === 'partial'
     ? `<span class="pill partial">Partially complete</span>${sub ? ` <span class="part-counts">${esc(sub)}</span>` : ''}`
     : (naPill + esc(sub))) + ckBit;
@@ -1435,6 +1455,7 @@ function pageHtml(M) {
       <div class="acts">${ateraBadge(I)}${ticketBadge(I)}<span class="pill ${STATUS_CLS[M.status] || ''}">${esc(M.status)}</span><span class="bigpct">${M.P.percent}%</span></div></div>
     <label class="check autorun"><input type="checkbox" data-autorun="1"${autoRunOf(I) ? ' checked' : ''}> Auto-run: ${autoRunOf(I) ? 'On' : 'Paused'}</label>
     <div class="sm mute" style="margin-top:4px">Grokbot picks up its next step automatically when earlier steps are complete.</div>
+    ${I.track === 'new-client' ? cynetToggleHtml(I) : ''}
     ${I.track === 'new-client' ? `<label class="check autorun">Company / brand <select data-brand="1">${BRANDS.map(b => `<option${b === brandOf(I) ? ' selected' : ''}>${esc(b)}</option>`).join('')}</select>${brandOf(I) === 'Best Fit IT' ? ' <span class="sm mute">QuickBooks and billing steps are N/A</span>' : ''}</label>` : ''}
     ${M.stages.length ? trackerHtml(M, true) : ''}</div>
   ${nextHtml(M)}${ateraHtml(M)}${I.track === 'new-client' ? setupHtml(M) : ''}
@@ -1591,6 +1612,7 @@ const STATUS_WHAT = {done: 'marked done', todo: 'reopened', skipped: 'marked N/A
 const setStatus = (k, st, extra) => act(async () => {
   const I = curInst(), s = findStep(k), v = s && stepView(I, s);
   if (v && st === 'done' && v.gate && !s.approved) throw new Error(v.hold ? 'This step is held: approve it first, then mark it done.' : 'Your account is not on @alphacis.com or a guest, so approve it first, then mark it done.');
+  if (v && st === 'done' && v.manualInstall && !checklistItems(v).length) throw new Error('Grokbot has not listed the Atera machines yet (it does this within a minute). Try again shortly, or mark the step N/A.');
   if (v && st === 'done') {
     const open = checklistOpen(v, s);
     if (open.length) {
@@ -1721,6 +1743,12 @@ function wireEvents() {
     if (el && el.dataset && el.dataset.autorun && I) {
       const on = !!el.checked;
       act(() => patchInst({notes: appendNote(I.notes, 'Auto-run Grokbot steps: ' + (on ? 'on' : 'off'))}, on ? 'auto-run Grokbot steps turned on' : 'auto-run Grokbot steps turned off'));
+      return;
+    }
+    if (el && el.dataset && el.dataset.cynetpush && I) {
+      const on = !!el.checked;
+      if (!policyNow().ok || cynetMasterOff()) { el.checked = !on; toast('Only @alphacis.com users and tenant guests can change this, and not while the master switch is off'); return; }
+      act(() => patchInst({notes: appendNote(I.notes, 'Grokbot pushes Cynet: ' + (on ? 'on' : 'off'))}, `Grokbot pushes Cynet turned ${on ? 'On' : 'Off'} by ${S.who}`));
       return;
     }
     if (el && el.dataset && el.dataset.brand && I) {

@@ -28,6 +28,9 @@ Rules enforced here (the web app enforces the same):
   * Steps run in strict catalog / guide-section order on each track: a step is runnable only when every earlier step in
     that track's catalog (the order the guide lists them) is done, skipped/N-A, or a partial agent check (nc-4.2 or
     nc-3.agents only). The next section never starts until every step in the current section is complete under that rule.
+    CYNET PUSH SWITCHES: ONB_CYNET_PUSH=off in the env file is the master kill switch (overrides every client). Each client also has a toggle
+    'Grokbot pushes Cynet: On/Off' (instance note line; DEFAULT OFF; `cynet-push INSTANCE on|off`). Grokbot pushes (nc-3.3) only for a client whose toggle is On while
+    the master switch is on; otherwise nc-3.3 is manual: one checklist box per Atera machine, never queued, never pushed (cynet-targets refuses). nc-3.1 (group, token, script file) still runs.
     EXCEPTION (Allen, Dec 8 2026): the Cynet track (nc-3.1 group + token + install script, nc-3.3 push to the machines Atera shows for that
     client, nc-3.agents check) runs anytime: it waits only for the Atera customer link and for its own earlier Cynet step (nc-3.3 also needs
     at least one Atera agent), and no other step waits on it (nc-3.2 still needs nc-3.1). auto-queue queues it in parallel with the main track.
@@ -123,6 +126,8 @@ Commands:
   cynet-targets INSTANCE                   read-only: the machines Atera shows under this instance's Atera customer id that are not yet in its Cynet group
                                             (the nc-3.3 deployment targets). Refuses (ok=false) when the Atera customer name does not match the instance name.
                                             Machines pushed to in the last 12 hours are left out (recently_pushed); --mark-pushed records the returned targets after the install was dispatched.
+  cynet-push INSTANCE on|off               set the client toggle "Grokbot pushes Cynet" (default off; ONB_CYNET_PUSH=off overrides all)
+  cynet-manual-sync [--instance ID] [--dry-run]  keep nc-3.3 per-machine checkboxes current for clients where the push is off
   cynet-retrigger [--instance ID] [--dry-run]
                                             re-open nc-3.3 / nc-3.agents (done -> todo) when Atera shows machines not in the client's Cynet group (new agents after the
                                             first push). For the hourly Atera discovery. Never deploys itself; auto-queue then queues nc-3.3.
@@ -155,6 +160,9 @@ CYNET_TRACK = ('nc-3.1', 'nc-3.3', 'nc-3.agents')
 CYNET_AFTER = {'nc-3.3': ('nc-3.1',), 'nc-3.agents': ('nc-3.3',)}
 MAIN_AFTER_CYNET = {'nc-3.2': ('nc-3.1',)}
 CYNET_QUEUEABLE = ('nc-3.1', 'nc-3.3')   # nc-3.agents is a watcher-only check, never queued
+CYNET_PUSH_STEP = 'nc-3.3'
+CYNET_PUSH_RE = re.compile(r'Grokbot pushes Cynet:\s*(on|off)\b', re.I)
+CYNET_SETTINGS_ID = '_settings'   # steps-list row the guide reads to show the master switch (like '_name-directory'); instance loops ignore it
 ATERA_LINK_STEP = 'nc-1.3'
 # Waiting checks: poll external/manual input. Auto-queue never queues these; the customer watcher
 # runs them only while someone has the guide open (or after Refresh). The Grok runner must not
@@ -365,10 +373,13 @@ def parse_detail_obj(s):
         return {}
 
 
-def checklist_def(d):
+def checklist_def(d, s=None, i=None):
+    """Catalog checklist items plus per-instance items kept in the step's Detail JSON as 'checklist_items' (Cynet manual install: one per Atera machine)."""
     items = (d or {}).get('checklist') or []
     if not isinstance(items, list):
-        return []
+        items = []
+    extra = parse_detail_obj(s).get('checklist_items') if (s and (i is None or cynet_manual(i))) else None   # per-machine boxes apply only while the install is manual
+    items = list(items) + (extra if isinstance(extra, list) else [])
     return [it for it in items if isinstance(it, dict) and it.get('id') and it.get('label')]
 
 
@@ -377,13 +388,13 @@ def checklist_state_map(s):
     return ch if isinstance(ch, dict) else {}
 
 
-def checklist_open_items(d, s):
+def checklist_open_items(d, s, i=None):
     st = checklist_state_map(s)
-    return [it for it in checklist_def(d) if st.get(it['id']) not in ('done', 'skipped')]
+    return [it for it in checklist_def(d, s, i) if st.get(it['id']) not in ('done', 'skipped')]
 
 
-def checklist_info(d, s):
-    items = checklist_def(d)
+def checklist_info(d, s, i=None):
+    items = checklist_def(d, s, i)
     if not items:
         return None
     st = checklist_state_map(s)
@@ -542,6 +553,29 @@ def ordered_step_ids(cat, leg, track, rows):
     rest = [sid for sid in rows if sid not in seen]
     rest.sort(key=lambda s: ((rows[s] or {}).get('Sort') or 0, s or ''))
     return out + rest
+
+
+def cynet_push_master():
+    """Global kill switch ONB_CYNET_PUSH (env file). 'off' (also 0/false/no) pauses every client's Cynet push whatever the per-client toggle says. Unset or 'on' = per-client toggles decide."""
+    return (os.environ.get('ONB_CYNET_PUSH') or 'on').strip().lower() not in ('off', '0', 'false', 'no')
+
+
+def cynet_push_flag(i):
+    """Per-client toggle 'Grokbot pushes Cynet: On/Off' (instance note line, latest wins; the guide and `botctl cynet-push` write it). DEFAULT IS OFF for every client."""
+    last = 'off'
+    for m in CYNET_PUSH_RE.finditer((i or {}).get('Notes') or ''):
+        last = m.group(1).lower()
+    return last == 'on'
+
+
+def cynet_manual(i):
+    '''True = Cynet install is MANUAL for this client: Grokbot never pushes; nc-3.3 is one checklist box per Atera machine for the team. That is the case unless the master
+    switch is on AND this client's toggle is On. Group creation and the token (nc-3.1) are unaffected.'''
+    return (not cynet_push_master()) or (not cynet_push_flag(i))
+
+
+def step_is_manual(i, s, d):
+    return bool(is_manual(s, d) or ((s or {}).get('StepId') == CYNET_PUSH_STEP and cynet_manual(i)))
 
 
 def atera_linked(i):
@@ -875,7 +909,7 @@ def _enqueue(g, i, s, sid, who, dry_run, queued, held):
 def _maybe_queue_bot_step(g, cat, leg, i, s, sid, who, dry_run, queued, held):
     d = detail(cat, i.get('Track'), s, leg)
     man = is_manual(s, d) if not s.get('IsCustom') else s.get('Tag') not in BOT_TAGS
-    if man:
+    if man or (sid == CYNET_PUSH_STEP and cynet_manual(i)):   # manual Cynet install: Grokbot never pushes
         return
     tag = s.get('Tag')
     if not s.get('IsCustom') and d.get('lock_tag') and d.get('tag'):
@@ -1178,18 +1212,51 @@ _ATERA_COUNT_CACHE = {}
 ATERA_COUNT_TTL = datetime.timedelta(minutes=5)
 
 
-def atera_agent_count(cid, fresh=False):
-    """Number of agents Atera currently shows under this customer id (read-only; cached 5 minutes in-process). None if Atera could not be read."""
+ATERA_AGENT_CACHE_FILE = pathlib.Path(os.environ.get('ONB_ATERA_AGENT_CACHE') or '/workspace/onboarding/state/atera-agents-cache.json')
+ATERA_FILE_TTL = datetime.timedelta(minutes=10)
+
+
+def _agent_cache_load():
+    try: return json.loads(ATERA_AGENT_CACHE_FILE.read_text())
+    except Exception: return {}
+
+
+def _agent_cache_save(data):
+    try:
+        ATERA_AGENT_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = ATERA_AGENT_CACHE_FILE.with_suffix('.tmp'); tmp.write_text(json.dumps(data)); tmp.replace(ATERA_AGENT_CACHE_FILE)
+    except Exception:
+        pass
+
+
+def atera_agents_cached(cid, fresh=False):
+    """(count, machine names) Atera currently shows under this customer id. Read-only (the agents endpoint only; no contacts). Cached 5 minutes in-process and 10 minutes
+    in a state file shared by the watcher rounds, so a per-minute pass does not hit Atera for every client. (None, []) if Atera could not be read."""
     key = str(cid); hit = _ATERA_COUNT_CACHE.get(key)
     if hit and not fresh and now_dt() - hit[0] < ATERA_COUNT_TTL:
-        return hit[1]
+        return hit[1], hit[2]
+    if not fresh:
+        fc = _agent_cache_load().get(key)
+        t = parse_iso_dt((fc or {}).get('at'))
+        if fc and t and now_dt() - t < ATERA_FILE_TTL:
+            _ATERA_COUNT_CACHE[key] = (t, fc['n'], fc['names']); return fc['n'], fc['names']
     try:
-        info = atera().cmd_customer(key)
-        n = int(info.get('agent_count') if info.get('agent_count') is not None else len(slim_atera_agents(info)))
+        a = atera()
+        if hasattr(a, 'paged'):
+            rows = slim_atera_agents({'agents': a.paged(f'/agents/customer/{key}')}); n = len(rows)
+        else:
+            info = a.cmd_customer(key); rows = slim_atera_agents(info)
+            n = int(info.get('agent_count') if info.get('agent_count') is not None else len(rows))
+        names = [r['machine'] for r in rows]
     except Exception:
-        return None
-    _ATERA_COUNT_CACHE[key] = (now_dt(), n)
-    return n
+        return None, []
+    _ATERA_COUNT_CACHE[key] = (now_dt(), n, names)
+    data = _agent_cache_load(); data[key] = {'at': now(), 'n': n, 'names': names}; _agent_cache_save(data)
+    return n, names
+
+
+def atera_agent_count(cid, fresh=False):
+    return atera_agents_cached(cid, fresh)[0]
 
 
 def cynet_next_step(i, rows):
@@ -1206,6 +1273,8 @@ def cynet_next_step(i, rows):
         if not atera_linked(i):
             return sid, 'waiting for the Atera customer link'
         if sid == 'nc-3.3':
+            if cynet_manual(i):
+                return sid, 'manual install for this client: Grokbot does not deploy (team ticks each machine)'
             if rows.get('nc-3.1') and not status_complete('nc-3.1', row=rows.get('nc-3.1')):
                 return sid, 'waiting for nc-3.1 (group, token, install script)'
             n = atera_agent_count(atera_info(i)[0])
@@ -1229,7 +1298,9 @@ def auto_queue_steps(g, dry_run=False):
     allrows = {}
     for r in g.items('steps'):
         allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
-    queued, held, skipped, brand_all = [], [], [], []
+    queued, held, skipped, brand_all, manual_sync = [], [], [], [], []
+    try: cs = publish_cynet_settings(g, dry_run=dry_run)
+    except (Exception, SystemExit) as e: cs = {'error': str(e)[:120]}
     for iid, i in insts.items():
         if i.get('Archived'):
             continue
@@ -1257,6 +1328,12 @@ def auto_queue_steps(g, dry_run=False):
             else:
                 _maybe_queue_bot_step(g, cat, leg, i, rows[sid], sid, who, dry_run, queued, held)
         # Cynet track: runs anytime, in parallel with the main track (its own single next step).
+        if cynet_manual(i):
+            try:
+                ms = cynet_manual_sync(g, iid=iid, dry_run=dry_run)
+                manual_sync.extend(ms['manual_clients'])
+            except (Exception, SystemExit) as e:
+                manual_sync.append({'instance': iid, 'outcome': 'error: ' + str(e)[:160]})
         csid, why = cynet_next_step(i, rows)
         if why:
             skipped.append({'instance': iid, 'step': csid, 'outcome': 'cynet track: ' + why})
@@ -1264,6 +1341,8 @@ def auto_queue_steps(g, dry_run=False):
             _maybe_queue_bot_step(g, cat, leg, i, rows[csid], csid, who, dry_run, queued, held)
     res = {'ok': True, 'dry_run': dry_run, 'queued': queued, 'needs_input': held, 'skipped_instances': skipped}
     if brand_all: res['brand_na'] = brand_all
+    if manual_sync: res['cynet_manual_sync'] = manual_sync
+    res['cynet_push'] = dict(cs, per_client_default='off', clients_on=[iid for iid, x in insts.items() if not x.get('Archived') and cynet_push_flag(x)])
     ts = ticket_sync_all(g, dry_run=dry_run, insts=insts, allrows=allrows)   # Atera onboarding ticket: never breaks queueing
     if ts.get('results'): res['ticket_sync'] = ts['results']
     return res
@@ -1775,6 +1854,8 @@ def cynet_targets_cmd(g, iid, mark_pushed=False):
     It is stateless about the machine list, so it can be re-run any time new Atera agents appear (hourly discovery, Refresh): only the new ones come back.
     --mark-pushed records the returned targets in nc-3.3's Detail ('pushed') after the runner has dispatched the install. No IPs, ids or secrets."""
     i = instance(g, iid)
+    if cynet_manual(i):
+        return {'ok': False, 'instance': iid, 'name': i.get('Title'), 'targets': [], 'reason': 'manual_install: this client\'s Cynet install is MANUAL. Never push or deploy; the team installs by hand and ticks the machines on nc-3.3.'}
     out = _atera_counts(g, i)
     res = {'ok': True, 'instance': iid, 'name': i.get('Title'), 'atera_customer_id': out.get('atera_customer_id'), 'atera_name': out.get('atera_name'),
            'atera_count': out.get('atera_count'), 'cynet_count': out.get('cynet_count'), 'cynet_reason': out.get('cynet_reason'), 'targets': [], 'already_in_cynet': [], 'recently_pushed': []}
@@ -1809,6 +1890,88 @@ def cynet_targets_cmd(g, iid, mark_pushed=False):
     return res
 
 
+def mach_item_id(name):
+    return 'm-' + (_norm_name(name)[:60] or 'machine')
+
+
+def cynet_manual_sync(g, iid=None, dry_run=False, fresh=False):
+    """Manual-install clients (instance flag 'Cynet install: manual'): keep nc-3.3's checklist in step with the machines Atera shows right now.
+    One checklist item per Atera machine (Detail.checklist_items, unticked when new; ticks / N/A are kept in Detail.checklist). A machine that shows up later is added as a
+    new unticked box and re-opens a finished step. When every box is ticked or N/A (and nc-3.1 is complete) the step is marked done. Also clears any leftover queue
+    on nc-3.3 so Grokbot never pushes. Never deploys; read-only against Atera and Cynet."""
+    out = []
+    insts = {x['OnbInstanceId']: x for x in g.items('instances')}
+    allrows = {}
+    for r in g.items('steps'): allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
+    for k, i in insts.items():
+        if (iid and k != iid) or i.get('Archived') or not cynet_manual(i): continue
+        rows = allrows.get(k, {}); s3 = rows.get(CYNET_PUSH_STEP)
+        if not s3 or not cynet_anytime(i.get('Track'), rows) or not atera_linked(i): continue
+        rec = {'instance': k, 'name': i.get('Title')}
+        if (s3.get('Status') or 'todo') == 'skipped': continue   # N/A: nothing to tick
+        n, names = atera_agents_cached(atera_info(i)[0], fresh=fresh)
+        if n is None:
+            rec['outcome'] = 'could not read Atera agents'; out.append(rec); continue
+        obj = parse_detail_obj(s3); cur_items = [x for x in (obj.get('checklist_items') or []) if isinstance(x, dict) and x.get('id')]
+        have = {x['id'] for x in cur_items}
+        add = []
+        for nm in sorted(set(names), key=str.lower):
+            if mach_item_id(nm) not in have:
+                add.append({'id': mach_item_id(nm), 'label': nm, 'group': 'Atera machines (install Cynet by hand, then tick)', 'na_hint': 'N/A if this machine is retired or does not need Cynet'})
+        items = cur_items + add
+        state = obj.get('checklist') if isinstance(obj.get('checklist'), dict) else {}
+        open_n = [x for x in items if state.get(x['id']) not in ('done', 'skipped')]
+        st = (s3.get('Status') or 'todo').strip(); bq = (s3.get('BotQueue') or '').strip()
+        patch = {}
+        if add:
+            obj['checklist_items'] = items; patch['Detail'] = json.dumps(obj, ensure_ascii=False)
+        if bq in ('queued', 'paused'): patch['BotQueue'] = ''
+        c1 = rows.get('nc-3.1')
+        if items and not open_n and st in ('todo', 'in_progress', 'needs_input') and (not c1 or status_complete('nc-3.1', row=c1)):
+            patch.update(Status='done', StatusBy=WHO, StatusAtIso=now(), BotResult=f'Manual Cynet install: all {len(items)} machine(s) ticked or N/A.')
+            rec['completed'] = True
+        elif open_n and st in ('done', 'partial') and add:
+            patch.update(Status='todo', StatusBy=WHO, StatusAtIso=now())
+            patch['Notes'] = ((s3.get('Notes') or '') + '\n' + f"[{now()} {WHO}] Reopened: {len(add)} new Atera machine(s) to install by hand.").strip()
+            rec['reopened'] = True
+        if not patch: continue
+        rec.update(outcome='would_update' if dry_run else 'updated', new_machines=[x['label'] for x in add], total=len(items), open=len(open_n))
+        out.append(rec)
+        if dry_run: continue
+        patch.update(UpdatedByName=WHO, UpdatedAtIso=now())
+        def go(k=k, patch=patch):
+            cur = step(g, k, CYNET_PUSH_STEP)
+            if 'Detail' in patch:   # merge, never clobber ticks written meanwhile
+                o2 = parse_detail_obj(cur); o2['checklist_items'] = json.loads(patch['Detail'])['checklist_items']; patch = dict(patch, Detail=json.dumps(o2, ensure_ascii=False))
+            g.update('steps', cur, patch)
+        with_retry(go)
+        event(g, k, CYNET_PUSH_STEP, 'manual Cynet install checklist: ' + (f"{len(add)} machine(s) added" if add else '') + ('; step complete' if rec.get('completed') else ''))
+    return {'ok': True, 'dry_run': dry_run, 'manual_clients': out}
+
+
+def cynet_push_cmd(g, iid, mode):
+    """Set one client's 'Grokbot pushes Cynet' toggle (on | off) by appending a note line (latest wins; same line the guide's toggle writes) and an event that records who."""
+    def go():
+        cur = instance(g, iid)
+        g.update('instances', cur, {'Notes': ((cur.get('Notes') or '').rstrip() + ('\n' if (cur.get('Notes') or '').strip() else '') + f'[{now()} {WHO}] Grokbot pushes Cynet: {mode}').strip(), 'UpdatedByName': WHO, 'UpdatedAtIso': now()})
+    with_retry(go); event(g, iid, '', f'Grokbot pushes Cynet set to {mode} by {WHO}')
+    return {'ok': True, 'instance': iid, 'grokbot_pushes_cynet': mode, 'master_switch': 'on' if cynet_push_master() else 'off',
+            'effective': 'push allowed' if mode == 'on' and cynet_push_master() else 'manual install (no push)'}
+
+
+def publish_cynet_settings(g, dry_run=False):
+    """Mirror the master switch into a '_settings' row of the steps list so the guide can show 'Cynet push paused (all clients)'. Written only when it changes."""
+    want = 'on' if cynet_push_master() else 'off'
+    rows = g.items('steps', f'fields/OnbInstanceId eq {q(CYNET_SETTINGS_ID)}')
+    row = next((r for r in rows if r.get('StepId') == 'cynet-push'), None)
+    if row and (row.get('Notes') or '') == want: return {'master': want, 'changed': False}
+    if dry_run: return {'master': want, 'changed': True, 'dry_run': True}
+    f = {'Notes': want, 'Detail': json.dumps({'master': want, 'at': now()}), 'UpdatedByName': WHO, 'UpdatedAtIso': now()}
+    if row: g.update('steps', row, f)
+    else: g.create('steps', dict(f, Title='Settings (Cynet push master switch, written by Grok Bot)', OnbInstanceId=CYNET_SETTINGS_ID, StepId='cynet-push', Sort=0, Status='skipped', BotQueue='', Tag='', Approved=False, ApprovalRequired=False, IsCustom=False))
+    return {'master': want, 'changed': True}
+
+
 def cynet_retrigger(g, iid=None, dry_run=False, fresh=True):
     """Re-open the Cynet push (nc-3.3) and the Cynet check (nc-3.agents) when Atera shows machines that are not in the client's Cynet group yet
     (new agents appeared after the first push). Only touches onboardings whose nc-3.1 is complete and whose nc-3.3 / nc-3.agents is done, N/A-free and idle;
@@ -1821,7 +1984,7 @@ def cynet_retrigger(g, iid=None, dry_run=False, fresh=True):
     for k, i in insts.items():
         if (iid and k != iid) or i.get('Archived') or not auto_run_enabled(i): continue
         rows = allrows.get(k, {})
-        if not cynet_anytime(i.get('Track'), rows) or not atera_linked(i): continue
+        if not cynet_anytime(i.get('Track'), rows) or not atera_linked(i) or cynet_manual(i): continue
         c1, c3 = rows.get('nc-3.1'), rows.get('nc-3.3')
         if not c1 or not c3 or (c1.get('Status') or 'todo') != 'done' or (c3.get('Status') or 'todo') != 'done': continue   # N/A (skipped) means no Cynet for this client
         n = atera_agent_count(atera_info(i)[0], fresh=fresh)
@@ -1978,14 +2141,16 @@ def set_status_cmd(g, A):
 
     def go():
         s = step(g, A.instance, A.step); f = {'UpdatedByName': WHO, 'UpdatedAtIso': now()}
-        i = instance(g, A.instance); d = detail(catalog(), i.get('Track'), s, legacy_catalog()); man = is_manual(s, d)
+        i = instance(g, A.instance); d = detail(catalog(), i.get('Track'), s, legacy_catalog()); man = step_is_manual(i, s, d)
         if man and A.queue in ('queued', 'running'):
             raise SystemExit(f"refused: {A.step} is a manual step (a person does it; all client emails are sent by hand). The bot never queues or starts it.")
         if A.status == 'partial' and A.step not in PARTIAL_OK_STEPS:
             raise SystemExit(f"refused: only nc-4.2 and nc-3.agents may be marked partial (a partial agent check counts as complete). Use done or skipped (N/A).")
         gi = gate_info(g, i, s, d, man, catalog()); gated = gi['gate'] and not s.get('Approved')
+        if A.status == 'done' and A.step == CYNET_PUSH_STEP and cynet_manual(i) and not checklist_def(d, s, i):
+            raise SystemExit("refused: this client's Cynet install is MANUAL and the Atera machine list is not on the step yet (cynet-manual-sync adds it); Grokbot never marks it done itself.")
         if A.status == 'done':
-            open_ck = checklist_open_items(d, s)
+            open_ck = checklist_open_items(d, s, i)
             if open_ck:
                 ids = ', '.join(it['id'] for it in open_ck)
                 raise SystemExit(
@@ -2198,6 +2363,8 @@ def main():
     a.add_argument('--linked-id', default=None, help='quickbooks: an id already recorded for this client'); a.add_argument('--apply', action='store_true', help='link: mark the step done; ambiguous: set needs_input')
     a = sp.add_parser('find-it-document'); a.add_argument('instance'); a.add_argument('--dest', default='')
     a = sp.add_parser('cynet-targets'); a.add_argument('instance'); a.add_argument('--mark-pushed', action='store_true', help='record the returned targets as pushed (after the install was dispatched)')
+    a = sp.add_parser('cynet-manual-sync'); a.add_argument('--instance', default=None); a.add_argument('--dry-run', action='store_true')
+    a = sp.add_parser('cynet-push'); a.add_argument('instance'); a.add_argument('mode', choices=['on', 'off'])
     a = sp.add_parser('cynet-retrigger'); a.add_argument('--instance', default=None); a.add_argument('--dry-run', action='store_true')
     a = sp.add_parser('agent-rollout'); a.add_argument('instance'); a.add_argument('--step', default=None, choices=['nc-4.2', 'nc-3.agents', 'atera', 'cynet'])
     a.add_argument('--write-detail', action='store_true', help='save the machine list to Detail of nc-4.2 and nc-3.agents; does not change Status unless --apply-status')
@@ -2226,12 +2393,12 @@ def main():
         for s in g.items('steps', flt):
             i = insts.get(s.get('OnbInstanceId'))
             if not i or i.get('Archived'): continue
-            d = detail(cat, i.get('Track'), s, leg); man = is_manual(s, d)
+            d = detail(cat, i.get('Track'), s, leg); man = step_is_manual(i, s, d)
             if man:   # never hand a manual step (client email, physical work) to the bot, whatever the old row says
                 print(f"skipped manual step {s.get('StepId')} in {i['OnbInstanceId']}: a person does this one. Unqueue it in the app.", file=sys.stderr); continue
             wait = waiting_on(cat, leg, i.get('Track'), d, allrows.get(i['OnbInstanceId'], {}), s.get('StepId'), inst=i)
             gi = gate_info(g, i, s, d, man, cat); gate = gi['gate']
-            ck = checklist_info(d, s)
+            ck = checklist_info(d, s, i)
             row = dict(slim(s), instance=i['OnbInstanceId'], instance_name=i.get('Title'), track=i.get('Track'), atera_customer_id=atera_info(i)[0], atera_status=atera_info(i)[1],
                             instance_notes=i.get('Notes'), method=d.get('method', []), inputs=d.get('inputs', []), done=d.get('done', ''), human=d.get('human', ''),
                             blocked=bool(wait), waiting_on=wait, gate_required=gate, hold=gi['hold'], gate_label=d.get('gate_label', '') if gate else '',
@@ -2255,11 +2422,11 @@ def main():
         steps = []
         for s in st:
             d, src = find_def(cat, leg, i.get('Track'), s.get('StepId')); d = detail(cat, i.get('Track'), s, leg) if s.get('IsCustom') else d
-            man = is_manual(s, d) if not s.get('IsCustom') else s.get('Tag') not in BOT_TAGS
+            man = step_is_manual(i, s, d) if not s.get('IsCustom') else s.get('Tag') not in BOT_TAGS
             gi = gate_info(g, i, s, d, man, cat); gate = gi['gate']
             rec = dict(slim(s), manual=man, gate_required=gate, hold=gi['hold'], requester=gi['requester'], auto_policy=gi['auto_policy'], gate_label=d.get('gate_label', '') if gate else '', depends=d.get('depends', []), waiting_on=waiting_on(cat, leg, i.get('Track'), d, rows, s.get('StepId'), inst=i),
                               definition=src, new_id=(legmap.get(s.get('StepId')) if src == 'legacy' else None))
-            ck = checklist_info(d, s)
+            ck = checklist_info(d, s, i)
             if ck:
                 rec['checklist'] = ck['items']
                 rec['checklist_open'] = ck['open']
@@ -2277,7 +2444,7 @@ def main():
             i = instance(g, A.instance)
             s = step(g, A.instance, A.step)
             d = detail(catalog(), i.get('Track'), s, legacy_catalog())
-            items = checklist_def(d)
+            items = checklist_def(d, s, i)
             if not any(it['id'] == A.item for it in items):
                 known = ', '.join(it['id'] for it in items) or '(none on this step)'
                 raise SystemExit(f"unknown checklist item {A.item} on {A.step}; known: {known}")
@@ -2318,6 +2485,10 @@ def main():
         out = agent_rollout_cmd(g, A.instance, which=A.step, write_detail=bool(getattr(A, 'write_detail', False)) or apply, apply_status=apply)
     elif A.cmd == 'cynet-targets':
         out = cynet_targets_cmd(g, A.instance, mark_pushed=bool(getattr(A, 'mark_pushed', False)))
+    elif A.cmd == 'cynet-manual-sync':
+        out = cynet_manual_sync(g, iid=(A.instance or None), dry_run=A.dry_run, fresh=True)
+    elif A.cmd == 'cynet-push':
+        out = cynet_push_cmd(g, A.instance, A.mode)
     elif A.cmd == 'cynet-retrigger':
         out = cynet_retrigger(g, iid=(A.instance or None), dry_run=A.dry_run)
     elif A.cmd == 'check-agents':
