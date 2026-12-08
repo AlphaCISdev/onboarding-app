@@ -899,7 +899,7 @@ const NC_STAGES = [
     note: 'Grokbot checks for duplicates first and stops on a match. Passwords are only ever typed by a person.', ids: ['nc-2.1', 'nc-1.3', 'nc-1.4', 'nc-3.handoff', 'nc-3.6']},
   {id: 'billing', title: 'Billing', blurb: 'First invoice saved as a draft for you to send, then the recurring invoice.',
     note: 'Invoices are saved as drafts and never sent by Grokbot. Recurring invoicing is set up as a normal Grokbot step (monthly on the 20th, auto-send).', ids: ['nc-2.invoice', 'nc-2.5']},
-  {id: 'rollout', title: 'Agent rollout', blurb: 'Send the install link, then Grokbot counts Atera check-ins. One verified Atera agent is enough to continue; the step stays partially complete until every expected endpoint is in Atera.', ids: ['nc-4.1', 'nc-4.2', 'nc-4.12']},
+  {id: 'rollout', title: 'Agent rollout', blurb: 'Send the install link, then Grokbot counts Atera check-ins. One verified Atera agent is enough to continue; the step stays partially complete until every expected endpoint is in Atera.', ids: ['nc-4.1', 'nc-4.2', 'nc-4.robin', 'nc-4.12']},
   {id: 'cynet', title: 'Cynet security', blurb: 'Cynet group with the exact Atera name, Microsoft 365 integration, the agent pushed through Atera, then a Cynet check-in count. One Cynet agent is enough to continue; the step stays partially complete until every expected endpoint is in the Cynet group.', ids: ['nc-3.1', 'nc-3.2', 'nc-3.3', 'nc-3.agents']},
   {id: 'assess', title: 'Assessment', blurb: 'Inventory, network scan and Wi-Fi survey, then the Client Overview, recommendations and network map.', ids: ['nc-4.inventory', 'nc-4.network', 'nc-4.docs']},
   {id: 'migration', title: 'Migration', blurb: 'Pick the equipment for each service. The email to the old provider fills in from the runbook.',
@@ -1984,9 +1984,9 @@ function wireAdmin() {
   };
 }
 async function boot() {
-  try { S.catalog = await (await fetch('catalog.json?v=20261204b', {cache: 'no-store'})).json(); }
+  try { S.catalog = await (await fetch('catalog.json?v=20261208a', {cache: 'no-store'})).json(); }
   catch (e) { screen('<h2>Could not load catalog.json</h2><p>' + esc(e.message) + '</p>'); return; }
-  try { const r = await fetch('catalog-legacy.json?v=20261204b', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
+  try { const r = await fetch('catalog-legacy.json?v=20261208a', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
   wireAdmin(); wireEvents(); wireRemoveDialog();
   if (MOCK) {
     $('#mode').textContent = 'TEST MODE · in memory · nothing is saved'; $('#mode').classList.remove('hide');

@@ -3,7 +3,7 @@
  "tracks": {
   "new-client": {
    "title": "New Client (MSP)",
-   "desc": "New Client onboarding in 25 steps and 6 phases. Team sends the client emails by hand (Grokbot never emails); Grokbot does the system work after that, with no approval needed for @alphacis.com or guest requesters (held: purchases, report recipients). Replaces the 39-step template: old step ids are kept in merged_from, and catalog-legacy.json holds the old definitions for existing onboardings.",
+   "desc": "New Client onboarding in 26 steps and 6 phases. Team sends the client emails by hand (Grokbot never emails); Grokbot does the system work after that, with no approval needed for @alphacis.com or guest requesters (held: purchases, report recipients). Replaces the 39-step template: old step ids are kept in merged_from, and catalog-legacy.json holds the old definitions for existing onboardings.",
    "guide_order": [
     "nc-1.1",
     "nc-1.2",
@@ -17,6 +17,7 @@
     "nc-2.5",
     "nc-4.1",
     "nc-4.2",
+    "nc-4.robin",
     "nc-4.12",
     "nc-3.1",
     "nc-3.2",
@@ -556,6 +557,33 @@
      ],
      "merged_from": [],
      "sort": 11
+    },
+    {
+     "id": "nc-4.robin",
+     "section": "Deployment & assessment",
+     "group": "Agents & Cynet",
+     "title": "Enable Robin AI for this customer",
+     "tag": "MANUAL",
+     "auto": "human",
+     "approval": false,
+     "manual_only": true,
+     "lock_tag": true,
+     "method": [
+      "Manual console step: a person enables Robin AI for this customer in the Atera console. There is no API for it, so Grokbot never runs, queues or starts this step.",
+      "Mark Done when Robin AI is enabled, or N/A / Skip if Robin AI is not used for this client. Done or N/A counts as complete."
+     ],
+     "inputs": [],
+     "done": "Robin AI is enabled for this customer in the Atera console, or the step is marked N/A.",
+     "human": "Enable Robin AI for this customer in the Atera console, then mark this step Done. Use N/A / Skip if Robin AI is not used for this client.",
+     "guide": [
+      "Enable Robin AI for this customer in the Atera console.",
+      "Mark this step Done once it is enabled, or N/A / Skip if Robin AI is not used for this client."
+     ],
+     "depends": [
+      "nc-4.2"
+     ],
+     "merged_from": [],
+     "sort": 25
     },
     {
      "id": "nc-4.12",
