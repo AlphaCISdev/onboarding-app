@@ -1515,6 +1515,13 @@ def watch_customer_requests(A):
         except (Exception, SystemExit) as e:
             g = None
             print(json.dumps({'ts': now(), 'ok': False, 'agent_check_error': str(e)[:400]}), flush=True)
+        try:   # NB-40 hourly Atera endpoint discovery (runs at most once an hour; a failure never blocks the rest of the round)
+            g = g or Graph()
+            dd = discover_atera_endpoints(g, dry_run=A.dry_run)
+            if dd.get('ran'): print(json.dumps(dict(dd, ts=now(), watching='atera-discovery')), flush=True)
+        except (Exception, SystemExit) as e:
+            g = None
+            print(json.dumps({'ts': now(), 'ok': False, 'discovery_error': str(e)[:300]}), flush=True)
         try:
             g = g or Graph()
             ho = check_viewed_handoff(g, dry_run=A.dry_run)
@@ -1972,6 +1979,120 @@ def publish_cynet_settings(g, dry_run=False):
     return {'master': want, 'changed': True}
 
 
+# ---------- NB-40: hourly Atera endpoint discovery (shell watcher) ----------
+DISCOVERY_STATE = pathlib.Path(os.environ.get('ONB_DISCOVERY_STATE') or '/workspace/onboarding/state/atera-discovery.json')
+DISCOVERY_EVERY = datetime.timedelta(seconds=int(os.environ.get('ONB_DISCOVERY_EVERY_SECONDS') or '3600'))
+DISCOVERY_NOTE_ONLY = 'discovery:'
+
+
+def _disc_load():
+    try: return json.loads(DISCOVERY_STATE.read_text())
+    except Exception: return {}
+
+
+def _disc_save(d):
+    DISCOVERY_STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = DISCOVERY_STATE.with_suffix('.tmp'); tmp.write_text(json.dumps(d, indent=1, ensure_ascii=False)); tmp.replace(DISCOVERY_STATE)
+
+
+def _norm_key(name):
+    return (name or '').strip().lower()
+
+
+NOTE_HEAD_RE = re.compile(r'(?m)^\[\d{4}-\d{2}-\d{2}T[^\]]*Z [^\]]+\]')
+
+
+def set_machines_supported(notes, n, why_line):
+    """Set 'Machines supported' to n in the instance notes. If the latest block is a confirmed 'Customer details' block, the line goes inside it
+    (the app replaces the whole profile with that block, so a line outside it would be lost). Otherwise it is a bare line. why_line is appended as a stamped note."""
+    raw = (notes or '').rstrip()
+    heads = list(NOTE_HEAD_RE.finditer(raw))
+    placed = False
+    if heads:
+        last = heads[-1]
+        block_start = last.end()
+        body = raw[block_start:]
+        first = next((l for l in body.split('\n') if l.strip()), '')
+        if first.strip().startswith('Customer details'):
+            lines = body.split('\n'); out = []; done = False
+            for l in lines:
+                if not done and re.match(r'^\s*Machines supported:\s*(\d+)?\s*$', l):
+                    out.append(f'Machines supported: {n}'); done = True
+                else:
+                    out.append(l)
+            if not done: out.append(f'Machines supported: {n}')
+            raw = raw[:block_start] + '\n'.join(out).rstrip()
+            placed = True
+    if not placed:
+        raw = (raw + '\n' + f'Machines supported: {n}').strip()
+    return (raw.rstrip() + '\n' + why_line).strip()
+
+
+def discover_atera_endpoints(g, force=False, dry_run=False):
+    """Hourly, for every active non-archived onboarding with an Atera customer link, whether or not the guide is open: pull this customer's Atera agents
+    (fresh), refresh the machines table + counts on nc-4.2 / nc-3.agents, raise 'Machines supported' when it is blank or below the Atera count, record
+    newly seen machines as an event, then run cynet-manual-sync (manual / toggle-Off clients: new unticked boxes) and cynet-retrigger (push-On clients).
+    Cost: one Atera agents call per client per hour (Atera only); Cynet reads only when a client has Atera agents. Returns {'ran': False} when not due."""
+    st = _disc_load()
+    last = parse_iso_dt(st.get('last_run'))
+    if not force and last and now_dt() - last < DISCOVERY_EVERY:
+        return {'ran': False, 'next_due_in_min': int((DISCOVERY_EVERY - (now_dt() - last)).total_seconds() // 60)}
+    out = {'ran': True, 'dry_run': dry_run, 'clients': [], 'errors': []}
+    seen_all = st.setdefault('seen', {})
+    insts = {x['OnbInstanceId']: x for x in g.items('instances')}
+    for k, i in insts.items():
+        if not k or k.startswith('_') or i.get('Archived') or i.get('Track') != 'new-client' or not atera_linked(i):
+            continue
+        rec = {'instance': k, 'name': i.get('Title')}
+        try:
+            n, names = atera_agents_cached(atera_info(i)[0], fresh=True)
+            if n is None:
+                rec['outcome'] = 'could not read Atera agents'; out['errors'].append(rec); continue
+            rec['atera_count'] = n
+            seen = seen_all.get(k)
+            baseline = seen is None
+            new = [] if baseline else [x for x in names if _norm_key(x) not in {_norm_key(y) for y in seen}]
+            rec['new_machines'] = new
+            rec['baseline'] = baseline
+            expected = expected_machines(i.get('Notes'))
+            rec['machines_supported_before'] = expected
+            if n >= 1 and (expected is None or n > expected):
+                rec['machines_supported_after'] = n
+                if not dry_run:
+                    def go(i=i, n=n, expected=expected):
+                        cur = instance(g, i['OnbInstanceId'])
+                        raw = cur.get('Notes') or ''
+                        why = f"[{now()} {WHO}] Hourly Atera discovery: Machines supported " + ('was blank' if expected is None else f'was {expected}') + f'; Atera shows {n} agent(s)'
+                        g.update('instances', cur, {'Notes': set_machines_supported(raw, n, why), 'UpdatedByName': WHO, 'UpdatedAtIso': now()})
+                    with_retry(go)
+                    event(g, k, '', f"Machines supported set to {n} (hourly Atera discovery; was {'blank' if expected is None else expected})")
+            if new and not dry_run:
+                event(g, k, '', f"hourly Atera discovery: {len(new)} new machine(s) seen: " + ', '.join(new)[:400])
+            if n >= 1 or baseline:
+                seen_all[k] = sorted({_norm_key(x) for x in (seen or [])} | {_norm_key(x) for x in names}) if not baseline else sorted({_norm_key(x) for x in names})
+            # machines table + counts on the two agent-check rows (status is applied by the watcher only while the guide is viewed, as before)
+            if not dry_run:
+                try:
+                    ar = agent_rollout_cmd(g, k, which=None, write_detail=True, apply_status=False)
+                    rec['cynet_count'] = ar.get('cynet_count')
+                    rec['table'] = 'updated'
+                except (Exception, SystemExit) as e:
+                    rec['table'] = 'error: ' + str(e)[:120]
+            if cynet_manual(i):
+                ms = cynet_manual_sync(g, iid=k, dry_run=dry_run)
+                rec['cynet_manual_sync'] = ms['manual_clients']
+            else:
+                rt = cynet_retrigger(g, iid=k, dry_run=dry_run, fresh=False)
+                rec['cynet_retrigger'] = rt['reopened']
+            out['clients'].append(rec)
+        except (Exception, SystemExit) as e:
+            rec['outcome'] = 'error: ' + str(e)[:200]; out['errors'].append(rec)
+    if not dry_run:
+        st['last_run'] = now(); _disc_save(st)
+    out['ok'] = not out['errors']
+    return out
+
+
 def cynet_retrigger(g, iid=None, dry_run=False, fresh=True):
     """Re-open the Cynet push (nc-3.3) and the Cynet check (nc-3.agents) when Atera shows machines that are not in the client's Cynet group yet
     (new agents appeared after the first push). Only touches onboardings whose nc-3.1 is complete and whose nc-3.3 / nc-3.agents is done, N/A-free and idle;
@@ -2364,6 +2485,7 @@ def main():
     a = sp.add_parser('find-it-document'); a.add_argument('instance'); a.add_argument('--dest', default='')
     a = sp.add_parser('cynet-targets'); a.add_argument('instance'); a.add_argument('--mark-pushed', action='store_true', help='record the returned targets as pushed (after the install was dispatched)')
     a = sp.add_parser('cynet-manual-sync'); a.add_argument('--instance', default=None); a.add_argument('--dry-run', action='store_true')
+    a = sp.add_parser('discover-atera-endpoints'); a.add_argument('--force', action='store_true', help='run now even if the hourly interval has not passed'); a.add_argument('--dry-run', action='store_true')
     a = sp.add_parser('cynet-push'); a.add_argument('instance'); a.add_argument('mode', choices=['on', 'off'])
     a = sp.add_parser('cynet-retrigger'); a.add_argument('--instance', default=None); a.add_argument('--dry-run', action='store_true')
     a = sp.add_parser('agent-rollout'); a.add_argument('instance'); a.add_argument('--step', default=None, choices=['nc-4.2', 'nc-3.agents', 'atera', 'cynet'])
@@ -2487,6 +2609,8 @@ def main():
         out = cynet_targets_cmd(g, A.instance, mark_pushed=bool(getattr(A, 'mark_pushed', False)))
     elif A.cmd == 'cynet-manual-sync':
         out = cynet_manual_sync(g, iid=(A.instance or None), dry_run=A.dry_run, fresh=True)
+    elif A.cmd == 'discover-atera-endpoints':
+        out = discover_atera_endpoints(g, force=bool(A.force), dry_run=A.dry_run)
     elif A.cmd == 'cynet-push':
         out = cynet_push_cmd(g, A.instance, A.mode)
     elif A.cmd == 'cynet-retrigger':
