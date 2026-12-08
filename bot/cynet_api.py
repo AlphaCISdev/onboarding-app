@@ -29,7 +29,7 @@ Usage (global flags BEFORE the sub-command):
         with that name (exact, case-insensitive). Creates a Windows group in AlphaCIS Clients and compares its settings with a reference client group.
         If the API refuses (400/403/404/405...) nothing else is tried: exit 5 with needs_input and the exact console steps (never a site).
         Every --execute attempt is appended to /workspace/onboarding/state/cynet-write-audit.jsonl (override: env CYNET_WRITE_AUDIT).
-  cynet_api.py get-site-token --instance ID        read-only: saves the AlphaCIS Clients site token to /workspace/onboarding/state/secrets/<instance>-cynet-token (0600)
+  cynet_api.py get-site-token --instance ID        (not used by nc-3.1 any more: the install command carries the token) read-only: saves the AlphaCIS Clients site token to /workspace/onboarding/state/secrets/<instance>-cynet-token (0600)
   cynet_api.py get-install-script --group-name NAME --instance ID    read-only: saves the Windows install command that puts the agent in that group to
         /workspace/onboarding/state/secrets/<instance>-cynet-install (0600). Only the path is printed.
 Exit codes: 0 ok, 2 refused/failed a check, 3 configuration missing, 4 API error, 5 needs_input (console fallback).
@@ -336,17 +336,31 @@ def cmd_token(A):
     if not m: raise Fail(4, {'error': 'token_not_found_in_agent_script'})
     p = _store(A, 'cynet-token', m.group(1))
     print(json.dumps({'ok': True, 'stored': str(p), 'token_length': len(m.group(1)), 'printed': False, 'scope': 'AlphaCIS Clients site (shared by every client group)',
-                      'next': 'put it in the Atera customer field "Cynet Token" only; never in the app, notes or chat'}, indent=1)); return 0
+                      'next': 'NOT needed: the per-group install command carries the token and group. Never put it in the app, notes, chat or an Atera field'}, indent=1)); return 0
+
+
+def script_path(instance):
+    if not re.fullmatch(r'[A-Za-z0-9._-]+', instance or ''): raise Fail(2, {'error': 'bad_instance_id'})
+    return SECRETS / f'{instance}-cynet-install'
+
+
+def ensure_install_script(A, group_name, instance):
+    """Generate the per-group Windows install command (carries the site token and the group, base64 in -group64) into the box-only secrets file.
+    Returns (path, group_id). Never prints the command. Needs only the group to exist; the Atera 'Cynet Token' field is NOT used."""
+    ex = exact_matches(group_name, list_groups(A), 'Name')
+    if not ex: raise Fail(2, {'error': 'group_not_found', 'name': group_name})
+    t = agent_script(A, group_name)
+    m = re.search(r'-group64\s+(\S+?)[\s"`]', t)
+    ok = bool(m) and base64.b64decode(m.group(1) + '=' * (-len(m.group(1)) % 4)).decode('utf-8', 'replace') == group_name
+    if not ok: raise Fail(4, {'error': 'group_argument_missing_in_script'})
+    class _A: pass
+    B = _A(); B.instance = instance
+    return _store(B, 'cynet-install', t), ex[0]['DbId']
 
 
 def cmd_script(A):
-    if not exact_matches(A.group_name, list_groups(A), 'Name'): raise Fail(2, {'error': 'group_not_found', 'name': A.group_name})
-    t = agent_script(A, A.group_name)
-    m = re.search(r'-group64\s+(\S+?)[\s"`]', t)
-    ok = bool(m) and base64.b64decode(m.group(1) + '=' * (-len(m.group(1)) % 4)).decode('utf-8', 'replace') == A.group_name
-    if not ok: raise Fail(4, {'error': 'group_argument_missing_in_script'})
-    p = _store(A, 'cynet-install', t)
-    print(json.dumps({'ok': True, 'stored': str(p), 'group': A.group_name, 'group_argument_verified': True, 'printed': False}, indent=1)); return 0
+    p, gid = ensure_install_script(A, A.group_name, A.instance)
+    print(json.dumps({'ok': True, 'stored': str(p), 'group': A.group_name, 'group_id': gid, 'group_argument_verified': True, 'printed': False}, indent=1)); return 0
 
 
 def main(argv=None):

@@ -30,7 +30,7 @@ Rules enforced here (the web app enforces the same):
     nc-3.agents only). The next section never starts until every step in the current section is complete under that rule.
     CYNET PUSH SWITCHES: ONB_CYNET_PUSH=off in the env file is the master kill switch (overrides every client). Each client also has a toggle
     'Grokbot pushes Cynet: On/Off' (instance note line; DEFAULT OFF; `cynet-push INSTANCE on|off`). Grokbot pushes (nc-3.3) only for a client whose toggle is On while
-    the master switch is on; otherwise nc-3.3 is manual: one checklist box per Atera machine, never queued, never pushed (cynet-targets refuses). nc-3.1 (group, token, script file) still runs.
+    the master switch is on; otherwise nc-3.3 is manual: one checklist box per Atera machine, never queued, never pushed (cynet-targets refuses). nc-3.1 (group + install script file) still runs.
     EXCEPTION (Allen, Dec 8 2026): the Cynet track (nc-3.1 group + token + install script, nc-3.3 push to the machines Atera shows for that
     client, nc-3.agents check) runs anytime: it waits only for the Atera customer link and for its own earlier Cynet step (nc-3.3 also needs
     at least one Atera agent), and no other step waits on it (nc-3.2 still needs nc-3.1). auto-queue queues it in parallel with the main track.
@@ -126,6 +126,8 @@ Commands:
   cynet-targets INSTANCE                   read-only: the machines Atera shows under this instance's Atera customer id that are not yet in its Cynet group
                                             (the nc-3.3 deployment targets). Refuses (ok=false) when the Atera customer name does not match the instance name.
                                             Machines pushed to in the last 12 hours are left out (recently_pushed); --mark-pushed records the returned targets after the install was dispatched.
+  cynet-finish INSTANCE [--apply]          nc-3.1 completion: confirm the Cynet group (exact Atera name), generate its install command into the box-only secrets file (never printed,
+                                            whatever the push mode), then with --apply mark nc-3.1 done 'Group #id; install script ready'. No Atera 'Cynet Token' field.
   cynet-push INSTANCE on|off               set the client toggle "Grokbot pushes Cynet" (default off; ONB_CYNET_PUSH=off overrides all)
   cynet-manual-sync [--instance ID] [--dry-run]  keep nc-3.3 per-machine checkboxes current for clients where the push is off
   cynet-retrigger [--instance ID] [--dry-run]
@@ -145,7 +147,7 @@ Commands:
                                             Never prints the Atera token or attachment download URLs.
 Output is JSON. Requires: pip install requests
 """
-import argparse, base64, datetime, gzip, hashlib, json, os, pathlib, random, re, string, sys, time
+import argparse, base64, datetime, gzip, hashlib, json, os, pathlib, random, re, string, sys, time, io, contextlib
 import requests
 
 GRAPH = 'https://graph.microsoft.com/v1.0'
@@ -570,7 +572,7 @@ def cynet_push_flag(i):
 
 def cynet_manual(i):
     '''True = Cynet install is MANUAL for this client: Grokbot never pushes; nc-3.3 is one checklist box per Atera machine for the team. That is the case unless the master
-    switch is on AND this client's toggle is On. Group creation and the token (nc-3.1) are unaffected.'''
+    switch is on AND this client's toggle is On. Group creation and the install script (nc-3.1) are unaffected.'''
     return (not cynet_push_master()) or (not cynet_push_flag(i))
 
 
@@ -1863,6 +1865,8 @@ def cynet_targets_cmd(g, iid, mark_pushed=False):
     i = instance(g, iid)
     if cynet_manual(i):
         return {'ok': False, 'instance': iid, 'name': i.get('Title'), 'targets': [], 'reason': 'manual_install: this client\'s Cynet install is MANUAL. Never push or deploy; the team installs by hand and ticks the machines on nc-3.3.'}
+    if not cynet_script_ready(iid):
+        return {'ok': False, 'instance': iid, 'name': i.get('Title'), 'targets': [], 'reason': 'install_script_missing: run botctl cynet-finish first (nc-3.1 generates the install command); never push without it'}
     out = _atera_counts(g, i)
     res = {'ok': True, 'instance': iid, 'name': i.get('Title'), 'atera_customer_id': out.get('atera_customer_id'), 'atera_name': out.get('atera_name'),
            'atera_count': out.get('atera_count'), 'cynet_count': out.get('cynet_count'), 'cynet_reason': out.get('cynet_reason'), 'targets': [], 'already_in_cynet': [], 'recently_pushed': []}
@@ -1954,6 +1958,44 @@ def cynet_manual_sync(g, iid=None, dry_run=False, fresh=False):
         with_retry(go)
         event(g, k, CYNET_PUSH_STEP, 'manual Cynet install checklist: ' + (f"{len(add)} machine(s) added" if add else '') + ('; step complete' if rec.get('completed') else ''))
     return {'ok': True, 'dry_run': dry_run, 'manual_clients': out}
+
+
+def cynet_script_ready(iid):
+    base = pathlib.Path(os.environ.get('CYNET_SECRETS_DIR') or '/workspace/onboarding/state/secrets')
+    try: return (base / f'{iid}-cynet-install').stat().st_size > 0
+    except OSError: return False
+
+
+def cynet_finish_cmd(g, iid, apply=False):
+    """nc-3.1 completion: the client's Cynet group exists (exact Atera customer name, AlphaCIS Clients site) -> generate the per-group install command into the
+    box-only secrets file (always, whatever the push mode; never printed) -> with --apply mark nc-3.1 done with 'Group #<id>; install script ready' via set-status
+    (ticket-sync logs it, needs_input is cleared). No Atera 'Cynet Token' field is read or written. The install command is what nc-3.3 uses to push later."""
+    i = instance(g, iid)
+    out = {'ok': False, 'instance': iid, 'name': i.get('Title')}
+    if not atera_linked(i): return dict(out, reason='no_atera_customer')
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    import cynet_api as C
+    buf = io.StringIO()
+    try:
+        name = C.atera_customer(atera_info(i)[0])
+        out['group_name'] = name
+        class _A: parent_guid = None; clients_guid = None
+        with contextlib.redirect_stdout(buf):
+            path, gid = C.ensure_install_script(_A(), name, iid)
+    except SystemExit as e:
+        try: err = json.loads(buf.getvalue()).get('error')
+        except Exception: err = None
+        return dict(out, reason=err or 'cynet_error', detail=f'exit {e.code}')
+    except Exception as e:
+        return dict(out, reason='cynet_error', detail=str(e)[:160])
+    out.update(ok=True, group_id=gid, install_script_ready=cynet_script_ready(iid), printed=False)
+    if not out['install_script_ready']: return dict(out, ok=False, reason='install_script_missing')
+    res = f'Group #{gid}; install script ready'
+    out['result'] = res
+    if apply:
+        A = argparse.Namespace(instance=iid, step='nc-3.1', status='done', queue='completed', result=res, result_file=None)
+        r = set_status_cmd(g, A); out['set_status'] = r.get('set'); out['ticket_sync'] = r.get('ticket_sync')
+    return out
 
 
 def cynet_push_cmd(g, iid, mode):
@@ -2380,7 +2422,7 @@ SYSTEM_LABEL = {'atera': 'Atera', 'quickbooks': 'QuickBooks', 'cynet': 'Cynet'}
 def existing_record_cmd(g, A):
     """Decide whether the customer already exists in a system, from LIVE data. Read-only unless --apply.
       link       -> the record exists (linked id, or exactly one exact normalised-name / same-domain match). With --apply the step is
-                    marked done with 'Existing <System> record #<id> linked'. (Cynet: run the token and install-script steps first, then --apply.)
+                    marked done with 'Existing <System> record #<id> linked'. (Cynet: run cynet-finish instead, which also generates the install script.)
       ambiguous  -> only similar names (or several exact ones): --apply sets needs_input listing them. Nothing is linked.
       create     -> nothing similar exists: the step may create the record as before."""
     N = _nm(); sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -2408,7 +2450,7 @@ def existing_record_cmd(g, A):
            'candidates': [{k: m.get(k) for k in ('id', 'name', 'score', 'why', 'strong')} for m in dec['candidates']]}
     if dec['decision'] == 'link':
         out['result_text'] = f"Existing {SYSTEM_LABEL[system]} record #{dec['id']} linked" + (f" ({dec['name']})" if dec.get('name') else '') + f" ({dec['why']}). Nothing was created."
-        out['next'] = 'continue to the next step: run with --apply to mark this step done' + (' (after the Cynet token and install-script steps)' if system == 'cynet' else '')
+        out['next'] = 'continue to the next step: run with --apply to mark this step done' + (' (for Cynet use: botctl cynet-finish INSTANCE --apply, which also generates the install script)' if system == 'cynet' else '')
     elif dec['decision'] == 'ambiguous':
         lst = '; '.join(f"#{m['id']} {m['name']} ({m['score']}%, {m['why']})" for m in dec['candidates'])
         out['result_text'] = f"Possible existing {SYSTEM_LABEL[system]} record(s) found, but not an exact match: {lst}. Choose one to link or say 'create new'."
@@ -2486,6 +2528,7 @@ def main():
     a = sp.add_parser('cynet-targets'); a.add_argument('instance'); a.add_argument('--mark-pushed', action='store_true', help='record the returned targets as pushed (after the install was dispatched)')
     a = sp.add_parser('cynet-manual-sync'); a.add_argument('--instance', default=None); a.add_argument('--dry-run', action='store_true')
     a = sp.add_parser('discover-atera-endpoints'); a.add_argument('--force', action='store_true', help='run now even if the hourly interval has not passed'); a.add_argument('--dry-run', action='store_true')
+    a = sp.add_parser('cynet-finish'); a.add_argument('instance'); a.add_argument('--apply', action='store_true', help='mark nc-3.1 done: Group #id; install script ready')
     a = sp.add_parser('cynet-push'); a.add_argument('instance'); a.add_argument('mode', choices=['on', 'off'])
     a = sp.add_parser('cynet-retrigger'); a.add_argument('--instance', default=None); a.add_argument('--dry-run', action='store_true')
     a = sp.add_parser('agent-rollout'); a.add_argument('instance'); a.add_argument('--step', default=None, choices=['nc-4.2', 'nc-3.agents', 'atera', 'cynet'])
@@ -2611,6 +2654,8 @@ def main():
         out = cynet_manual_sync(g, iid=(A.instance or None), dry_run=A.dry_run, fresh=True)
     elif A.cmd == 'discover-atera-endpoints':
         out = discover_atera_endpoints(g, force=bool(A.force), dry_run=A.dry_run)
+    elif A.cmd == 'cynet-finish':
+        out = cynet_finish_cmd(g, A.instance, apply=bool(A.apply))
     elif A.cmd == 'cynet-push':
         out = cynet_push_cmd(g, A.instance, A.mode)
     elif A.cmd == 'cynet-retrigger':
