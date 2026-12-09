@@ -607,10 +607,53 @@ function cynetPushFlag(I) {
 }
 const cynetMasterOff = () => { const r = (S.steps || []).find(x => x.instanceId === '_settings' && x.id === 'cynet-push'); return !!r && String(r.notes || '').trim() === 'off'; };
 const cynetManualOf = I => cynetMasterOff() || !cynetPushFlag(I);
-function cynetToggleHtml(I) {
+function cynetToggleHtml(I, noPush) {
   const master = cynetMasterOff(), ok = policyNow().ok, on = cynetPushFlag(I) && !master;
   return `<label class="check autorun"><input type="checkbox" data-cynetpush="1"${on ? ' checked' : ''}${master || !ok ? ' disabled' : ''}> Grokbot pushes Cynet: ${master ? 'Off (paused for all clients)' : on ? 'On' : 'Off'}</label>`
-    + `<div class="sm mute">${master ? 'Cynet push is paused for every client (master switch). Install by hand and tick each machine on the Cynet push step.' : !ok ? 'Only @alphacis.com users and tenant guests can change this.' : on ? 'Grokbot may install Cynet on this client\'s Atera machines.' : 'Off: the team installs Cynet by hand. The Cynet push step shows one checkbox per Atera machine.'}</div>`;
+    + `<div class="sm mute">${master ? 'Cynet push is paused for every client (master switch). Install by hand and tick each machine on the Cynet push step.' : !ok ? 'Only @alphacis.com users and tenant guests can change this.' : on ? 'Grokbot may install Cynet on this client\'s Atera machines.' : 'Off: the team installs Cynet by hand. The Cynet push step shows one checkbox per Atera machine.'}</div>`
+    + (noPush ? '' : cynetPushPanelHtml(I));
+}
+
+// ---------- On-demand Cynet push (NB-43, Dec 9 2026) ----------
+// A person confirms, in a dialog that names the client and lists the exact devices, and the guide writes a push request into nc-3.3's Detail.push_request
+// (+ a step note and an activity event) and queues nc-3.3 for Grokbot. It is a ONE-OFF: it works while the client's 'Grokbot pushes Cynet' toggle is Off and does not
+// change the toggle. The master switch (ONB_CYNET_PUSH=off) still blocks it. Grokbot (botctl cynet-targets) pushes only the requested devices that Atera still shows and that
+// are not yet in the client's Cynet group, then clears the request (cynet-push-done). Must match cynet_push_request() / cynet_targets_cmd() in bot/botctl.py.
+const cpNorm = x => String(x || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+const cpItemId = n => 'm-' + (cpNorm(n).slice(0, 60) || 'machine');
+function cynetPushState(I) {
+  const rows = I ? instSteps(I.id) : [], by = id => rows.find(r => r.id === id);
+  const s1 = by('nc-3.1'), s3 = by('nc-3.3'), sa = by('nc-3.agents');
+  const out = {s3, candidates: [], req: null, why: '', master: cynetMasterOff()};
+  if (!I || I.track !== 'new-client' || !s3) { out.why = 'This onboarding has no Cynet push step.'; return out; }
+  const d3 = detailObj(s3), pushed = (d3.pushed && typeof d3.pushed === 'object') ? d3.pushed : {}, ck = checklistState(s3);
+  const req = d3.push_request && d3.push_request.status === 'pending' ? d3.push_request : null;
+  out.req = req; out.pushed = pushed;
+  const got = sa ? machinesFrom(sa) : null; let list = got && got.machines && got.machines.length ? got.machines.filter(m => m.atera === true).map(m => ({machine: m.machine, online: m.online, cynet: m.cynet === true})) : [];
+  if (!list.length && Array.isArray(d3.checklist_items)) list = d3.checklist_items.map(it => ({machine: it.label, online: null, cynet: false}));
+  out.total = list.length;
+  out.candidates = list.filter(m => m.machine && !m.cynet && ck[cpItemId(m.machine)] !== 'done' && ck[cpItemId(m.machine)] !== 'skipped');
+  const ok = policyNow().ok, st1 = s1 ? (s1.status || 'todo') : 'todo';
+  if (!ok) out.why = 'Only signed-in @alphacis.com users and tenant guests can push Cynet.';
+  else if (out.master) out.why = 'Cynet push disabled: the master switch is off for every client.';
+  else if (!ateraLinked(I)) out.why = 'No Atera customer is linked yet, so there are no machines to push to.';
+  else if ((s3.status || 'todo') === 'skipped') out.why = 'The Cynet push step is marked N/A for this client.';
+  else if (st1 !== 'done') out.why = 'The Cynet group and install script (nc-3.1) are not done yet' + (st1 === 'needs_input' ? ' (it needs input, see its result)' : '') + '.';
+  else if (d3.cynet_script_ready !== true) out.why = 'The install script is missing or not confirmed yet. Grokbot generates it in nc-3.1 and checks every minute.';
+  else if (req || (s3.botQueue === 'running' && d3.push_request)) out.why = 'A push is already pending' + (req ? ` (requested by ${req.by || 'someone'} for ${(req.devices || []).length} device${(req.devices || []).length === 1 ? '' : 's'}).` : '.');
+  else if (!out.total) out.why = 'Atera shows no machines for this client yet.';
+  else if (!out.candidates.length) out.why = 'Every Atera machine is already in Cynet or ticked Done / N/A.';
+  return out;
+}
+function cynetPushPanelHtml(I) {
+  const P = cynetPushState(I);
+  if (!P.s3) return '';
+  const n = P.candidates.length, dis = !!P.why;
+  const pend = P.req ? `<div class="sm"><span class="pill p-blue">Push requested</span> ${esc(P.req.by || '')} asked for ${(P.req.devices || []).length} device${(P.req.devices || []).length === 1 ? '' : 's'} (${esc(fmtSeen(P.req.at) || '')}). Grokbot runs it through Atera on its next cycle and clears this when done.</div>` : '';
+  const last = detailObj(P.s3).push_last;
+  const lastH = last && last.at ? `<div class="sm mute">Last on-demand push: ${esc(fmtSeen(last.at) || '')}, ${esc(String((last.devices || []).length))} device(s) ${last.ok === false ? '(did not complete: ' + esc(last.reason || '') + ')' : '(pushed; waiting for the Cynet check-in)'}.</div>` : '';
+  return `<div class="cpush"><div><button type="button" class="pri" data-cpush="*"${dis ? ' disabled' : ''} title="${esc(dis ? P.why : 'Run the Cynet installer on this client\'s machines through Atera, after you confirm')}">Push Cynet now${!dis ? ` (${n})` : ''}</button></div>`
+    + `<div class="sm mute">${dis ? esc(P.why) : `Runs the Cynet installer through Atera on the ${n} machine${n === 1 ? '' : 's'} not yet in Cynet. You see the exact list and confirm first; nothing runs before that. A one-off: the toggle above stays as it is.`}</div>${pend}${lastH}</div>`;
 }
 const ateraLinked = i => /^\d+$/.test(String((i && i.atera) || '').trim());
 const isAgentPartial = (id, st) => st === 'partial' && !!AGENT_PARTIAL_IDS[id];
@@ -662,12 +705,23 @@ function checklistHtml(v) {
         ? `${pill}<button type="button" class="small" data-ck="${esc(v.id)}" data-item="${esc(it.id)}" data-v="todo">Reopen</button>`
         : `<button type="button" class="small pri" data-ck="${esc(v.id)}" data-item="${esc(it.id)}" data-v="done">Done</button>`
           + `<button type="button" class="small" data-ck="${esc(v.id)}" data-item="${esc(it.id)}" data-v="skipped" title="N/A or skip if this is not available or not required">N/A / Skip</button>`;
-      return `<div class="check-item ${cls}"><div><span class="ck-label">${esc(it.label)}</span>${it.na_hint ? `<span class="hint">${esc(it.na_hint)}</span>` : ''}</div><div class="ck-acts">${acts}</div></div>`;
+      let cp = '', cpPill = '';
+      if (v.id === 'nc-3.3' && it.id.startsWith('m-')) {
+        const I0 = curInst(), P = I0 ? cynetPushState(I0) : null;
+        if (P && !st) {
+          const can = P.candidates.some(c => c.machine === it.label), pt = P.pushed && P.pushed[it.label];
+          if (pt) cpPill = `<span class="pill p-blue" title="Cynet was pushed; the box ticks itself after the Cynet check-in sees this machine">Pushed ${esc(fmtSeen(pt) || '')}, waiting for check-in</span> `;
+          cp = `<button type="button" class="small" data-cpush="${esc(it.label)}"${P.why || !can ? ' disabled' : ''} title="${esc(P.why || (can ? 'Push Cynet to ' + it.label + ' through Atera (you confirm first)' : 'Already in Cynet'))}">Push</button>`;
+        }
+      }
+      return `<div class="check-item ${cls}"><div><span class="ck-label">${esc(it.label)}</span>${it.na_hint ? `<span class="hint">${esc(it.na_hint)}</span>` : ''}</div><div class="ck-acts">${cpPill}${cp}${acts}</div></div>`;
     }).join('');
     return `<div class="checklist"><h3>${esc(g.title)}</h3>${rows}</div>`;
   }).join('');
   const left = prog.open ? `${prog.open} left — mark each Done or N/A. N/A items do not block this step.` : 'All items are Done or N/A.';
-  return `<div class="ck-wrap"><b class="lbl">Checklist</b><p class="sm mute ck-summary">${esc(left)}</p>${mid}</div>`;
+  let all = '';
+  if (v.id === 'nc-3.3') { const I0 = curInst(), P = I0 ? cynetPushState(I0) : null; if (P && P.s3) all = `<button type="button" class="small" style="width:auto;margin:6px 0" data-cpush="*"${P.why ? ' disabled' : ''} title="${esc(P.why || 'Push to every machine not yet in Cynet (you confirm the list first)')}">Push to all not-yet-in-Cynet machines (${P.candidates.length})</button>`; }
+  return `<div class="ck-wrap"><b class="lbl">Checklist</b><p class="sm mute ck-summary">${esc(left)}</p>${all}${mid}</div>`;
 }
 async function setChecklist(stepId, itemId, status) {
   const s = findStep(stepId); if (!s) throw new Error('step not found');
@@ -1115,6 +1169,11 @@ function latestCheckedAt(M) {
   }
   return best;
 }
+function cpBtn(M, v, m) {   // per-device Push on the machines table (Cynet steps only)
+  if (!v || !(v.id === 'nc-3.3' || v.id === 'nc-3.agents') || !M || !M.I || M.I.track !== 'new-client' || m.atera !== true || m.cynet === true) return '';
+  const P = cynetPushState(M.I), can = P.candidates.some(c => c.machine === m.machine);
+  return `<button type="button" class="small" data-cpush="${esc(m.machine || '')}"${P.why || !can ? ' disabled' : ''} title="${esc(P.why || (can ? 'Push Cynet to ' + m.machine + ' through Atera (you confirm first)' : 'Already ticked Done / N/A'))}">Push</button>`;
+}
 function machinesHtml(M, v) {
   const got = instMachines(M, v);
   const list = (got && got.machines) || [];
@@ -1146,7 +1205,7 @@ function machinesHtml(M, v) {
   const rows = list.map(m => {
     const flag = m.missing === 'cynet' ? 'missing Cynet' : (m.missing === 'atera' ? 'missing Atera' : '');
     const on = m.online === true ? 'Online' : (m.online === false ? 'Offline' : '—');
-    return `<tr${flag ? ' class="miss"' : ''}><td class="name">${esc(m.machine || '')}</td><td>${ynPill(m.atera)}</td><td>${ynPill(m.cynet)}</td><td>${esc(on)}</td><td>${esc(fmtSeen(m.last_seen) || '—')}</td><td>${flag ? `<span class="pill warn">${esc(flag)}</span>` : ''}</td></tr>`;
+    return `<tr${flag ? ' class="miss"' : ''}><td class="name">${esc(m.machine || '')}</td><td>${ynPill(m.atera)}</td><td>${ynPill(m.cynet)}</td><td>${esc(on)}</td><td>${esc(fmtSeen(m.last_seen) || '—')}</td><td>${flag ? `<span class="pill warn">${esc(flag)}</span> ` : ''}${cpBtn(M, v, m)}</td></tr>`;
   }).join('');
   return `<div class="mach">${head}<div class="mach-scroll"><table class="mini mach-tbl"><thead><tr><th>Machine</th><th>Atera</th><th>Cynet</th><th>Online</th><th>Last seen</th><th></th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
 }
@@ -1362,6 +1421,7 @@ function mailHtml(v, m, sent) {
 function stepBody(M, v) {
   const mail = isMailStep(v), sent = mail && v.state === 'done' ? (sentInfo(v) || (v.statusBy || v.statusAt ? {by: v.statusBy || 'someone', at: v.statusAt} : null)) : null;
   const closed = v.state === 'done' || v.state === 'na', parts = [], L = (t, a, cls) => a && a.length ? `<div class="${cls || ''}"><b>${t}</b><ol>${a.map(x => `<li>${esc(x)}</li>`).join('')}</ol></div>` : '';
+  if (v.id === 'nc-3.3' && M.I.track === 'new-client') parts.push(cynetPushPanelHtml(M.I));   // the on-demand button sits at the top of the step
   const ctx = ctxHtml(M, v); if (ctx) parts.push(ctx);
   const rb = RUNBOOK[v.id];
   if (rb && M.I.track === 'new-client') parts.push(`<label for="eq-${esc(v.id)}">${rb.label}<select id="eq-${esc(v.id)}" data-equip="${esc(v.id)}" style="max-width:420px"><option value="">Choose…</option>${Object.keys(rb.opts).map(o => `<option${M.prof['eq_' + rb.k] === o ? ' selected' : ''}>${esc(o)}</option>`).join('')}</select></label>`);
@@ -1377,7 +1437,7 @@ function stepBody(M, v) {
   const ck = checklistHtml(v); if (ck) parts.push(ck);
   parts.push(`<div><b class="lbl">Notes</b>${notesHtml(v.notes || '', `data-key="${esc(v.id)}" id="n-${esc(v.id)}"`)}</div>`);
   const b = [];
-  if (v.id === 'nc-3.3' && M.I.track === 'new-client') parts.push(cynetToggleHtml(M.I) + (v.manualInstall ? '<div class="sm mute">Install Cynet by hand on each machine below and tick it Done (or N/A). New Atera machines appear as new unticked boxes.</div>' : ''));
+  if (v.id === 'nc-3.3' && M.I.track === 'new-client') parts.push(cynetToggleHtml(M.I, true) + (v.manualInstall ? '<div class="sm mute">Install Cynet by hand on each machine below and tick it Done (or N/A). New Atera machines appear as new unticked boxes.</div>' : ''));
   if (v.anytime) parts.push(`<div class="sm mute"><span class="pill p-blue">Runs anytime</span> This step does not wait for earlier steps or sections, and later steps do not wait for it. ${v.id === 'nc-3.1' ? 'It needs only the Atera customer link (the Cynet group is named exactly like the Atera customer).' : v.id === 'nc-3.3' ? (v.manualInstall ? (cynetMasterOff() ? 'Cynet push paused. ' : 'Manual install: Grokbot never pushes Cynet to this client. ') : '') + 'It goes out only to the machines Atera shows for this client, once the Cynet group exists and Atera shows at least one machine.' : 'It counts the machines that checked in to the client\'s Cynet group.'}</div>`);
   if (v.state === 'blocked') parts.push(`<div class="sm mute">${esc(waitLabel(M.I, new Map(M.steps.map(s => [s.id, s])), v.waiting, v))}</div>`);
   const canTick = v.act || v.state === 'partial';
@@ -1707,6 +1767,7 @@ function wireEvents() {
     }
     if (d.sent) { e.preventDefault(); const st = buildSteps(I).find(x => x.id === d.sent); if (st && !st.current) { toast('Finish the earlier step first'); return; } markEmailSent(d.sent); return; }
     if (d.unsent) { e.preventDefault(); undoEmailSent(d.unsent); return; }
+    if (d.cpush) { e.preventDefault(); openCynetPushDialog(I, d.cpush); return; }
     if (d.ck) { e.preventDefault(); S.open['t-' + d.ck] = true; const labels = {done: 'Marked done', skipped: 'Marked N/A', todo: 'Reopened'}; act(async () => { await setChecklist(d.ck, d.item, d.v); toast(labels[d.v] || 'Updated'); }); return; }
     if (d.stat) { const id = d.stat; const st = buildSteps(I).find(x => x.id === id); if (d.v === 'partial' && !AGENT_PARTIAL_IDS[id]) { toast('Only the Atera and Cynet agent checks can be partially complete'); return; } const allow = !st || st.act || d.v === 'todo' || d.v === 'skipped' || (st.state === 'partial' && (d.v === 'done' || d.v === 'partial')); if (!allow) { toast('Finish the earlier step first'); return; } setStatus(id, d.v); if (d.v === 'needs_input') { S.open['t-' + id] = true; setTimeout(() => { const n = document.getElementById('n-' + id); if (n) n.focus(); }, 600); toast('Write what is missing in the notes'); } return; }
     if (d.appr) { act(() => patchStep(d.appr, {approved: d.v === '1', approvedBy: d.v === '1' ? S.who : ''}, d.v === '1' ? 'approved' : 'approval withdrawn')); return; }
@@ -1901,6 +1962,45 @@ async function createCustomerRequest(d) {
 
 
 
+
+function openCynetPushDialog(I, which) {
+  const dlg = $('#cpDialog'); if (!dlg || !I) return;
+  const P = cynetPushState(I);
+  if (P.why) { toast(P.why); return; }
+  const list = which === '*' ? P.candidates : P.candidates.filter(c => c.machine === which);
+  if (!list.length) { toast('That machine is not waiting for Cynet'); return; }
+  dlg.dataset.id = I.id; dlg.dataset.scope = which === '*' ? 'all' : 'device';
+  $('#cpClient').textContent = I.name;
+  $('#cpList').innerHTML = list.map((c, k) => `<label class="check"><input type="checkbox" data-cpdev="${esc(c.machine)}" checked> <b>${esc(c.machine)}</b> <span class="mute sm">${c.online === true ? 'online' : c.online === false ? 'offline: installs when it checks in' : ''}</span></label>`).join('');
+  $('#cpErr').textContent = ''; $('#cpGo').disabled = false;
+  const upd = () => { const n = dlg.querySelectorAll('[data-cpdev]:checked').length; $('#cpGo').disabled = !n; $('#cpGo').textContent = n ? `Run Cynet installer on ${n} device${n === 1 ? '' : 's'}` : 'Select a device'; };
+  $('#cpList').onchange = upd; upd(); dlg.showModal();
+}
+function wireCynetPushDialog() {
+  const dlg = $('#cpDialog'); if (!dlg) return;
+  $('#cpCancel').onclick = () => dlg.close();
+  $('#cpForm').onsubmit = async ev => {
+    ev.preventDefault();
+    const I = S.instances.find(i => i.id === dlg.dataset.id); if (!I) { dlg.close(); return; }
+    const devs = [...dlg.querySelectorAll('[data-cpdev]:checked')].map(x => x.dataset.cpdev);
+    if (!devs.length) { $('#cpErr').textContent = 'Select at least one device.'; return; }
+    $('#cpGo').disabled = true;
+    await act(async () => {
+      const P = cynetPushState(I); if (P.why) throw new Error(P.why);
+      const names = devs.filter(n => P.candidates.some(c => c.machine === n)); if (!names.length) throw new Error('None of those machines is waiting for Cynet any more.');
+      const scope = names.length === P.candidates.length ? 'all' : 'devices';
+      const d = detailObj(P.s3); d.push_request = {id: 'cp-' + Date.now().toString(36), status: 'pending', scope, devices: names, by: S.who, email: S.email, at: nowIso()};
+      const v = stepView(I, P.s3);
+      S.open['t-nc-3.3'] = true;
+      await patchStep('nc-3.3', Object.assign({detail: d, botQueue: 'queued', notes: appendNote(P.s3.notes, `On-demand Cynet push requested by ${S.who}: ${names.join(', ')}${scope === 'all' ? ' (all not yet in Cynet)' : ''}. One-off; the toggle was not changed.`)},
+        P.s3.status === 'needs_input' ? {status: 'todo'} : {}, v.gated && S.email && !P.s3.approved ? {approvedBy: S.email} : {}),
+        `on-demand Cynet push requested by ${S.who} (${scope === 'all' ? 'all not yet in Cynet' : 'per device'}): ${names.join(', ')}`);
+      dlg.close(); toast(`Cynet push requested for ${names.length} device${names.length === 1 ? '' : 's'}. Grokbot runs it through Atera next.`);
+    });
+    if (dlg.open) $('#cpGo').disabled = false;
+  };
+}
+
 // ---------- Remove from tool (tool only: never Atera, QuickBooks or Cynet) ----------
 function openRemoveDialog(I) {
   const dlg = $('#rmDialog'); if (!dlg || !I) return;
@@ -1970,6 +2070,15 @@ async function seedMock() {
     S.open['t-nc-4.2'] = true;
     history.replaceState(null, '', location.pathname + location.search + '#' + id);
   }
+  if (shot === 'cynet-push') {
+    ['nc-1.1', 'nc-1.2', 'nc-4.access', 'nc-2.1', 'nc-1.3', 'nc-1.4'].forEach(s => set(s, {status: 'done'}));
+    set('nc-3.1', {status: 'done', botQueue: 'completed', botResult: 'Group #71; install script ready', updatedBy: 'Grokbot'});
+    set('nc-3.agents', {status: 'partial', botQueue: 'completed', botResult: 'Cynet 3/11', detail: sampleMachines, updatedBy: 'Grokbot'});
+    set('nc-3.3', {status: 'todo', detail: {cynet_script_ready: true, checklist_items: sampleMachines.machines.filter(m => m.atera).map(m => ({id: cpItemId(m.machine), label: m.machine, group: 'Atera machines (install Cynet by hand, then tick)', na_hint: 'N/A if this machine is retired or does not need Cynet'})),
+      checklist: {[cpItemId('BW-FRONTDESK')]: 'done', [cpItemId('BW-DRMAYA')]: 'done'}, pushed: {'BW-LAB-PC': '2026-12-09T14:02:00Z'}}, updatedBy: 'Grokbot'});
+    S.open['st-cynet'] = true; S.open['t-nc-3.3'] = true;
+    history.replaceState(null, '', location.pathname + location.search + '#' + id);
+  }
   if (shot === 'cynet-na') {
     I.notes = appendNote(I.notes, profileText({contact: 'Dr. Maya Chen', email: 'maya@brightwatervet.example', type: 'Security + Unlimited',
       users: '12', machines: '11', fee: '1850', onb: '1200', start: '2026-12-14', term: '24 months',
@@ -2035,7 +2144,7 @@ async function boot() {
   try { S.catalog = await (await fetch('catalog.json?v=20261208a', {cache: 'no-store'})).json(); }
   catch (e) { screen('<h2>Could not load catalog.json</h2><p>' + esc(e.message) + '</p>'); return; }
   try { const r = await fetch('catalog-legacy.json?v=20261208a', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
-  wireAdmin(); wireEvents(); wireRemoveDialog();
+  wireAdmin(); wireEvents(); wireRemoveDialog(); wireCynetPushDialog();
   if (MOCK) {
     $('#mode').textContent = 'TEST MODE · in memory · nothing is saved'; $('#mode').classList.remove('hide');
     S.store = new MockStore(); S.who = 'Test User'; S.email = new URLSearchParams(location.search).get('as') || 'test.user@alphacis.com'; $('#user').textContent = S.who;

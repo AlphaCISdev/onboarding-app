@@ -128,6 +128,8 @@ Commands:
                                             Machines pushed to in the last 12 hours are left out (recently_pushed); --mark-pushed records the returned targets after the install was dispatched.
   cynet-finish INSTANCE [--apply]          nc-3.1 completion: confirm the Cynet group (exact Atera name), generate its install command into the box-only secrets file (never printed,
                                             whatever the push mode), then with --apply mark nc-3.1 done 'Group #id; install script ready'. No Atera 'Cynet Token' field.
+  cynet-push-done INSTANCE [--machine M ...] [--fail REASON]   after an ON-DEMAND push (Detail.push_request written by the guide's Push Cynet now button): record the dispatched machines as pushed,
+                                            clear the request, queue 'completed' (or 'failed' with --fail). Checklist boxes tick later, after the Cynet check-in.
   cynet-push INSTANCE on|off               set the client toggle "Grokbot pushes Cynet" (default off; ONB_CYNET_PUSH=off overrides all)
   cynet-manual-sync [--instance ID] [--dry-run]  keep nc-3.3 per-machine checkboxes current for clients where the push is off
   cynet-retrigger [--instance ID] [--dry-run]
@@ -576,8 +578,20 @@ def cynet_manual(i):
     return (not cynet_push_master()) or (not cynet_push_flag(i))
 
 
+def cynet_push_request(s):
+    """The pending ON-DEMAND push request the guide wrote into nc-3.3's Detail.push_request ({id,status:'pending',scope:'all'|'devices',devices:[...],by,email,at}), else None.
+    A person confirmed it in the guide (dialog naming the client and the exact devices). It is a one-off and never changes the client's toggle."""
+    r = parse_detail_obj(s).get('push_request') if isinstance(s, dict) else None
+    return r if isinstance(r, dict) and r.get('status') == 'pending' and isinstance(r.get('devices'), list) and r.get('devices') else None
+
+
+def cynet_on_demand(i, s):
+    """True when nc-3.3 may run for THIS request even though the client's toggle is Off: a pending request exists and the master switch is on."""
+    return bool(cynet_push_master() and cynet_push_request(s))
+
+
 def step_is_manual(i, s, d):
-    return bool(is_manual(s, d) or ((s or {}).get('StepId') == CYNET_PUSH_STEP and cynet_manual(i)))
+    return bool(is_manual(s, d) or ((s or {}).get('StepId') == CYNET_PUSH_STEP and cynet_manual(i) and not cynet_on_demand(i, s)))
 
 
 def atera_linked(i):
@@ -1329,6 +1343,8 @@ def auto_queue_steps(g, dry_run=False):
                 skipped.append({'instance': iid, 'step': sid, 'outcome': 'skipped: waiting for the Cynet group (nc-3.1)'})
             else:
                 _maybe_queue_bot_step(g, cat, leg, i, rows[sid], sid, who, dry_run, queued, held)
+        try: cynet_publish_script_flag(g, iid=iid, dry_run=dry_run)
+        except (Exception, SystemExit) as e: skipped.append({'instance': iid, 'step': CYNET_PUSH_STEP, 'outcome': 'script-flag error: ' + str(e)[:100]})
         # Cynet track: runs anytime, in parallel with the main track (its own single next step).
         if cynet_manual(i):
             try:
@@ -1863,8 +1879,13 @@ def cynet_targets_cmd(g, iid, mark_pushed=False):
     It is stateless about the machine list, so it can be re-run any time new Atera agents appear (hourly discovery, Refresh): only the new ones come back.
     --mark-pushed records the returned targets in nc-3.3's Detail ('pushed') after the runner has dispatched the install. No IPs, ids or secrets."""
     i = instance(g, iid)
-    if cynet_manual(i):
-        return {'ok': False, 'instance': iid, 'name': i.get('Title'), 'targets': [], 'reason': 'manual_install: this client\'s Cynet install is MANUAL. Never push or deploy; the team installs by hand and ticks the machines on nc-3.3.'}
+    s3 = step(g, iid, CYNET_PUSH_STEP); req = cynet_push_request(s3)
+    if not cynet_push_master():
+        return {'ok': False, 'instance': iid, 'name': i.get('Title'), 'targets': [], 'reason': 'cynet_push_disabled: the master switch ONB_CYNET_PUSH is off; nothing may be pushed to any client, not even on demand.'}
+    if cynet_manual(i) and not req:
+        return {'ok': False, 'instance': iid, 'name': i.get('Title'), 'targets': [], 'reason': 'manual_install: this client\'s Cynet install is MANUAL and nobody requested a push. Never push or deploy; the team installs by hand and ticks the machines on nc-3.3.'}
+    if req and not policy(req.get('email'), g).get('ok'):
+        return {'ok': False, 'instance': iid, 'name': i.get('Title'), 'targets': [], 'reason': 'requester_not_allowed: only @alphacis.com users and tenant guests may request a push (' + policy(req.get('email'), g).get('why', '') + ')'}
     if not cynet_script_ready(iid):
         return {'ok': False, 'instance': iid, 'name': i.get('Title'), 'targets': [], 'reason': 'install_script_missing: run botctl cynet-finish first (nc-3.1 generates the install command); never push without it'}
     out = _atera_counts(g, i)
@@ -1878,14 +1899,20 @@ def cynet_targets_cmd(g, iid, mark_pushed=False):
         return dict(res, ok=False, reason='name_mismatch: the Atera customer under this id is not named like this onboarding; do not deploy, set needs_input')
     known = out.get('cynet_reason') == 'ok'
     pushed = _pushed_map(g, iid)
+    wanted = {_norm_name(x) for x in (req or {}).get('devices', [])}
+    if req:   # ON-DEMAND: only the requested devices, intersected with what Atera shows now, minus the ones already in the Cynet group (no 12 h pause: a person asked)
+        res['on_demand'] = {k: req.get(k) for k in ('id', 'scope', 'by', 'at', 'devices')}
+        res['requested_not_in_atera'] = [d for d in req.get('devices', []) if _norm_name(d) not in {_norm_name(m.get('machine')) for m in (out.get('machines') or []) if m.get('atera')}]
     for m in out.get('machines') or []:
         if not m.get('atera'):
+            continue
+        if req and _norm_name(m.get('machine')) not in wanted:
             continue
         row = {'machine': m.get('machine'), 'online': m.get('online')}
         t = parse_iso_dt(pushed.get(m.get('machine') or ''))
         if known and m.get('cynet'):
             res['already_in_cynet'].append(row)
-        elif t and now_dt() - t < PUSH_RETRY_AFTER:
+        elif t and not req and now_dt() - t < PUSH_RETRY_AFTER:
             res['recently_pushed'].append(row)
         else:
             res['targets'].append(row)
@@ -1898,6 +1925,8 @@ def cynet_targets_cmd(g, iid, mark_pushed=False):
         obj['pushed'] = pm
         g.update('steps', cur, {'Detail': json.dumps(obj, ensure_ascii=False), 'UpdatedByName': WHO, 'UpdatedAtIso': now()})
         res['marked_pushed'] = len(res['targets'])
+        if req:   # --mark-pushed also closes an on-demand request (same bookkeeping as cynet-push-done)
+            res['on_demand_closed'] = cynet_push_done_cmd(g, iid, machines=[r['machine'] for r in res['targets']]).get('ok')
     return res
 
 
@@ -1931,12 +1960,23 @@ def cynet_manual_sync(g, iid=None, dry_run=False, fresh=False):
                 add.append({'id': mach_item_id(nm), 'label': nm, 'group': 'Atera machines (install Cynet by hand, then tick)', 'na_hint': 'N/A if this machine is retired or does not need Cynet'})
         items = cur_items + add
         state = obj.get('checklist') if isinstance(obj.get('checklist'), dict) else {}
+        # a machine Grokbot pushed to on demand is ticked only once the Cynet agent check (nc-3.agents machines list) sees it in the client's Cynet group
+        pushed = obj.get('pushed') if isinstance(obj.get('pushed'), dict) else {}
+        seen_cy = {_norm_name(m.get('machine')) for m in (parse_detail_obj(rows.get('nc-3.agents') or {}).get('machines') or []) if isinstance(m, dict) and m.get('cynet') is True}
+        autotick = [x['id'] for x in items if state.get(x['id']) not in ('done', 'skipped') and x.get('label') in pushed and _norm_name(x.get('label')) in seen_cy]
+        for xid in autotick: state = dict(state, **{xid: 'done'})
         open_n = [x for x in items if state.get(x['id']) not in ('done', 'skipped')]
         st = (s3.get('Status') or 'todo').strip(); bq = (s3.get('BotQueue') or '').strip()
         patch = {}
         if add:
             obj['checklist_items'] = items; patch['Detail'] = json.dumps(obj, ensure_ascii=False)
-        if bq in ('queued', 'paused'): patch['BotQueue'] = ''
+        if autotick:
+            obj['checklist'] = state; patch['Detail'] = json.dumps(obj, ensure_ascii=False)
+        rq = cynet_push_request(s3)
+        if rq and not cynet_push_master():   # master switch turned off while a request waited: cancel it (nothing may be pushed)
+            obj.pop('push_request', None); obj['push_last'] = {'id': rq.get('id'), 'by': rq.get('by'), 'requested_at': rq.get('at'), 'at': now(), 'devices': rq.get('devices'), 'ok': False, 'reason': 'Cynet push disabled (master switch off)'}
+            patch['Detail'] = json.dumps(obj, ensure_ascii=False); patch['BotQueue'] = ''; rec['request_cancelled'] = True
+        elif bq in ('queued', 'paused') and not rq: patch['BotQueue'] = ''   # an on-demand request keeps its queue
         c1 = rows.get('nc-3.1')
         if items and not open_n and st in ('todo', 'in_progress', 'needs_input') and (not c1 or status_complete('nc-3.1', row=c1)):
             patch.update(Status='done', StatusBy=WHO, StatusAtIso=now(), BotResult=f'Manual Cynet install: all {len(items)} machine(s) ticked or N/A.')
@@ -1946,18 +1986,83 @@ def cynet_manual_sync(g, iid=None, dry_run=False, fresh=False):
             patch['Notes'] = ((s3.get('Notes') or '') + '\n' + f"[{now()} {WHO}] Reopened: {len(add)} new Atera machine(s) to install by hand.").strip()
             rec['reopened'] = True
         if not patch: continue
-        rec.update(outcome='would_update' if dry_run else 'updated', new_machines=[x['label'] for x in add], total=len(items), open=len(open_n))
+        rec.update(outcome='would_update' if dry_run else 'updated', new_machines=[x['label'] for x in add], auto_ticked=len(autotick), total=len(items), open=len(open_n))
         out.append(rec)
         if dry_run: continue
         patch.update(UpdatedByName=WHO, UpdatedAtIso=now())
         def go(k=k, patch=patch):
             cur = step(g, k, CYNET_PUSH_STEP)
-            if 'Detail' in patch:   # merge, never clobber ticks written meanwhile
-                o2 = parse_detail_obj(cur); o2['checklist_items'] = json.loads(patch['Detail'])['checklist_items']; patch = dict(patch, Detail=json.dumps(o2, ensure_ascii=False))
+            if 'Detail' in patch:   # merge, never clobber ticks / a request written meanwhile
+                o2 = parse_detail_obj(cur); pd = json.loads(patch['Detail'])
+                if 'checklist_items' in pd: o2['checklist_items'] = pd['checklist_items']
+                if autotick: o2['checklist'] = dict(o2.get('checklist') or {}, **{x: 'done' for x in autotick})
+                if rec.get('request_cancelled'): o2.pop('push_request', None); o2['push_last'] = pd.get('push_last')
+                patch = dict(patch, Detail=json.dumps(o2, ensure_ascii=False))
             g.update('steps', cur, patch)
         with_retry(go)
-        event(g, k, CYNET_PUSH_STEP, 'manual Cynet install checklist: ' + (f"{len(add)} machine(s) added" if add else '') + ('; step complete' if rec.get('completed') else ''))
+        event(g, k, CYNET_PUSH_STEP, 'manual Cynet install checklist: ' + (f"{len(add)} machine(s) added" if add else '') + (f"{len(autotick)} pushed machine(s) ticked after Cynet check-in" if autotick else '') + ('; push request cancelled (master switch off)' if rec.get('request_cancelled') else '') + ('; step complete' if rec.get('completed') else ''))
     return {'ok': True, 'dry_run': dry_run, 'manual_clients': out}
+
+
+def cynet_push_done_cmd(g, iid, machines=None, fail=None):
+    """After the runner dispatched an ON-DEMAND push (or failed to): record it and clear the request so a new one can be made.
+    Success: every machine in `machines` (default: the request's current targets) is recorded as pushed (Detail.pushed), the request moves to Detail.push_last, nc-3.3's queue is
+    set to 'completed' and the step's Status is left alone. Their checklist boxes are NOT ticked here: cynet-manual-sync ticks a pushed machine only after the Cynet agent check
+    (nc-3.agents machines list) later sees it in the client's Cynet group; until then the guide shows 'Pushed, waiting for check-in'.
+    Failure (--fail "reason", e.g. Atera browser signed out): the request is cleared as failed (reason shown in the guide), queue 'failed', so the person can request again."""
+    i = instance(g, iid); cur = step(g, iid, CYNET_PUSH_STEP); req = cynet_push_request(cur)
+    if not req: return {'ok': False, 'instance': iid, 'reason': 'no pending on-demand push request'}
+    blocked = None
+    if fail is None:
+        t = cynet_targets_cmd(g, iid)
+        if not t.get('ok'): return {'ok': False, 'instance': iid, 'reason': t.get('reason'), 'hint': 'the request was NOT cleared; use --fail "reason" to clear it'}
+        atera_names = {_norm_name(m['machine']): m['machine'] for m in t.get('targets', []) + t.get('already_in_cynet', [])}
+        # default: the requested devices Atera still shows (a device Cynet already lists is included: the install was dispatched before the check ran)
+        want = machines if machines else [m['machine'] for m in t.get('targets', [])]
+        reqn = {_norm_name(x) for x in req.get('devices', [])}
+        done_list, ignored = [], []
+        for m in want:   # only machines that were requested AND that Atera shows under this customer (even if Cynet already lists them: the install was dispatched)
+            if _norm_name(m) in reqn and _norm_name(m) in atera_names: done_list.append(atera_names[_norm_name(m)])
+            else: ignored.append(m)
+    else:
+        done_list, ignored = [], []
+    def go():
+        c = step(g, iid, CYNET_PUSH_STEP); obj = parse_detail_obj(c); r = cynet_push_request(c)
+        if not r: return None
+        pm = dict(obj.get('pushed') or {})
+        for m in done_list: pm[m] = now()
+        obj['pushed'] = pm; obj.pop('push_request', None)
+        obj['push_last'] = {'id': r.get('id'), 'by': r.get('by'), 'requested_at': r.get('at'), 'at': now(), 'devices': done_list if fail is None else r.get('devices'), 'ok': fail is None, 'reason': (fail or '')[:200]}
+        res = (f"On-demand Cynet push for {i.get('Title')} by {r.get('by')}: dispatched to {len(done_list)} machine(s) through Atera; waiting for Cynet check-in." if fail is None
+               else f"On-demand Cynet push did NOT run: {fail[:200]}")
+        note = ((c.get('Notes') or '') + '\n' + f"[{now()} {WHO}] {res}").strip()
+        g.update('steps', c, {'Detail': json.dumps(obj, ensure_ascii=False), 'BotQueue': 'completed' if fail is None else 'failed', 'BotResult': res, 'Notes': note, 'UpdatedByName': WHO, 'UpdatedAtIso': now()})
+        return res
+    res = with_retry(go)
+    event(g, iid, CYNET_PUSH_STEP, 'on-demand Cynet push ' + ('dispatched: ' + ', '.join(done_list)[:160] if fail is None else 'failed: ' + fail[:160]))
+    return {'ok': fail is None, 'instance': iid, 'request': req.get('id'), 'pushed': done_list, 'ignored_not_requested_or_not_in_atera': ignored, 'result': res}
+
+
+def cynet_publish_script_flag(g, iid=None, dry_run=False):
+    """Tell the guide (nc-3.3 Detail.cynet_script_ready) whether this client's install script file exists on the box, so the Push Cynet now button can be enabled or explain
+    why not. Written only when the value changes; never contains the script. Called by auto-queue every cycle and by cynet-finish."""
+    out = []
+    insts = {x['OnbInstanceId']: x for x in g.items('instances')}
+    allrows = {}
+    for r in g.items('steps'): allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
+    for k, i in insts.items():
+        if (iid and k != iid) or i.get('Archived'): continue
+        s3 = allrows.get(k, {}).get(CYNET_PUSH_STEP)
+        if not s3 or not cynet_anytime(i.get('Track'), allrows.get(k, {})): continue
+        obj = parse_detail_obj(s3); ready = cynet_script_ready(k)
+        if bool(obj.get('cynet_script_ready')) == ready and 'cynet_script_ready' in obj: continue
+        out.append({'instance': k, 'cynet_script_ready': ready})
+        if dry_run: continue
+        def go(k=k, ready=ready):
+            c = step(g, k, CYNET_PUSH_STEP); o = parse_detail_obj(c); o['cynet_script_ready'] = ready
+            g.update('steps', c, {'Detail': json.dumps(o, ensure_ascii=False)})   # no UpdatedBy/At: this is bookkeeping, not an edit
+        with_retry(go)
+    return out
 
 
 def cynet_script_ready(iid):
@@ -1992,6 +2097,8 @@ def cynet_finish_cmd(g, iid, apply=False):
     if not out['install_script_ready']: return dict(out, ok=False, reason='install_script_missing')
     res = f'Group #{gid}; install script ready'
     out['result'] = res
+    try: cynet_publish_script_flag(g, iid=iid)
+    except (Exception, SystemExit): pass
     if apply:
         A = argparse.Namespace(instance=iid, step='nc-3.1', status='done', queue='completed', result=res, result_file=None)
         r = set_status_cmd(g, A); out['set_status'] = r.get('set'); out['ticket_sync'] = r.get('ticket_sync')
@@ -2529,6 +2636,7 @@ def main():
     a = sp.add_parser('cynet-manual-sync'); a.add_argument('--instance', default=None); a.add_argument('--dry-run', action='store_true')
     a = sp.add_parser('discover-atera-endpoints'); a.add_argument('--force', action='store_true', help='run now even if the hourly interval has not passed'); a.add_argument('--dry-run', action='store_true')
     a = sp.add_parser('cynet-finish'); a.add_argument('instance'); a.add_argument('--apply', action='store_true', help='mark nc-3.1 done: Group #id; install script ready')
+    a = sp.add_parser('cynet-push-done'); a.add_argument('instance'); a.add_argument('--machine', action='append', help='machine(s) actually dispatched (default: the request\'s current targets)'); a.add_argument('--fail', help='the push could not run (reason, e.g. Atera browser signed out)')
     a = sp.add_parser('cynet-push'); a.add_argument('instance'); a.add_argument('mode', choices=['on', 'off'])
     a = sp.add_parser('cynet-retrigger'); a.add_argument('--instance', default=None); a.add_argument('--dry-run', action='store_true')
     a = sp.add_parser('agent-rollout'); a.add_argument('instance'); a.add_argument('--step', default=None, choices=['nc-4.2', 'nc-3.agents', 'atera', 'cynet'])
@@ -2572,6 +2680,9 @@ def main():
             if ck:
                 row['checklist'] = ck['items']
                 row['checklist_open'] = ck['open']
+            if s.get('StepId') == CYNET_PUSH_STEP and cynet_push_request(s):
+                row['on_demand_push'] = {k: cynet_push_request(s).get(k) for k in ('id', 'scope', 'devices', 'by', 'at')}
+                row['on_demand_push']['how'] = 'ON-DEMAND (a person confirmed it in the guide; works with the toggle Off). Run: botctl cynet-targets <instance> (only the requested devices Atera still shows and Cynet does not), push ONLY those through Atera, then botctl cynet-push-done <instance> (or --fail "reason").'
             out.append(row)
         out.sort(key=lambda x: (x['instance'], x.get('UpdatedAtIso') or ''))
     elif A.cmd == 'list-instances':
@@ -2654,6 +2765,8 @@ def main():
         out = cynet_manual_sync(g, iid=(A.instance or None), dry_run=A.dry_run, fresh=True)
     elif A.cmd == 'discover-atera-endpoints':
         out = discover_atera_endpoints(g, force=bool(A.force), dry_run=A.dry_run)
+    elif A.cmd == 'cynet-push-done':
+        out = cynet_push_done_cmd(g, A.instance, machines=A.machine, fail=A.fail)
     elif A.cmd == 'cynet-finish':
         out = cynet_finish_cmd(g, A.instance, apply=bool(A.apply))
     elif A.cmd == 'cynet-push':
