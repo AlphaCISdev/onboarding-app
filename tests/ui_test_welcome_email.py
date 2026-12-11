@@ -17,7 +17,10 @@ def ok(n, c, x=''): print(('PASS ' if c else 'FAIL ') + n, '' if c else x); (not
 try:
   with sync_playwright() as p:
     br = p.chromium.launch(executable_path='/usr/bin/google-chrome', headless=True, args=['--no-sandbox'])
-    pg = br.new_page(viewport={'width': 1280, 'height': 1000})
+    ctx = br.new_context(viewport={'width': 1280, 'height': 1000})
+    if '127.0.0.1' not in BASE:   # the live site ships with test mode off: serve the LIVE app files, with only config.js flipped to allow ?mock=1 (in-memory sample data, no sign-in, no SharePoint)
+        ctx.route('**/config.js*', lambda r: r.fulfill(response=r.fetch(), body=r.fetch().text().replace('allowMock: false', 'allowMock: true')))
+    pg = ctx.new_page()
     pg.on('pageerror', lambda e: errs.append(str(e)))
     pg.goto(BASE + '?mock=1&shot=atera-data', wait_until='networkidle'); pg.wait_for_selector('#setup', state='attached'); pg.wait_for_timeout(800)
     pg.evaluate("window.__mails = []; window.openMailto = u => window.__mails.push(u); window.__ev0 = S.store.db.events.length; document.querySelector('#setup').open = true")
@@ -43,7 +46,7 @@ try:
     ev = pg.evaluate("S.store.db.events.slice(window.__ev0).map(e => e.what)")
     ok('exactly one event logged: who clicked and which address, mailto only', len(ev) == 1 and 'welcome email' in ev[0] and 'dana@brightwater.example' in ev[0] and 'nothing was sent' in ev[0], ev)
     ok('dialog closed after confirm', not d.evaluate('d => d.open'))
-    pg2 = br.new_page(); pg2.goto(BASE + '?mock=1&shot=atera-data', wait_until='networkidle'); pg2.wait_for_selector('#setup', state='attached'); pg2.wait_for_timeout(1500)
+    pg2 = ctx.new_page(); pg2.goto(BASE + '?mock=1&shot=atera-data', wait_until='networkidle'); pg2.wait_for_selector('#setup', state='attached'); pg2.wait_for_timeout(1500)
     pg2.evaluate("window.__mails = []; window.openMailto = u => window.__mails.push(u); 0"); pg2.wait_for_timeout(5000)
     ok('5 s later, still nothing sent without a click', pg2.evaluate('window.__mails.length') == 0, pg2.evaluate('JSON.stringify(window.__mails)'))
     ok('no page errors', not errs, errs[:3])
