@@ -2191,7 +2191,7 @@ def atera_contacts_by_customer(fresh=False, fetch=True):
         d['total'] += 1; prim = bool(x.get('IsContactPerson')); d['primary'] += 1 if prim else 0
         email = (x.get('Email') or '').strip()
         if re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', email):
-            nm = ' '.join(t for t in ((x.get('Firstname') or '').strip(), (x.get('Lastname') or '').strip()) if t) or email
+            nm = ' '.join(t for t in ((x.get('Firstname') or '').strip(), (x.get('Lastname') or '').strip()) if re.search(r'\w', t)) or email
             cand = {'name': nm, 'email': email, 'primary': prim}
             if prim and d['_p'] is None: d['_p'] = cand
             if d['_f'] is None: d['_f'] = cand
