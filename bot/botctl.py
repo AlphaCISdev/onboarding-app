@@ -17,7 +17,7 @@ The requester is, in order: the e-mail the app stored in the step's ApprovedBy w
 the 'Requested by:' line of a New customer request. An unknown or other requester keeps the old gate (the Approved tick). Steps marked `hold` in the
 catalog (purchases, report recipients, contact creation) always keep the tick. Duplicate checks, no deletes, no address/ZIP/phone,
 manual (client e-mail) steps and the Cynet name rule are NOT part of the policy and are never relaxed. When the policy lets a gated step run, the
-decision (requester + reason) is written to the step notes and the activity log.
+decision (requester + reason) is written to the activity log only (never to the step notes, and it never changes the step status).
 
 Rules enforced here (the web app enforces the same):
   * Manual steps (every client email: nc-1.1, nc-1.2, nc-4.access, nc-4.1, and the old nc-4.9/nc-4.10) are never queued and never
@@ -2770,6 +2770,18 @@ def sync_catalog_steps(g, iid=None, dry_run=False):
 
 
 
+AUTO_POLICY_NOTE = 'auto-policy: no approval needed'
+
+
+def policy_logged(g, iid, sid, s):
+    """True when the auto-policy line was already recorded for this step (older rows carry it in the notes, newer ones in the activity log)."""
+    if AUTO_POLICY_NOTE in (s.get('Notes') or ''): return True
+    try:
+        return any((e.get('StepId') or '') == sid and AUTO_POLICY_NOTE in (e.get('Title') or '') for e in g.items('events', f'fields/OnbInstanceId eq {q(iid)}'))
+    except Exception:
+        return False
+
+
 def set_status_cmd(g, A):
     """set-status (also used by existing-record --apply). A needs instance, step, status, queue, result, result_file."""
     if not (A.status or A.queue or A.result is not None or A.result_file): raise SystemExit('nothing to set')
@@ -2798,9 +2810,11 @@ def set_status_cmd(g, A):
             why = 'it is a held step (purchase / report recipients / contact creation)' if gi['hold'] else \
                   (f"the requester ({gi['requester'] or 'unknown'}) is not covered by the auto-approval policy (@alphacis.com or guest)")
             raise SystemExit(f"refused: {A.step} still needs the approval tick in the app because {why}. Set needs_input with what must be approved.")
-        if gi['gated'] and not gi['gate'] and not s.get('Approved') and (A.queue in ('running', 'completed') or A.status == 'done') and 'auto-policy: no approval needed' not in (s.get('Notes') or ''):
+        if gi['gated'] and not gi['gate'] and not s.get('Approved') and (A.queue in ('running', 'completed') or A.status == 'done') and not policy_logged(g, A.instance, A.step, s):
             msg = f"auto-policy: no approval needed for {A.step}; requester {gi['auto_policy']}. Duplicate checks and the other safety rules still apply."
-            f['Notes'] = ((s.get('Notes') or '') + '\n' + f'[{now()} {WHO}] {msg}').strip(); f['_policy_event'] = msg
+            # The auto-policy line is an activity-log entry only. It is NOT written to the step notes: the guide shows the LAST note as the
+            # 'Needs input: ...' reason, so an approval note there hid the real reason (e.g. nc-3.1 waiting on a Cynet-safe name). It never sets a status.
+            f['_policy_event'] = msg
         if A.status: f.update(Status=A.status, StatusBy=WHO, StatusAtIso=now())
         if A.queue: f['BotQueue'] = '' if A.queue == 'none' else A.queue
         if res is not None: f['BotResult'] = res[:60000]

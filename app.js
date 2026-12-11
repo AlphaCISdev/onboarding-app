@@ -1520,13 +1520,22 @@ function stepBody(M, v) {
   parts.push(`<div class="acts">${b.join('')}<span class="sm mute" style="margin-left:auto">${v.updatedBy ? `Last change: ${esc(v.updatedBy)} · ${fmt(v.updatedAt)}` : ''}</span></div>`);
   return parts.join('');
 }
+// Why a step needs input: the bot result (the reason the bot wrote when it set needs_input), else the last note that is not an
+// informational line (auto-policy approval note, auto-queue note). Approval notes are never a reason for needs_input.
+const INFO_NOTE = [/^auto-policy:/i, /^Auto-queued for Grokbot/i];
+function needsReason(v) {
+  const r = String(v.botResult || '').trim().split('\n')[0];
+  if (r) return r;
+  const ns = parseNotes(v.notes).filter(n => !INFO_NOTE.some(re => re.test(String(n.text || '').trim())));
+  return ns.length ? String(ns[ns.length - 1].text || '').split('\n')[0] : '';
+}
 function stepRow(M, v) {
   const key = 't-' + v.id, cls = STEP_CLS[v.state] || '', mail = isMailStep(v);
   const auto = v.state === 'na' && String(v.notes || '').includes(AUTO_SKIP);
   const sent = mail && v.state === 'done' ? (sentInfo(v) || (v.statusBy || v.statusAt ? {by: v.statusBy || 'someone', at: v.statusAt} : null)) : null;
   let sub = v.state === 'na' ? (auto ? "Not in this client's agreement" : 'Marked N/A') : v.state === 'blocked' ? waitLabel(M.I, new Map(M.steps.map(s => [s.id, s])), v.waiting, v)
     : v.state === 'paused' ? 'Paused — Grokbot will not start this until you resume it' : v.state === 'queued' ? 'Queued for Grokbot' : v.state === 'working' ? 'Grokbot is working on it' : v.state === 'failed' ? 'Grokbot could not finish: open for the result'
-    : v.state === 'needs' ? 'Needs input' + (parseNotes(v.notes).slice(-1)[0] ? ': ' + parseNotes(v.notes).slice(-1)[0].text.split('\n')[0] : '')
+    : v.state === 'needs' ? 'Needs input' + (needsReason(v) ? ': ' + needsReason(v) : '')
     : v.state === 'partial' ? (String(v.botResult || '').trim().split('\n')[0] || '')
     : v.state === 'done' && sent ? sentLabel(sent)
     : v.state === 'done' ? (String(v.botResult || '').split('\n')[0] || (v.statusBy ? `Done by ${v.statusBy} ${fmt(v.statusAt)}` : 'Done'))
