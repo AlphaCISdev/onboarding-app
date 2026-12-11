@@ -1366,6 +1366,52 @@ function ateraHtml(M) {
   if (!M.steps.length) h += `<div class="card pad panel"><b>Onboarding not started.</b> Starting adds the ${I.track === 'new-client' ? '24' : ''} steps to this client. Grokbot picks up its next step automatically when earlier steps are complete. <button class="pri small" data-start="1">Start onboarding</button></div>`;
   return h;
 }
+// ---------- Manual "Send welcome email" (Allen, Dec 11 2026) ----------
+// Adding a contact in Atera must never email the client, and neither may this tool or Grokbot. The ONLY welcome email is this one:
+// a person clicks the button, confirms in a dialog that names the recipient, and then THEIR OWN mail app opens (mailto:) with the
+// email prefilled. They press Send. Nothing here calls Atera or any API, and no routine, queue or auto-run can reach it:
+// it exists only as a click handler on a button that a person presses (isTrusted is checked), never as a step, a queue item or a timer.
+const WELCOME_EMAIL_OK = e => /^[^@\s,;<>"]+@[^@\s,;<>"]+\.[^@\s,;<>"]+$/.test(String(e || '').trim());
+const WELCOME_FALLBACK = {subject: 'Welcome to Your New Technology Partner!', body: 'Hello [CLIENT CONTACT],\n\nWelcome aboard, and thank you for choosing us as your technology partner. We are looking forward to getting started.\n\nHow to get support\n- Email: support@bestit.help opens a service request right away. Please use a descriptive subject line and put as many details as you can in the message.\n- Phone: [SUPPORT PHONE]\n- Client portal: [PORTAL LINK]\n\nIf you are ever unsure of the best way to reach us, just reply to this email.\n\nThank you,\n[YOUR NAME]'};
+function welcomeMailFor(I, p) {   // the nc-1.1 welcome template from the catalog (already in the guide), filled the same way as the step's own email
+  const cat = catStep(I.track, 'nc-1.1'), em = cat && cat.email ? cat.email : WELCOME_FALLBACK;
+  const M = {I, prof: p, steps: []}, m = mailOf(M, {id: 'nc-1.1', email: em});
+  return {to: String(p.email || '').trim(), subject: m.subject, body: m.body, note: em.note || ''};
+}
+function welcomeRowHtml(I, p) {
+  if (I.track !== 'new-client') return '';
+  const ok = WELCOME_EMAIL_OK(p.email);
+  return `<div class="span2 welcomerow"><button type="button" class="small" data-welcome="1"${ok ? '' : ' disabled'} title="${ok ? 'Opens a confirmation first, then your own mail app' : 'Add a valid primary contact email first'}">Send welcome email</button>
+    <span class="sm mute">${ok ? `Manual only: asks you to confirm, then opens your mail app with a welcome email to ${esc(String(p.email).trim())}. You press Send. Adding a contact never emails the client.` : 'Add the primary contact email to enable this.'}</span></div>`;
+}
+function openWelcomeDialog(I, p) {
+  const dlg = $('#weDialog'); if (!dlg || !I) return;
+  const to = String((p && p.email) || '').trim(); if (!WELCOME_EMAIL_OK(to)) { toast('Add a valid primary contact email first'); return; }
+  dlg.dataset.id = I.id; dlg.dataset.to = to;
+  $('#weClient').textContent = I.name; $('#weTo').textContent = to; $('#weErr').textContent = '';
+  dlg.showModal();
+}
+function openMailto(url) { location.href = url; }   // one place that leaves the page for the mail app (tests replace it)
+function wireWelcomeDialog() {
+  const dlg = $('#weDialog'); if (!dlg) return;
+  $('#weCancel').onclick = () => dlg.close();
+  $('#weForm').onsubmit = async ev => {
+    ev.preventDefault();
+    if (!ev.isTrusted) return;   // only a real click or key press by a person; never a script
+    const I = S.instances.find(i => i.id === dlg.dataset.id), to = dlg.dataset.to || '';
+    if (!I || !WELCOME_EMAIL_OK(to)) { dlg.close(); return; }
+    const p = S.draft && S.draft.id === I.id ? S.draft.p : model(I).prof;
+    if (String(p.email || '').trim() !== to) { $('#weErr').textContent = 'The contact email changed. Close this and click Send welcome email again.'; return; }
+    const m = welcomeMailFor(I, p);
+    await logEvent(I.id, '', `welcome email: ${S.who} opened their mail app with a welcome email to ${to} (mailto only; nothing was sent by the tool)`);
+    dlg.close();
+    const enc = encodeURIComponent, url = `mailto:${enc(to)}?subject=${enc(m.subject)}&body=${enc(m.body)}`;
+    if (url.length < 1800) { openMailto(url); toast('Your mail app is opening. Check the email and press Send.'); }
+    else { await copyText(m.body); openMailto(`mailto:${enc(to)}?subject=${enc(m.subject)}`); toast('The email is long, so the text was copied. Paste it into the new message, then press Send.'); }
+    await refresh(true);
+  };
+}
+
 function setupHtml(M) {
   const I = M.I, p = S.draft && S.draft.id === I.id ? S.draft.p : M.prof, open = S.open.setup ?? M.needDetails, svc = svcList(p);
   const fld = (k, label, type = 'text', cls = '', ph = '') => `<label class="${cls}" for="f-${k}">${label}<input id="f-${k}" data-f="${k}" type="${type}" value="${esc(p[k] || '')}"${ph ? ` placeholder="${ph}"` : ''}></label>`;
@@ -1374,6 +1420,7 @@ function setupHtml(M) {
   <form id="setupf" class="setup" novalidate><div class="fields">
     <div class="span2 sm mute">Client name: <b>${esc(I.name)}</b> (this exact name is used in Atera and Cynet)</div>
     ${fld('contact', 'Primary contact (gets the reports)')}${fld('email', 'Primary contact email', 'email')}
+    ${welcomeRowHtml(I, p)}
     ${fld('phone', 'Main phone', 'tel')}<label for="f-type">Contract type<select id="f-type" data-f="type">${TYPES.map(t => `<option${p.type === t ? ' selected' : ''}>${t}</option>`).join('')}</select></label>
     ${fld('address', 'Site address', 'text', 'span2')}
     ${fld('users', 'Users supported', 'number')}${fld('machines', 'Machines supported * (endpoints to onboard)', 'number')}
@@ -1828,6 +1875,7 @@ function wireEvents() {
     if (d.sent) { e.preventDefault(); const st = buildSteps(I).find(x => x.id === d.sent); if (st && !st.current) { toast('Finish the earlier step first'); return; } markEmailSent(d.sent); return; }
     if (d.unsent) { e.preventDefault(); undoEmailSent(d.unsent); return; }
     if (d.adata) { e.preventDefault(); requestAteraDataCheck(I); return; }
+    if (d.welcome) { e.preventDefault(); if (!e.isTrusted) return; openWelcomeDialog(I, S.draft && S.draft.id === I.id ? S.draft.p : model(I).prof); return; }
     if (d.cpush) { e.preventDefault(); openCynetPushDialog(I, d.cpush); return; }
     if (d.ck) { e.preventDefault(); S.open['t-' + d.ck] = true; const labels = {done: 'Marked done', skipped: 'Marked N/A', todo: 'Reopened'}; act(async () => { await setChecklist(d.ck, d.item, d.v); toast(labels[d.v] || 'Updated'); }); return; }
     if (d.stat) { const id = d.stat; const st = buildSteps(I).find(x => x.id === id); if (d.v === 'partial' && !AGENT_PARTIAL_IDS[id] && !DATA_PARTIAL_IDS[id]) { toast('Only the Atera and Cynet agent checks can be partially complete'); return; } const allow = !st || st.act || d.v === 'todo' || d.v === 'skipped' || (st.state === 'partial' && (d.v === 'done' || d.v === 'partial')); if (!allow) { toast('Finish the earlier step first'); return; } setStatus(id, d.v); if (d.v === 'needs_input') { S.open['t-' + id] = true; setTimeout(() => { const n = document.getElementById('n-' + id); if (n) n.focus(); }, 600); toast('Write what is missing in the notes'); } return; }
@@ -2215,7 +2263,7 @@ async function boot() {
   try { S.catalog = await (await fetch('catalog.json?v=20261208a', {cache: 'no-store'})).json(); }
   catch (e) { screen('<h2>Could not load catalog.json</h2><p>' + esc(e.message) + '</p>'); return; }
   try { const r = await fetch('catalog-legacy.json?v=20261208a', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
-  wireAdmin(); wireEvents(); wireRemoveDialog(); wireCynetPushDialog();
+  wireAdmin(); wireEvents(); wireRemoveDialog(); wireCynetPushDialog(); wireWelcomeDialog();
   if (MOCK) {
     $('#mode').textContent = 'TEST MODE · in memory · nothing is saved'; $('#mode').classList.remove('hide');
     S.store = new MockStore(); S.who = 'Test User'; S.email = new URLSearchParams(location.search).get('as') || 'test.user@alphacis.com'; $('#user').textContent = S.who;

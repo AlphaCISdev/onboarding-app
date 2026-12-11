@@ -244,3 +244,4 @@ button.bad, .primary.bad { border-color: var(--bad); color: var(--bad); }
 .cpush button[disabled]{opacity:.55;cursor:not-allowed}
 .cp-list{margin:8px 0;max-height:260px;overflow:auto;display:grid;gap:4px}
 .ck-acts .pill{margin-right:6px}
+.welcomerow{display:flex;gap:10px;align-items:center;flex-wrap:wrap}

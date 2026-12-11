@@ -9,8 +9,8 @@ A real write needs ALL of:
                                        * auto-policy (customer writes only): the step's requester (the e-mail of whoever queued it, else the instance
                                          creator; read through botctl) is on @alphacis.com or is a guest. --approved-by is then optional and defaults
                                          to the requester. The audit log records approved_by, approval_source=auto-policy, requester and the reason.
-                                       * the 'Approved' tick on the step in the app (any other requester, and ALL contact writes: creating a contact can
-                                         trigger Atera's own e-mail to that person, so contacts are never auto-approved). Needs --approved-by NAME.
+                                       * the 'Approved' tick on the step in the app (any other requester, and ALL contact writes: contacts are
+                                         never auto-approved). Needs --approved-by NAME.
   --chat-approval ID                 Allen's chat go-ahead (e.g. t45u). With --execute and --approved-by, this stands in for
                                      the SharePoint tick ONLY for customer-create when no onboarding instance exists yet.
                                      Recorded in the audit log. The duplicate guard still applies.
@@ -18,11 +18,20 @@ A real write needs ALL of:
                                      AteraCustomerId is still 'pending_atera', not archived, with the same name). With --execute and
                                      --approved-by (the submitter's e-mail), this stands in for the SharePoint tick for
                                      customer-create, and for contact-create of the request's OWN main contact only (Allen's decision,
-                                     2026-12-03: the contact typed into "+ New client" is added right away so Atera's own e-mail reaches
-                                     them). For contact-create the e-mail must equal the request's Contact e-mail and --customer-id must be
+                                     2026-12-03: the contact typed into "+ New client" is added right away; SUPERSEDED 2026-12-11: adding
+                                     a contact must NEVER make Atera e-mail the client, see EMAIL SAFETY below). For contact-create the e-mail must equal the request's Contact e-mail and --customer-id must be
                                      the customer just created for that request. Used by botctl process-customer-requests. Audited.
   and the duplicate guard must pass (this is NEVER relaxed by the policy) (customer name/domain, contact e-mail), and the name must match the onboarding's customer
   when an instance is provided.
+
+EMAIL SAFETY (Allen, 2026-12-11): adding a contact through this tool must NEVER cause Atera to e-mail the client.
+  * The public v3 CreateContactDTO has NO invite / welcome / portal / password / notify field. So contact bodies are an ALLOW-LIST
+    (CONTACT_FIELDS below) and guard_no_email() refuses any other key, any key that looks like an e-mail/invite/portal/password action,
+    and any path other than the plain contact/customer write paths. It runs in build(), in main() before anything is sent, and in http().
+  * What triggers Atera's own welcome e-mail is an ACCOUNT setting in the Atera UI (Admin > Support and ticketing > Email settings >
+    Advanced settings > Automated actions > 'Send email to new contact'), which the API cannot read or change. So a real contact-create
+    (--execute) is refused unless the environment says a person verified that setting is OFF: ONB_ATERA_NEW_CONTACT_EMAIL_OFF=1.
+  * The only welcome e-mail is the person-clicked, person-confirmed mailto button in the app ('Send welcome email'); the bot never sends it.
 
 Fields: only non-sensitive ones exist. There is deliberately NO flag for address, city, state, ZIP, country, phone, fax, mobile,
 coordinates (hard rule: a human fills those in). Rank / contract / SLA / threshold profile are not Atera API fields: set them in the UI.
@@ -45,6 +54,28 @@ ALLOWED_STEPS = {'customer': ('nc-1.3',), 'contact': ('nc-1.3', 'ne-2')}
 WRITE_PATHS = (re.compile(r'^/customers$'), re.compile(r'^/customers/\d+$'), re.compile(r'^/contacts$'), re.compile(r'^/contacts/\d+$'))
 
 
+# ---- e-mail safety (see EMAIL SAFETY in the module doc) ----
+CONTACT_FIELDS = frozenset({'Email', 'CustomerID', 'CustomerName', 'Firstname', 'Lastname', 'JobTitle', 'IsContactPerson'})   # no Phone/Mobile: hard rule; no invite fields exist in the API
+CUSTOMER_FIELDS = frozenset({'CustomerName', 'Domain', 'BusinessNumber', 'Notes'})
+EMAIL_ACTION_WORDS = re.compile(r'invit|welcome|portal|password|passwd|credential|notif|send_?e?-?mail|sendmail|reset|activat|mailto|template', re.I)
+CONTACT_EMAIL_OFF_ENV = 'ONB_ATERA_NEW_CONTACT_EMAIL_OFF'   # '1' = a person verified Atera's 'Send email to new contact' is OFF
+
+
+def guard_no_email(method, path, body=None, execute=True):
+    """Raises SystemExit if this request could trigger an e-mail or invite. GETs always pass. POSTs must go to one of the four plain write paths,
+    and the body may contain only allow-listed data fields (the Email field is the contact's address as DATA, never an action).
+    execute=False (a dry run) skips only the 'Atera setting verified off' check."""
+    if method == 'GET': return
+    if method != 'POST' or not any(p.match(path) for p in WRITE_PATHS) or EMAIL_ACTION_WORDS.search(path):
+        raise SystemExit(f'refused (e-mail safety): {method} {path} is not a plain contact/customer write')
+    allowed = CONTACT_FIELDS if path.startswith('/contacts') else CUSTOMER_FIELDS
+    for k, v in (body or {}).items():
+        if k not in allowed or (k != 'Email' and EMAIL_ACTION_WORDS.search(k)):
+            raise SystemExit(f'refused (e-mail safety): field "{k}" is not allowed in a {path} write (it could trigger an e-mail or invite)')
+    if path.startswith('/contacts') and not path.rstrip('/').rsplit('/', 1)[-1].isdigit() and execute and (os.environ.get(CONTACT_EMAIL_OFF_ENV) or '').strip() != '1':
+        raise SystemExit(f'refused (e-mail safety): creating a contact can make Atera e-mail the client. Set {CONTACT_EMAIL_OFF_ENV}=1 only after a person confirms Atera > Admin > Support and ticketing > Email settings > Advanced settings > "Send email to new contact" is OFF')
+
+
 def _load(path, name):
     spec = importlib.util.spec_from_file_location(name, path); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); return m
 
@@ -63,6 +94,7 @@ def http(method, path, body=None):
     if method == 'GET': pass
     elif method == 'POST' and any(p.match(path) for p in WRITE_PATHS): pass
     else: raise SystemExit(f'refused: {method} {path} is not an allowed request')
+    guard_no_email(method, path, body)
     t, legacy = atera().token()
     h = {'Accept': 'application/json', 'Content-Type': 'application/json'}
     h.update({'X-API-KEY': t} if legacy else {'Authorization': f'Bearer {t}'})
@@ -231,6 +263,8 @@ def main(argv=None):
     a.add_argument('--contact-person', choices=['true', 'false'])
     A = ap.parse_args(argv)
     kind, method, path, body = build(A)
+    try: guard_no_email(method, path, body, execute=A.execute)   # a dry run only needs the shape check
+    except SystemExit as e: print(json.dumps({'mode': 'REFUSED', 'problems': [str(e)], 'result': 'REFUSED: nothing sent'}, indent=1)); return 2
     out = {'mode': 'EXECUTE' if A.execute else 'DRY RUN (nothing sent)', 'request': {'method': method, 'url': base_url() + path, 'body': body}, 'checks': {}}
     problems = []
     if A.execute and A.no_lookup: problems.append('--no-lookup is dry-run only')

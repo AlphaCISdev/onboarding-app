@@ -64,8 +64,10 @@ Commands:
                                             and the customer is not created. The authenticated submission is the approval:
                                             the submitter's e-mail is recorded as approved_by in the atera_write audit log. Creates no steps, queues
                                             nothing, adds no address/ZIP/phone. Then it adds the request's main contact (the name and e-mail
-                                            typed into "+ New client") to the new customer as its contact person, so Atera's own e-mail
-                                            reaches them; a contact problem is noted but never undoes the customer. --dry-run only reports.
+                                            typed into "+ New client") to the new customer as its contact person. Adding a contact must NEVER
+                                            make Atera e-mail the client (Allen, 2026-12-11): atera_write refuses a real contact-create unless
+                                            ONB_ATERA_NEW_CONTACT_EMAIL_OFF=1 (a person verified Atera's 'Send email to new contact' is OFF),
+                                            and then the contact is noted as not added; a contact problem never undoes the customer. --dry-run only reports.
   directory-refresh [--force] [--dry-run]  rebuild the read-only Atera name cache (_name-directory rows in OnboardingSteps) the + New client form reads; the watcher does this every 10 minutes
   existing-record INSTANCE --system atera|quickbooks|cynet [--step S] [--candidates JSON] [--apply]
                                             does this customer already exist in that system (live data; same normalised name / domain / linked id)? Prints decision
