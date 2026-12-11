@@ -2314,6 +2314,7 @@ def atera_data_sync(g, iid=None, dry_run=False, fresh=False, fetch=True):
             patch = {}
             data_apply_status(patch, s, items, state)
             if patch.get('Status') and patch['Status'] != (s.get('Status') or 'todo'): rec['status'] = patch['Status']
+            if patch.get('BotResult') and patch['BotResult'] != (s.get('BotResult') or ''): changed = True   # e.g. the checklist grew (Attachments item added): refresh 'Atera data x/y'
             if changed or 'Status' in patch:
                 rec['outcome'] = 'would_update' if dry_run else 'updated'
                 if not dry_run:
