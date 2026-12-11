@@ -3,7 +3,7 @@
  "tracks": {
   "new-client": {
    "title": "New Client (MSP)",
-   "desc": "New Client onboarding in 26 steps and 6 phases. Team sends the client emails by hand (Grokbot never emails); Grokbot does the system work after that, with no approval needed for @alphacis.com or guest requesters (held: purchases, report recipients). Replaces the 39-step template: old step ids are kept in merged_from, and catalog-legacy.json holds the old definitions for existing onboardings.",
+   "desc": "New Client onboarding in 27 steps and 6 phases. Team sends the client emails by hand (Grokbot never emails); Grokbot does the system work after that, with no approval needed for @alphacis.com or guest requesters (held: purchases, report recipients). Replaces the 39-step template: old step ids are kept in merged_from, and catalog-legacy.json holds the old definitions for existing onboardings.",
    "guide_order": [
     "nc-1.1",
     "nc-1.2",
@@ -13,6 +13,7 @@
     "nc-1.4",
     "nc-3.handoff",
     "nc-3.6",
+    "nc-3.data",
     "nc-2.invoice",
     "nc-2.5",
     "nc-4.1",
@@ -36,7 +37,7 @@
     "Client communication (manual: Team sends, Grokbot never emails)": "Team sends these emails by hand from their own mailbox. Grokbot never drafts, queues or sends email. Use Copy text or Open in mail app on each step.",
     "Accounts & tenants": "Grokbot starts here, after the manual emails are ticked. Customer and Cynet steps need no approval when the requester is on @alphacis.com or a guest; duplicates always stop the write.",
     "Billing setup": "Grokbot saves the first invoice as a draft and never sends it. The draft and recurring invoicing need no approval for @alphacis.com or guest requesters; the recurring template bills monthly on the 20th and auto-sends like the other clients.",
-    "Deployment & assessment": "Agents are installed by the client or a tech. Grokbot confirms, inventories and documents. The Cynet push and Network Discovery need no approval for @alphacis.com or guest requesters. The Cynet group, token, push and check-in steps run anytime, in parallel with these.",
+    "Deployment & assessment": "Agents are installed by the client or a tech. Grokbot confirms, inventories and documents. The Cynet push and Network Discovery need no approval for @alphacis.com or guest requesters. The Cynet group, token, push and check-in steps run anytime, in parallel with these. The Atera data check (contacts and password entries) runs in parallel and never blocks a later step.",
     "Migration of services": "Mostly vendor and client actions. Each can be marked N/A.",
     "Report configuration": "Held: saving the schedules sends reports to the client contact, so the approval tick is still needed."
    },
@@ -1056,6 +1057,76 @@
      "group": null,
      "sort": 24,
      "hold": "the schedules send reports to the client contact by e-mail"
+    },
+    {
+     "id": "nc-3.data",
+     "section": "Deployment & assessment",
+     "group": "Handoff & documentation",
+     "title": "Confirm the client's data is in Atera (contacts and passwords)",
+     "tag": "BOT",
+     "auto": "browser",
+     "approval": false,
+     "checklist": [
+      {
+       "id": "contacts",
+       "label": "Contacts: at least one contact is in Atera",
+       "group": "Atera data",
+       "na_hint": "Ticked automatically from the Atera API (every hour). N/A only if this client truly has no contact."
+      },
+      {
+       "id": "pw-m365",
+       "label": "Password entry: Microsoft 365 / Office 365 admin",
+       "group": "Atera data",
+       "na_hint": "N/A if the client has no Microsoft 365."
+      },
+      {
+       "id": "pw-firewall",
+       "label": "Password entry: firewall",
+       "group": "Atera data",
+       "na_hint": "N/A if there is no firewall we manage."
+      },
+      {
+       "id": "pw-nas",
+       "label": "Password entry: NAS / server",
+       "group": "Atera data",
+       "na_hint": "N/A if there is no NAS or server."
+      },
+      {
+       "id": "pw-domain",
+       "label": "Password entry: domain admin",
+       "group": "Atera data",
+       "na_hint": "N/A if there is no domain."
+      },
+      {
+       "id": "pw-wifi",
+       "label": "Password entry: Wi-Fi",
+       "group": "Atera data",
+       "na_hint": "N/A if Wi-Fi is not part of this engagement."
+      }
+     ],
+     "method": [
+      "PARALLEL CHECK (like the agent checks, but it needs the box browser): it waits only for the Atera customer link, no later step or section waits for it, and Partial counts as complete. Status follows the checklist: Partial while some items are ticked or N/A, Done when every item is ticked or N/A.",
+      "Contacts are checked by the hourly Atera discovery through the Atera API (GET /contacts filtered by the customer: at least one contact ticks the item, and a blank main-contact line is filled from the contact marked as the contact person, else the first one). Read-only: nothing is created in Atera. You do not do this one.",
+      "Passwords: Atera has no passwords API. Open https://app.atera.com/new/customer/<AteraCustomerId> in the signed-in Atera browser session and click the Passwords tab (the URL does not change when the tab changes). Read ONLY the Name and Username columns of the entries. NEVER read, reveal, copy, type, log or store the Password column, and never click a show / reveal / copy button.",
+      "Then run: botctl atera-data-apply <instance> --found '[{\"name\":\"<Name>\",\"username\":\"<Username>\"}, ...]'. It matches the entries to the expected items with a keyword map (m365 / office / o365 / onmicrosoft -> M365 admin; firewall / fortigate / sonicwall / meraki / unifi -> firewall; nas / synology / qnap / server -> NAS or server; domain admin / administrator / AD -> domain admin; wifi / ssid / wireless -> Wi-Fi), ticks the matched items, sets Partial or Done, and writes counts and item ids only. Pass no password values: any other key is discarded.",
+      "Signed out of Atera: do not try to sign in. Run botctl atera-data-apply <instance> --fail 'Atera browser sign-in needed' and carry on with other work.",
+      "This check is queued by the 'Check Atera data now' button, and automatically every 6 hours at most (Mon-Fri 9-17 ET, so at most twice a day) per unfinished client once the IT Information Document is filed (nc-3.handoff done). A failed run (for example signed out) is retried after 24 hours. Do not re-queue it yourself."
+     ],
+     "inputs": [
+      "atera_customer_id"
+     ],
+     "done": "Every item is ticked or N/A: at least one contact is in Atera and the expected password entries (names only) exist on the customer's Atera Passwords tab.",
+     "human": "The team enters the credentials from the IT Information Document into Atera Passwords (nc-3.6, by hand). This step only checks that they are there, by title and username; it never sees a password. You can also tick any item by hand, or mark it N/A.",
+     "guide": [
+      "Atera > Customers > the client > Passwords: add an entry for each expected item (Microsoft 365 admin, firewall, NAS or server, domain admin, Wi-Fi) with a recognisable Name, e.g. 'Microsoft 365 admin', 'SonicWall firewall', 'Synology NAS', 'Domain admin', 'Office Wi-Fi'.",
+      "Click 'Check Atera data now' to have Grokbot re-read the Passwords tab (names and usernames only).",
+      "Tick an item by hand if the entry exists under a name Grokbot did not recognise, or mark it N/A if the client does not have that system."
+     ],
+     "depends": [
+      "nc-3.6"
+     ],
+     "merged_from": [],
+     "sort": 26
     }
    ]
   },

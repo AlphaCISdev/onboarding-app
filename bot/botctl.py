@@ -128,6 +128,10 @@ Commands:
                                             Machines pushed to in the last 12 hours are left out (recently_pushed); --mark-pushed records the returned targets after the install was dispatched.
   cynet-finish INSTANCE [--apply]          nc-3.1 completion: confirm the Cynet group (exact Atera name), generate its install command into the box-only secrets file (never printed,
                                             whatever the push mode), then with --apply mark nc-3.1 done 'Group #id; install script ready'. No Atera 'Cynet Token' field.
+  atera-data-apply INSTANCE --found '[{"name":..,"username":..}]' | --fail REASON   NB-44 nc-3.data: after the runner read the customer's Atera Passwords tab (Name + Username only, never
+                                            the password column), tick the matching password items (keyword map), set partial/done, write counts only. --dry-run shows the match.
+  atera-data-sync [--instance ID] [--dry-run] [--fresh]   tick Contacts from the Atera API (at least one contact) and fill a blank main-contact line from it and keep nc-3.data's status in line with its checklist (the watcher does this each round)
+  atera-data-queue [--dry-run] [--any-hour]   queue the browser check: every 6 h (business hours) per active unfinished client, max 2 per round (auto-queue does this too)
   cynet-push-done INSTANCE [--machine M ...] [--fail REASON]   after an ON-DEMAND push (Detail.push_request written by the guide's Push Cynet now button): record the dispatched machines as pushed,
                                             clear the request, queue 'completed' (or 'failed' with --fail). Checklist boxes tick later, after the Cynet check-in.
   cynet-push INSTANCE on|off               set the client toggle "Grokbot pushes Cynet" (default off; ONB_CYNET_PUSH=off overrides all)
@@ -157,6 +161,11 @@ WHO = 'Grok Bot'
 STATUSES = ['todo', 'in_progress', 'needs_input', 'partial', 'done', 'skipped']
 COMPLETE = ('done', 'skipped')  # N/A. A partial agent check (PARTIAL_OK_STEPS only) also counts as complete.
 PARTIAL_OK_STEPS = ('nc-4.2', 'nc-3.agents')
+# NB-44 (Dec 11 2026): nc-3.data 'Confirm client data is in Atera (contacts and passwords)'. A checklist check like the agent checks: PARTIAL while some items are
+# ticked (counts as complete for ordering), DONE when every item is ticked or N/A. It runs in PARALLEL: it waits only for the Atera link, no later step or section waits on it.
+# Unlike the agent counts it is queued (button in the guide, or automatically at most every 6 h per unfinished active client in business hours) because the Passwords tab needs the box browser.
+DATA_CHECK_STEP = 'nc-3.data'
+PARTIAL_COMPLETE = PARTIAL_OK_STEPS + (DATA_CHECK_STEP,)
 # Allen, Dec 8 2026: the Cynet track (create the client's group + token + install script, push Cynet to the machines Atera shows for that client,
 # then the Cynet check-in count) runs ANYTIME: it does not wait for earlier steps or sections, and later steps do not wait for it. It keeps its own
 # internal order (CYNET_AFTER) and needs only the Atera customer link. nc-3.2 (M365 integration) stays in the normal guide order but also needs the group.
@@ -473,7 +482,7 @@ def gate_info(g, i, s, d, man, cat=None):
 # order of objects in catalog.json, and not `depends` (depends stays on the catalog as information only).
 NEW_CLIENT_GUIDE_ORDER = [
     'nc-1.1', 'nc-1.2', 'nc-4.access',
-    'nc-2.1', 'nc-1.3', 'nc-1.4', 'nc-3.handoff', 'nc-3.6',
+    'nc-2.1', 'nc-1.3', 'nc-1.4', 'nc-3.handoff', 'nc-3.6', 'nc-3.data',
     'nc-2.invoice', 'nc-2.5',
     'nc-4.1', 'nc-4.2', 'nc-4.robin', 'nc-4.12',
     'nc-3.1', 'nc-3.2', 'nc-3.3', 'nc-3.agents',
@@ -485,7 +494,7 @@ NEW_CLIENT_GUIDE_ORDER = [
 # Must match NC_STAGES in app.js. A later section must not start until every step in earlier sections is complete.
 NEW_CLIENT_STAGES = [
     ('intake', ('nc-1.1', 'nc-1.2', 'nc-4.access')),
-    ('accounts', ('nc-2.1', 'nc-1.3', 'nc-1.4', 'nc-3.handoff', 'nc-3.6')),
+    ('accounts', ('nc-2.1', 'nc-1.3', 'nc-1.4', 'nc-3.handoff', 'nc-3.6', 'nc-3.data')),
     ('billing', ('nc-2.invoice', 'nc-2.5')),
     ('rollout', ('nc-4.1', 'nc-4.2', 'nc-4.robin', 'nc-4.12')),
     ('cynet', ('nc-3.1', 'nc-3.2', 'nc-3.3', 'nc-3.agents')),
@@ -500,7 +509,7 @@ def status_complete(sid, row=None, status=None):
     st = status if status is not None else (row or {}).get('Status')
     if st in COMPLETE:
         return True
-    return st == 'partial' and sid in PARTIAL_OK_STEPS
+    return st == 'partial' and sid in PARTIAL_COMPLETE
 
 
 def stage_index(sid):
@@ -527,6 +536,8 @@ def earlier_section_incomplete(sid, rows, track):
         for x in ids:
             if cynet_anytime(track, rows) and x in CYNET_TRACK:
                 continue   # parallel track: later sections do not wait on it
+            if x == DATA_CHECK_STEP:
+                continue   # NB-44: the Atera data check never blocks a later section
             r = rows.get(x)
             if r and not status_complete(x, row=r):
                 out.append(x)
@@ -615,9 +626,11 @@ def waiting_on(cat, leg, track, d, rows, sid=None, inst=None):
             if inst is not None and not atera_linked(inst) and ATERA_LINK_STEP in rows:
                 w.insert(0, ATERA_LINK_STEP)
             return w
+    if sid == DATA_CHECK_STEP and track == 'new-client':   # NB-44: waits only for the Atera link
+        return [ATERA_LINK_STEP] if (inst is not None and not atera_linked(inst) and ATERA_LINK_STEP in rows) else []
     order = ordered_step_ids(cat, leg, track, rows)
     earlier = []
-    skip = set(CYNET_TRACK) - set(MAIN_AFTER_CYNET.get(sid, ())) if cynet_anytime(track, rows) else set()
+    skip = (set(CYNET_TRACK) - set(MAIN_AFTER_CYNET.get(sid, ())) if cynet_anytime(track, rows) else set()) | {DATA_CHECK_STEP}
     if sid in order:
         earlier = [x for x in order[:order.index(sid)] if x not in skip and not status_complete(x, row=rows.get(x))]
     for x in earlier_section_incomplete(sid, rows, track):
@@ -628,7 +641,7 @@ def waiting_on(cat, leg, track, d, rows, sid=None, inst=None):
 
 def next_open_step(cat, leg, track, rows):
     """First step in catalog order that is not complete (done, N/A, or a partial agent check), or None."""
-    skip = set(CYNET_TRACK) if cynet_anytime(track, rows) else set()   # the Cynet track is its own parallel track (cynet_next_steps)
+    skip = (set(CYNET_TRACK) if cynet_anytime(track, rows) else set()) | {DATA_CHECK_STEP}   # the Cynet track and the Atera data check are parallel (cynet_next_steps / atera_data_*)
     for sid in ordered_step_ids(cat, leg, track, rows):
         if sid in skip:
             continue
@@ -1357,7 +1370,12 @@ def auto_queue_steps(g, dry_run=False):
             skipped.append({'instance': iid, 'step': csid, 'outcome': 'cynet track: ' + why})
         if csid and not why:
             _maybe_queue_bot_step(g, cat, leg, i, rows[csid], csid, who, dry_run, queued, held)
-    res = {'ok': True, 'dry_run': dry_run, 'queued': queued, 'needs_input': held, 'skipped_instances': skipped}
+    ad = {}
+    try: ad['synced'] = atera_data_sync(g, dry_run=dry_run, fetch=False)
+    except (Exception, SystemExit) as e: ad['sync_error'] = str(e)[:120]
+    try: ad['queued'] = atera_data_auto_queue(g, dry_run=dry_run)
+    except (Exception, SystemExit) as e: ad['queue_error'] = str(e)[:120]
+    res = {'ok': True, 'dry_run': dry_run, 'queued': queued, 'needs_input': held, 'skipped_instances': skipped, 'atera_data': ad}
     if brand_all: res['brand_na'] = brand_all
     if manual_sync: res['cynet_manual_sync'] = manual_sync
     res['cynet_push'] = dict(cs, per_client_default='off', clients_on=[iid for iid, x in insts.items() if not x.get('Archived') and cynet_push_flag(x)])
@@ -2065,6 +2083,342 @@ def cynet_publish_script_flag(g, iid=None, dry_run=False):
     return out
 
 
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# NB-44: nc-3.data "Confirm client data is in Atera (contacts and passwords)". Checklist items (catalog): contacts, pw-m365, pw-firewall, pw-nas, pw-domain, pw-wifi.
+#   contacts  : ticked by the watcher from the Atera API (GET /contacts filtered by CustomerID: at least one contact; also fills the main-contact line when blank).
+#   pw-*      : ticked by `atera-data-apply` from the Passwords tab entries the RUNNER read in the box browser (Name + Username ONLY; password values are never read,
+#               passed, stored or printed: any password-like key in --found is discarded). The team can also tick / N/A any item by hand in the guide.
+# Status: partial while some items are ticked / N/A, done when every item is ticked or N/A (partial counts as complete for ordering; nothing waits on this step).
+# ---------------------------------------------------------------------------------------------------------------------------------------
+DATA_ITEMS = ('contacts', 'pw-m365', 'pw-firewall', 'pw-nas', 'pw-domain', 'pw-wifi')
+DATA_PW_RULES = (   # (item id, strong regex, weak regex that counts only when no other password category matched)
+    ('pw-firewall', r'firewall|fortigate|fortinet|sonicwall|sonic wall|meraki|unifi|ubiquiti|watchguard|pfsense|sophos', None),
+    ('pw-wifi', r'wifi|ssid|wireless|\bwlan\b|\bwpa2?\b', None),
+    ('pw-m365', r'm365|o365|ms365|office ?365|microsoft|onmicrosoft|entra|azure', r'\boffice\b'),
+    ('pw-nas', r'\bnas\b|synology|qnap|diskstation|truenas|\bserver\b|\bsan\b', None),
+    ('pw-domain', r'domain admin|domain administrator|active directory|domain controller|\bad\b|\bdc\b', r'administrator'),
+)
+DATA_SECRET_KEYS = ('password', 'pass', 'pwd', 'secret', 'token', 'key', 'value', 'otp', 'code')
+
+
+def data_match_entry(name, username):
+    """Which expected password items does one Passwords-tab entry (title + username only) satisfy? Simple keyword map, case-insensitive."""
+    t = re.sub(r'wi[\s_-]*fi', 'wifi', f'{name or ""} {username or ""}'.lower())
+    t = re.sub(r'[^a-z0-9@.\s]', ' ', t)
+    hits, weak = [], []
+    for item, strong, weakre in DATA_PW_RULES:
+        if re.search(strong, t): hits.append(item)
+        elif weakre and re.search(weakre, t): weak.append(item)
+    return hits or weak
+
+
+def data_status_for(items, state):
+    """('todo'|'partial'|'done', done_count, na_count, total) from the checklist state."""
+    n = len(items); done = sum(1 for it in items if state.get(it['id']) == 'done'); na = sum(1 for it in items if state.get(it['id']) == 'skipped')
+    if n and done + na == n: return 'done', done, na, n
+    if done + na: return 'partial', done, na, n
+    return 'todo', done, na, n
+
+
+def data_result_text(done, na, n):
+    return f'Atera data {done + na}/{n}' + (f' ({na} N/A)' if na else '') if done + na < n else f'Atera data complete: {done} found or ticked' + (f', {na} N/A' if na else '')
+
+
+def data_apply_status(patch, s, items, state, extra_result=None):
+    """Add Status / BotResult to `patch` so the step status follows the checklist (never touches N/A-whole-step or needs_input)."""
+    cur = (s.get('Status') or 'todo').strip()
+    new, done, na, n = data_status_for(items, state)
+    if cur in ('skipped', 'needs_input', 'in_progress'): return None
+    if new != cur and not (cur == 'todo' and new == 'todo'):
+        patch.update(Status=new, StatusBy=WHO, StatusAtIso=now())
+    if new != 'todo': patch['BotResult'] = data_result_text(done, na, n) + (extra_result or '')
+    return new
+
+
+def atera_data_def(g, i, s):
+    return checklist_def(detail(catalog(), i.get('Track'), s, legacy_catalog()), s, i)
+
+
+CONTACTS_CACHE = pathlib.Path(os.environ.get('ONB_ATERA_CONTACTS_CACHE') or '/workspace/onboarding/state/atera-contacts-cache.json')
+CONTACTS_TTL = 55 * 60
+ATERA_429_WAIT = int(os.environ.get('ONB_ATERA_429_WAIT_SECONDS') or 60)
+
+
+def _atera_get_retry(a, path, tries=4):
+    """One Atera GET that shares the account's rate limit politely: on HTTP 429 wait 60 s (ONB_ATERA_429_WAIT_SECONDS) and retry, up to `tries` attempts."""
+    import urllib.error
+    for n in range(tries):
+        try: return a.get(path)
+        except urllib.error.HTTPError as e:
+            if e.code != 429 or n == tries - 1: raise
+            time.sleep(ATERA_429_WAIT)
+        except RuntimeError as e:   # atera_ticket.live_request wraps the status in the message
+            if ' 429 ' not in str(e) or n == tries - 1: raise
+            time.sleep(ATERA_429_WAIT)
+
+
+def _atera_contacts_all(a):
+    """Every contact, 50 per page, 429-safe. (GET /contacts has no usable CustomerID filter, so ONE bulk read is filtered by CustomerID here and shared by every client.)"""
+    if not hasattr(a, 'get'): return a.paged('/contacts')
+    out, page = [], 1
+    while True:
+        d = _atera_get_retry(a, f'/contacts?page={page}&itemsInPage=50')
+        out += d.get('items', [])
+        if page >= (d.get('totalPages') or 1): return out
+        page += 1
+
+
+def contacts_cache_age():
+    try: return time.time() - float(json.loads(CONTACTS_CACHE.read_text()).get('ts', 0))
+    except Exception: return None
+
+
+def atera_contacts_by_customer(fresh=False, fetch=True):
+    """{customer_id(str): {'total': n, 'primary': m, 'pick': {'name','email','primary'} | None}} from ONE paged GET /contacts (archived contacts skipped), filtered by CustomerID.
+    File cache ~55 min; the hourly discovery (fresh=True) is the one regular cost. 'pick' is the contact the guide shows as the main contact: the first one marked as the contact person
+    (IsContactPerson) that has an e-mail address, otherwise the first one with an e-mail. Name and e-mail only: no phones, no other fields are kept.
+    fetch=False: cache only (None when there is no usable cache) so the per-minute watcher never calls Atera for this."""
+    if not fresh:
+        try:
+            c = json.loads(CONTACTS_CACHE.read_text())
+            if c.get('v') == 2 and time.time() - float(c.get('ts', 0)) < CONTACTS_TTL: return c.get('by') or {}
+        except Exception: pass
+        if not fetch: return None
+    a = atera(); by = {}
+    for x in _atera_contacts_all(a):
+        if x.get('Archived'): continue
+        k = str(x.get('CustomerID')); d = by.setdefault(k, {'total': 0, 'primary': 0, 'pick': None, '_p': None, '_f': None})
+        d['total'] += 1; prim = bool(x.get('IsContactPerson')); d['primary'] += 1 if prim else 0
+        email = (x.get('Email') or '').strip()
+        if re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', email):
+            nm = ' '.join(t for t in ((x.get('Firstname') or '').strip(), (x.get('Lastname') or '').strip()) if t) or email
+            cand = {'name': nm, 'email': email, 'primary': prim}
+            if prim and d['_p'] is None: d['_p'] = cand
+            if d['_f'] is None: d['_f'] = cand
+    for d in by.values(): d['pick'] = d.pop('_p') or d.pop('_f'); d.pop('_f', None)
+    for d in by.values(): d.pop('_p', None)
+    try:
+        CONTACTS_CACHE.parent.mkdir(parents=True, exist_ok=True); CONTACTS_CACHE.write_text(json.dumps({'v': 2, 'ts': time.time(), 'by': by}))
+    except OSError: pass
+    return by
+
+
+MAIN_CONTACT_HEAD = 'Main contact from Atera'
+
+
+def notes_main_contact(notes):
+    """(name, email, atera_line) the guide would show as the primary contact from a person: the 'New customer request' Contact line, the latest confirmed 'Customer details' block
+    (Primary contact / Primary contact email), exactly like the app's profileOf. Atera-sourced notes are ignored here; atera_line is the latest 'Main contact from Atera' Contact line."""
+    raw = (notes or ''); heads = list(NOTE_HEAD_RE.finditer(raw)); name = email = ''; at_line = ''
+    for n, h in enumerate(heads):
+        body = raw[h.end(): heads[n + 1].start() if n + 1 < len(heads) else len(raw)].strip('\n')
+        lines = [l for l in body.split('\n')]
+        first = next((l.strip() for l in lines if l.strip()), '')
+        if first.startswith('New customer request'):
+            for l in lines:
+                m = re.match(r'^Contact:\s*(.*?)\s*(?:<([^>]+)>)?\s*$', l)
+                if m:
+                    if m.group(1) and not name: name = m.group(1)
+                    if m.group(2) and not email: email = m.group(2)
+        elif first.startswith('Customer details'):
+            name = email = ''
+            for l in lines[1:]:
+                m = re.match(r'^(Primary contact|Primary contact email):\s*(.*)$', l.strip())
+                if m:
+                    if m.group(1) == 'Primary contact': name = m.group(2).strip()
+                    else: email = m.group(2).strip()
+        elif first.startswith(MAIN_CONTACT_HEAD):
+            for l in lines:
+                m = re.match(r'^Contact:\s*(.*)$', l)
+                if m: at_line = m.group(1).strip()
+    return name, email, at_line
+
+
+def atera_main_contact_fill(g, k, i, c, dry_run=False):
+    """Fill the instance's main-contact line from the Atera contact (name and e-mail only; NOTHING is created or changed in Atera). Only when no person gave one
+    (or one half is blank and the Atera contact matches the half that is there); a contact a person typed is never overwritten. Appends a stamped note
+    'Main contact from Atera' with a 'Contact: Name <email>' line that the guide's profile reads, and says which rule picked it. Returns a short record or None."""
+    pick = (c or {}).get('pick')
+    if not pick: return None
+    name, email, at_line = notes_main_contact(i.get('Notes'))
+    pn, pe = pick['name'], pick['email']
+    same_name = bool(name) and name.strip().lower() == pn.strip().lower(); same_email = bool(email) and email.strip().lower() == pe.strip().lower()
+    if not ((not name and not email) or (not email and same_name) or (not name and same_email)): return None
+    line = f'{pn} <{pe}>'
+    if at_line.lower() == line.lower(): return None
+    how = 'marked as the contact person in Atera' if pick.get('primary') else 'none of the contacts is marked as the contact person in Atera, so the first one with an e-mail was used'
+    rec = {'instance': k, 'name': i.get('Title'), 'main_contact': line, 'rule': 'primary' if pick.get('primary') else 'first'}
+    if dry_run: return dict(rec, outcome='would_fill')
+    def go():
+        cur = instance(g, k); raw = (cur.get('Notes') or '').rstrip()
+        note = f'[{now()} {WHO}] {MAIN_CONTACT_HEAD} (hourly check; read-only, nothing was created in Atera)\nContact: {line}\nPicked from {c.get("total")} Atera contact(s): {how}.'
+        g.update('instances', cur, {'Notes': (raw + '\n' + note).strip(), 'UpdatedByName': WHO, 'UpdatedAtIso': now()})
+    with_retry(go)
+    event(g, k, '', f'Main contact filled from Atera: {line} ({rec["rule"]})')
+    return dict(rec, outcome='filled')
+
+
+def _data_write(g, iid, mutate, what=None):
+    """Re-read nc-3.data, let mutate(obj, step) edit the Detail dict and return extra field patch, write it. Merge-safe against ticks the team makes meanwhile."""
+    def go():
+        c = step(g, iid, DATA_CHECK_STEP); obj = parse_detail_obj(c); extra = mutate(obj, c) or {}
+        f = {'Detail': json.dumps(obj, ensure_ascii=False)}; f.update(extra)
+        g.update('steps', c, f); return c
+    r = with_retry(go)
+    if what: event(g, iid, DATA_CHECK_STEP, what)
+    return r
+
+
+def atera_data_sync(g, iid=None, dry_run=False, fresh=False, fetch=True):
+    """Contacts (cheap, no browser): for every active New Client onboarding with an Atera link (1) fill the main-contact line from the Atera contact when nobody has typed one,
+    (2) tick the Contacts item of nc-3.data when Atera has at least one contact for the customer, (3) keep nc-3.data's Status in line with its checklist (partial / done),
+    whoever ticked the boxes. Never unticks, never writes to Atera. Atera is read only if some active client still needs something (an unticked Contacts item or a blank
+    main contact) and the 55-minute cache is stale: the hourly discovery calls this with fresh=True; the per-minute watcher passes fetch=False (cache only)."""
+    out = []
+    insts = {x['OnbInstanceId']: x for x in g.items('instances')}
+    allrows = {}
+    for r in g.items('steps'): allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
+    cby = None; err = None
+    todo = [(k, i) for k, i in insts.items() if not ((iid and k != iid) or not k or k.startswith('_') or i.get('Archived') or i.get('Track') != 'new-client')]
+    def _needs(k, i):
+        s = allrows.get(k, {}).get(DATA_CHECK_STEP); n0, e0, at = notes_main_contact(i.get('Notes'))
+        tick = bool(s) and (s.get('Status') or 'todo') != 'skipped' and checklist_state_map(s).get('contacts') not in ('done', 'skipped')
+        return atera_linked(i) and (tick or (not (n0 and e0) and not at))
+    if any(_needs(k, i) for k, i in todo):   # lean: no Atera call at all when every active client already has its Contacts ticked and a main contact
+        try: cby = atera_contacts_by_customer(fresh=fresh, fetch=fetch)
+        except (Exception, SystemExit) as e: cby = {}; err = str(e)[:100]
+    for k, i in todo:
+        s = allrows.get(k, {}).get(DATA_CHECK_STEP)
+        step_on = bool(s) and (s.get('Status') or 'todo') != 'skipped'
+        items = atera_data_def(g, i, s) if step_on else []
+        obj = parse_detail_obj(s) if step_on else {}; state = dict(obj.get('checklist') or {}); dc = dict(obj.get('data_check') or {})
+        rec = {'instance': k, 'name': i.get('Title')}
+        if err: rec['contacts_error'] = err
+        changed = False
+        if atera_linked(i) and cby is not None:
+            c = (cby or {}).get(str(atera_info(i)[0]))
+            if c is not None:
+                try:
+                    mc = atera_main_contact_fill(g, k, i, c, dry_run=dry_run)
+                    if mc: rec['main_contact'] = mc['main_contact']; rec['main_contact_rule'] = mc['rule']; rec['main_contact_outcome'] = mc['outcome']
+                except (Exception, SystemExit) as e: rec['main_contact_error'] = str(e)[:120]
+                if step_on and items:
+                    newc = {'total': c['total'], 'primary': c['primary'], 'checked_at': now()}
+                    if c.get('pick'): newc['main_contact'] = 'primary' if c['pick'].get('primary') else 'first'
+                    old = dc.get('contacts') or {}
+                    if old.get('total') != c['total'] or old.get('primary') != c['primary'] or old.get('main_contact') != newc.get('main_contact'):
+                        dc['contacts'] = newc; changed = True
+                    if c['total'] >= 1 and state.get('contacts') not in ('done', 'skipped'):
+                        state['contacts'] = 'done'; changed = True; rec['contacts_ticked'] = True
+        if step_on and items:
+            patch = {}
+            data_apply_status(patch, s, items, state)
+            if patch.get('Status') and patch['Status'] != (s.get('Status') or 'todo'): rec['status'] = patch['Status']
+            if changed or 'Status' in patch:
+                rec['outcome'] = 'would_update' if dry_run else 'updated'
+                if not dry_run:
+                    def mut(o, c, ticked=bool(rec.get('contacts_ticked')), cinfo=dc.get('contacts'), items=items):
+                        ck = dict(o.get('checklist') or {})
+                        if ticked and ck.get('contacts') not in ('done', 'skipped'): ck['contacts'] = 'done'
+                        o['checklist'] = ck
+                        if cinfo: o['data_check'] = dict(o.get('data_check') or {}, contacts=cinfo)
+                        p = {}; data_apply_status(p, c, items, ck); p.update(UpdatedByName=WHO, UpdatedAtIso=now()); return p
+                    _data_write(g, k, mut, 'Atera data: ' + ('Contacts ticked (Atera has a contact for this client)' if rec.get('contacts_ticked') else 'status follows the checklist') + (f" -> {rec['status']}" if rec.get('status') else ''))
+        if len(rec) > 2: out.append(rec)
+    return out
+
+
+def _data_in_business_hours(dt=None):
+    import zoneinfo
+    t = (dt or datetime.datetime.now(datetime.timezone.utc)).astimezone(zoneinfo.ZoneInfo('America/New_York'))
+    lo, hi = (os.environ.get('ONB_DATA_CHECK_HOURS') or '9-17').split('-')
+    return t.weekday() < 5 and int(lo) <= t.hour < int(hi)
+
+
+DATA_MIN_GAP_HOURS = float(os.environ.get('ONB_DATA_CHECK_MIN_HOURS') or 6)
+DATA_MAX_QUEUED_PER_CYCLE = int(os.environ.get('ONB_DATA_CHECK_MAX_PER_CYCLE') or 2)
+
+
+def atera_data_auto_queue(g, dry_run=False, force_hours=False):
+    """Queue the browser check sparingly (it costs a runner browser run): at most every 6 hours (ONB_DATA_CHECK_MIN_HOURS; inside Mon-Fri 09-17 ET that is at most 2 runs a business day)
+    per ACTIVE client that is not finished (a Done step is never re-queued automatically; the button still works)
+    (not archived, auto-run on, Atera linked, nc-3.handoff done = the IT document is filed so passwords are being entered, nc-3.data not done / N/A / failed /
+    already queued), only in business hours (Mon-Fri 09-17 America/New_York), and at most ONB_DATA_CHECK_MAX_PER_CYCLE (2) clients per watcher round so a batch never
+    floods the runner. The 'Check Atera data now' button in the guide is not limited by any of this."""
+    out = []
+    if not (force_hours or _data_in_business_hours()): return out
+    insts = {x['OnbInstanceId']: x for x in g.items('instances')}
+    allrows = {}
+    for r in g.items('steps'): allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
+    cand = []
+    for k, i in insts.items():
+        if i.get('Archived') or i.get('Track') != 'new-client' or not auto_run_enabled(i) or not atera_linked(i): continue
+        rows = allrows.get(k, {}); s = rows.get(DATA_CHECK_STEP)
+        if not s or (s.get('Status') or 'todo') in ('done', 'skipped', 'needs_input') or (s.get('BotQueue') or '') in ('queued', 'running', 'paused'): continue
+        if not status_complete('nc-3.handoff', row=rows.get('nc-3.handoff')) or 'nc-3.handoff' not in rows: continue
+        obj = parse_detail_obj(s)
+        stamps = [(obj.get('data_check') or {}).get('checked_at'), obj.get('auto_queued_at'), (obj.get('check_request') or {}).get('at'), (obj.get('data_check') or {}).get('last_error_at')]
+        last = max([t for t in (parse_iso_dt(x or '') for x in stamps) if t], default=None)
+        gap = max(DATA_MIN_GAP_HOURS, 24) if (s.get('BotQueue') or '') == 'failed' else DATA_MIN_GAP_HOURS   # a failed run (e.g. Atera signed out) is retried only after a day
+        if last and now_dt() - last < datetime.timedelta(hours=gap): continue
+        cand.append((last or datetime.datetime(2000, 1, 1, tzinfo=datetime.timezone.utc), k))
+    for _t, k in sorted(cand)[:DATA_MAX_QUEUED_PER_CYCLE]:
+        out.append({'instance': k, 'name': insts[k].get('Title'), 'outcome': 'would_queue' if dry_run else 'queued'})
+        if dry_run: continue
+        def mut(o, c): o['auto_queued_at'] = now(); return {'BotQueue': 'queued', 'UpdatedByName': WHO, 'UpdatedAtIso': now()}
+        _data_write(g, k, mut, 'Atera data check auto-queued (recurring, business hours, at most every 6 h)')
+    return out
+
+
+def atera_data_apply_cmd(g, iid, found=None, fail=None, dry_run=False):
+    """After the RUNNER read the customer's Passwords tab in the browser: tick the matching password items and finish the check.
+    found = list of {"name": <Name column>, "username": <Username column>} (a {"entries": [...]} wrapper is accepted). ANY other key (password, pass, secret, ...) is DISCARDED
+    unread and counted, never stored or printed. Matching is a keyword map on name + username (see DATA_PW_RULES); only items still open are ticked, never unticked, and an N/A
+    item stays N/A. Writes Detail.data_check (counts and item ids only), Status partial/done from the checklist, queue completed.
+    --fail "reason" (e.g. Atera browser sign-in needed): nothing is ticked; queue 'failed' with the reason, status unchanged, so the button retries it at once; the automatic schedule retries a failed check after 24 h."""
+    i = instance(g, iid); s = step(g, iid, DATA_CHECK_STEP)
+    items = atera_data_def(g, i, s); ids = {it['id'] for it in items}
+    if fail is not None:
+        if not dry_run:
+            def mut(o, c):
+                o['data_check'] = dict(o.get('data_check') or {}, last_error=fail[:200], last_error_at=now()); return {'BotQueue': 'failed', 'BotResult': 'Atera data check did not run: ' + fail[:200], 'UpdatedByName': WHO, 'UpdatedAtIso': now()}
+            _data_write(g, iid, mut, 'Atera data check failed: ' + fail[:160])
+        return {'ok': False, 'instance': iid, 'failed': fail[:200]}
+    raw = found
+    if isinstance(raw, dict): raw = raw.get('entries', [])
+    if not isinstance(raw, list): return {'ok': False, 'instance': iid, 'reason': '--found must be a JSON list of {"name","username"} objects'}
+    entries, dropped = [], set()
+    for e in raw:
+        if not isinstance(e, dict): continue
+        for key in e:
+            if key not in ('name', 'title', 'username', 'user', 'login'): dropped.add(str(key)[:20])
+        entries.append((str(e.get('name') or e.get('title') or '')[:200], str(e.get('username') or e.get('user') or e.get('login') or '')[:200]))
+    matched = {}
+    for nm, un in entries:
+        for item in data_match_entry(nm, un):
+            if item in ids: matched[item] = matched.get(item, 0) + 1
+    unmatched = sum(1 for nm, un in entries if not [x for x in data_match_entry(nm, un) if x in ids])
+    state0 = checklist_state_map(s)
+    newly = [it for it in matched if state0.get(it) not in ('done', 'skipped')]
+    res = {'ok': True, 'instance': iid, 'entries_seen': len(entries), 'matched_items': sorted(matched), 'newly_ticked': sorted(newly), 'unmatched_entries': unmatched,
+           'discarded_keys': sorted(dropped), 'dry_run': dry_run}
+    if dropped: res['warning'] = 'extra keys were supplied and discarded unread (never pass password values); call with only name and username'
+    if dry_run: return res
+    final = {}
+    def mut(o, c):
+        ck = dict(o.get('checklist') or {})
+        for it in matched:
+            if ck.get(it) not in ('done', 'skipped'): ck[it] = 'done'
+        o['checklist'] = ck
+        dc = dict(o.get('data_check') or {}); dc.pop('last_error', None); dc.pop('last_error_at', None)
+        dc.update(checked_at=now(), by=WHO, source='Atera Passwords tab (names and usernames only)', passwords={'entries_seen': len(entries), 'matched': matched, 'unmatched': unmatched})
+        o['data_check'] = dc; o.pop('check_request', None)
+        p = {'BotQueue': 'completed', 'UpdatedByName': WHO, 'UpdatedAtIso': now()}
+        new = data_apply_status(p, c, items, ck); final['status'] = new or (c.get('Status') or 'todo'); final['result'] = p.get('BotResult'); return p
+    _data_write(g, iid, mut, f"Atera data check: {len(entries)} Passwords entries seen, {len(newly)} item(s) ticked ({', '.join(sorted(newly)) or 'none'}); status {final.get('status')}")
+    res.update(status=final.get('status'), result=final.get('result')); return res
+
+
 def cynet_script_ready(iid):
     base = pathlib.Path(os.environ.get('CYNET_SECRETS_DIR') or '/workspace/onboarding/state/secrets')
     try: return (base / f'{iid}-cynet-install').stat().st_size > 0
@@ -2236,6 +2590,8 @@ def discover_atera_endpoints(g, force=False, dry_run=False):
             out['clients'].append(rec)
         except (Exception, SystemExit) as e:
             rec['outcome'] = 'error: ' + str(e)[:200]; out['errors'].append(rec)
+    try: out['atera_data'] = atera_data_sync(g, dry_run=dry_run, fresh=True)   # contacts (tick + main contact) ride the same hour; one bulk /contacts read, skipped when nobody needs it
+    except (Exception, SystemExit) as e: out['atera_data_error'] = str(e)[:160]
     if not dry_run:
         st['last_run'] = now(); _disc_save(st)
     out['ok'] = not out['errors']
@@ -2414,8 +2770,8 @@ def set_status_cmd(g, A):
         i = instance(g, A.instance); d = detail(catalog(), i.get('Track'), s, legacy_catalog()); man = step_is_manual(i, s, d)
         if man and A.queue in ('queued', 'running'):
             raise SystemExit(f"refused: {A.step} is a manual step (a person does it; all client emails are sent by hand). The bot never queues or starts it.")
-        if A.status == 'partial' and A.step not in PARTIAL_OK_STEPS:
-            raise SystemExit(f"refused: only nc-4.2 and nc-3.agents may be marked partial (a partial agent check counts as complete). Use done or skipped (N/A).")
+        if A.status == 'partial' and A.step not in PARTIAL_COMPLETE:
+            raise SystemExit(f"refused: only nc-4.2, nc-3.agents and nc-3.data may be marked partial (a partial check counts as complete). Use done or skipped (N/A).")
         gi = gate_info(g, i, s, d, man, catalog()); gated = gi['gate'] and not s.get('Approved')
         if A.status == 'done' and A.step == CYNET_PUSH_STEP and cynet_manual(i) and not checklist_def(d, s, i):
             raise SystemExit("refused: this client's Cynet install is MANUAL and the Atera machine list is not on the step yet (cynet-manual-sync adds it); Grokbot never marks it done itself.")
@@ -2636,6 +2992,9 @@ def main():
     a = sp.add_parser('cynet-manual-sync'); a.add_argument('--instance', default=None); a.add_argument('--dry-run', action='store_true')
     a = sp.add_parser('discover-atera-endpoints'); a.add_argument('--force', action='store_true', help='run now even if the hourly interval has not passed'); a.add_argument('--dry-run', action='store_true')
     a = sp.add_parser('cynet-finish'); a.add_argument('instance'); a.add_argument('--apply', action='store_true', help='mark nc-3.1 done: Group #id; install script ready')
+    a = sp.add_parser('atera-data-apply'); a.add_argument('instance'); a.add_argument('--found', default=None, help='JSON list of {"name","username"} read from the Passwords tab (never passwords)'); a.add_argument('--found-file', default=None); a.add_argument('--fail', default=None, help='the browser check could not run (reason)'); a.add_argument('--dry-run', action='store_true')
+    a = sp.add_parser('atera-data-sync'); a.add_argument('--instance', default=''); a.add_argument('--dry-run', action='store_true'); a.add_argument('--fresh', action='store_true', help='re-read Atera contacts now')
+    a = sp.add_parser('atera-data-queue'); a.add_argument('--dry-run', action='store_true'); a.add_argument('--any-hour', action='store_true', help='ignore business hours')
     a = sp.add_parser('cynet-push-done'); a.add_argument('instance'); a.add_argument('--machine', action='append', help='machine(s) actually dispatched (default: the request\'s current targets)'); a.add_argument('--fail', help='the push could not run (reason, e.g. Atera browser signed out)')
     a = sp.add_parser('cynet-push'); a.add_argument('instance'); a.add_argument('mode', choices=['on', 'off'])
     a = sp.add_parser('cynet-retrigger'); a.add_argument('--instance', default=None); a.add_argument('--dry-run', action='store_true')
@@ -2680,6 +3039,11 @@ def main():
             if ck:
                 row['checklist'] = ck['items']
                 row['checklist_open'] = ck['open']
+            if s.get('StepId') == DATA_CHECK_STEP:
+                cid0 = atera_info(i)[0]; st0 = checklist_state_map(s)
+                row['atera_data_check'] = {'url': f'https://app.atera.com/new/customer/{cid0}', 'tab': 'Passwords', 'read_columns': ['Name', 'Username'], 'never_read': ['Password', 'any reveal / show / copy button'],
+                    'open_items': [it['id'] for it in checklist_def(d, s, i) if it['id'] != 'contacts' and st0.get(it['id']) not in ('done', 'skipped')],
+                    'then': f'botctl atera-data-apply {i["OnbInstanceId"]} --found \'[{{"name":"...","username":"..."}}]\'   (or --fail "reason")'}
             if s.get('StepId') == CYNET_PUSH_STEP and cynet_push_request(s):
                 row['on_demand_push'] = {k: cynet_push_request(s).get(k) for k in ('id', 'scope', 'devices', 'by', 'at')}
                 row['on_demand_push']['how'] = 'ON-DEMAND (a person confirmed it in the guide; works with the toggle Off). Run: botctl cynet-targets <instance> (only the requested devices Atera still shows and Cynet does not), push ONLY those through Atera, then botctl cynet-push-done <instance> (or --fail "reason").'
@@ -2765,6 +3129,16 @@ def main():
         out = cynet_manual_sync(g, iid=(A.instance or None), dry_run=A.dry_run, fresh=True)
     elif A.cmd == 'discover-atera-endpoints':
         out = discover_atera_endpoints(g, force=bool(A.force), dry_run=A.dry_run)
+    elif A.cmd == 'atera-data-apply':
+        fnd = None
+        if A.fail is None:
+            try: fnd = json.loads(pathlib.Path(A.found_file).read_text() if A.found_file else (A.found or '[]'))
+            except Exception as e: raise SystemExit('--found is not valid JSON: ' + str(e)[:80])
+        out = atera_data_apply_cmd(g, A.instance, found=fnd, fail=A.fail, dry_run=A.dry_run)
+    elif A.cmd == 'atera-data-sync':
+        out = {'ok': True, 'dry_run': A.dry_run, 'clients': atera_data_sync(g, iid=(A.instance or None), dry_run=A.dry_run, fresh=A.fresh)}
+    elif A.cmd == 'atera-data-queue':
+        out = {'ok': True, 'dry_run': A.dry_run, 'queued': atera_data_auto_queue(g, dry_run=A.dry_run, force_hours=A.any_hour)}
     elif A.cmd == 'cynet-push-done':
         out = cynet_push_done_cmd(g, A.instance, machines=A.machine, fail=A.fail)
     elif A.cmd == 'cynet-finish':
