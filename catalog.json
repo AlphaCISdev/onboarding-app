@@ -1074,6 +1074,12 @@
        "na_hint": "Ticked automatically from the Atera API (every hour). N/A only if this client truly has no contact."
       },
       {
+       "id": "attachments",
+       "label": "Attachments: at least one file is on the client's Atera Attachments tab",
+       "group": "Atera data",
+       "na_hint": "N/A if this client has no files to attach (e.g. no IT Information Document)."
+      },
+      {
        "id": "pw-m365",
        "label": "Password entry: Microsoft 365 / Office 365 admin",
        "group": "Atera data",
@@ -1108,18 +1114,20 @@
       "PARALLEL CHECK (like the agent checks, but it needs the box browser): it waits only for the Atera customer link, no later step or section waits for it, and Partial counts as complete. Status follows the checklist: Partial while some items are ticked or N/A, Done when every item is ticked or N/A.",
       "Contacts are checked by the hourly Atera discovery through the Atera API (GET /contacts filtered by the customer: at least one contact ticks the item, and a blank main-contact line is filled from the contact marked as the contact person, else the first one). Read-only: nothing is created in Atera. You do not do this one.",
       "Passwords: Atera has no passwords API. Open https://app.atera.com/new/customer/<AteraCustomerId> in the signed-in Atera browser session and click the Passwords tab (the URL does not change when the tab changes). Read ONLY the Name and Username columns of the entries. NEVER read, reveal, copy, type, log or store the Password column, and never click a show / reveal / copy button.",
-      "Then run: botctl atera-data-apply <instance> --found '[{\"name\":\"<Name>\",\"username\":\"<Username>\"}, ...]'. It matches the entries to the expected items with a keyword map (m365 / office / o365 / onmicrosoft -> M365 admin; firewall / fortigate / sonicwall / meraki / unifi -> firewall; nas / synology / qnap / server -> NAS or server; domain admin / administrator / AD -> domain admin; wifi / ssid / wireless -> Wi-Fi), ticks the matched items, sets Partial or Done, and writes counts and item ids only. Pass no password values: any other key is discarded.",
+      "Attachments: in the same browser run, click the Attachments tab of the same customer page and count the files listed. Report the COUNT only: never read, download, open or store file names or contents. Atera has no attachments API for customers.",
+      "Then run: botctl atera-data-apply <instance> --found '[{\"name\":\"<Name>\",\"username\":\"<Username>\"}, ...]' --attachments <count>. The Attachments item is ticked when the count is at least 1 (the count is stored, nothing else). It matches the entries to the expected items with a keyword map (m365 / office / o365 / onmicrosoft -> M365 admin; firewall / fortigate / sonicwall / meraki / unifi -> firewall; nas / synology / qnap / server -> NAS or server; domain admin / administrator / AD -> domain admin; wifi / ssid / wireless -> Wi-Fi), ticks the matched items, sets Partial or Done, and writes counts and item ids only. Pass no password values: any other key is discarded.",
       "Signed out of Atera: do not try to sign in. Run botctl atera-data-apply <instance> --fail 'Atera browser sign-in needed' and carry on with other work.",
       "This check is queued by the 'Check Atera data now' button, and automatically every 6 hours at most (Mon-Fri 9-17 ET, so at most twice a day) per unfinished client once the IT Information Document is filed (nc-3.handoff done). A failed run (for example signed out) is retried after 24 hours. Do not re-queue it yourself."
      ],
      "inputs": [
       "atera_customer_id"
      ],
-     "done": "Every item is ticked or N/A: at least one contact is in Atera and the expected password entries (names only) exist on the customer's Atera Passwords tab.",
+     "done": "Every item is ticked or N/A: at least one contact is in Atera, at least one file is on the customer's Atera Attachments tab, and the expected password entries (names only) exist on the customer's Atera Passwords tab.",
      "human": "The team enters the credentials from the IT Information Document into Atera Passwords (nc-3.6, by hand). This step only checks that they are there, by title and username; it never sees a password. You can also tick any item by hand, or mark it N/A.",
      "guide": [
       "Atera > Customers > the client > Passwords: add an entry for each expected item (Microsoft 365 admin, firewall, NAS or server, domain admin, Wi-Fi) with a recognisable Name, e.g. 'Microsoft 365 admin', 'SonicWall firewall', 'Synology NAS', 'Domain admin', 'Office Wi-Fi'.",
-      "Click 'Check Atera data now' to have Grokbot re-read the Passwords tab (names and usernames only).",
+      "Atera > Customers > the client > Attachments: upload the client's files (IT Information Document and so on). Grokbot counts them; one or more files ticks the Attachments item.",
+      "Click 'Check Atera data now' to have Grokbot re-read the Passwords tab (names and usernames only) and count the Attachments tab.",
       "Tick an item by hand if the entry exists under a name Grokbot did not recognise, or mark it N/A if the client does not have that system."
      ],
      "depends": [

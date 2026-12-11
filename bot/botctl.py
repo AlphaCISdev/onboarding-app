@@ -128,7 +128,7 @@ Commands:
                                             Machines pushed to in the last 12 hours are left out (recently_pushed); --mark-pushed records the returned targets after the install was dispatched.
   cynet-finish INSTANCE [--apply]          nc-3.1 completion: confirm the Cynet group (exact Atera name), generate its install command into the box-only secrets file (never printed,
                                             whatever the push mode), then with --apply mark nc-3.1 done 'Group #id; install script ready'. No Atera 'Cynet Token' field.
-  atera-data-apply INSTANCE --found '[{"name":..,"username":..}]' | --fail REASON   NB-44 nc-3.data: after the runner read the customer's Atera Passwords tab (Name + Username only, never
+  atera-data-apply INSTANCE [--found '[{"name":..,"username":..}]'] [--attachments N] | --fail REASON   NB-44 nc-3.data: after the runner read the customer's Atera Passwords tab (Name + Username only, never
                                             the password column), tick the matching password items (keyword map), set partial/done, write counts only. --dry-run shows the match.
   atera-data-sync [--instance ID] [--dry-run] [--fresh]   tick Contacts from the Atera API (at least one contact) and fill a blank main-contact line from it and keep nc-3.data's status in line with its checklist (the watcher does this each round)
   atera-data-queue [--dry-run] [--any-hour]   queue the browser check: every 6 h (business hours) per active unfinished client, max 2 per round (auto-queue does this too)
@@ -2370,7 +2370,7 @@ def atera_data_auto_queue(g, dry_run=False, force_hours=False):
     return out
 
 
-def atera_data_apply_cmd(g, iid, found=None, fail=None, dry_run=False):
+def atera_data_apply_cmd(g, iid, found=None, fail=None, dry_run=False, attachments=None):
     """After the RUNNER read the customer's Passwords tab in the browser: tick the matching password items and finish the check.
     found = list of {"name": <Name column>, "username": <Username column>} (a {"entries": [...]} wrapper is accepted). ANY other key (password, pass, secret, ...) is DISCARDED
     unread and counted, never stored or printed. Matching is a keyword map on name + username (see DATA_PW_RULES); only items still open are ticked, never unticked, and an N/A
@@ -2384,11 +2384,14 @@ def atera_data_apply_cmd(g, iid, found=None, fail=None, dry_run=False):
                 o['data_check'] = dict(o.get('data_check') or {}, last_error=fail[:200], last_error_at=now()); return {'BotQueue': 'failed', 'BotResult': 'Atera data check did not run: ' + fail[:200], 'UpdatedByName': WHO, 'UpdatedAtIso': now()}
             _data_write(g, iid, mut, 'Atera data check failed: ' + fail[:160])
         return {'ok': False, 'instance': iid, 'failed': fail[:200]}
-    raw = found
+    if attachments is not None and (isinstance(attachments, bool) or not isinstance(attachments, int) or attachments < 0):
+        return {'ok': False, 'instance': iid, 'reason': '--attachments must be a whole number of files (0 or more)'}
+    if found is None and attachments is None: found = []
+    raw = found; pw_read = found is not None
     if isinstance(raw, dict): raw = raw.get('entries', [])
-    if not isinstance(raw, list): return {'ok': False, 'instance': iid, 'reason': '--found must be a JSON list of {"name","username"} objects'}
+    if pw_read and not isinstance(raw, list): return {'ok': False, 'instance': iid, 'reason': '--found must be a JSON list of {"name","username"} objects'}
     entries, dropped = [], set()
-    for e in raw:
+    for e in (raw if pw_read else []):
         if not isinstance(e, dict): continue
         for key in e:
             if key not in ('name', 'title', 'username', 'user', 'login'): dropped.add(str(key)[:20])
@@ -2398,10 +2401,13 @@ def atera_data_apply_cmd(g, iid, found=None, fail=None, dry_run=False):
         for item in data_match_entry(nm, un):
             if item in ids: matched[item] = matched.get(item, 0) + 1
     unmatched = sum(1 for nm, un in entries if not [x for x in data_match_entry(nm, un) if x in ids])
+    att_tick = attachments is not None and attachments >= 1 and 'attachments' in ids
     state0 = checklist_state_map(s)
     newly = [it for it in matched if state0.get(it) not in ('done', 'skipped')]
-    res = {'ok': True, 'instance': iid, 'entries_seen': len(entries), 'matched_items': sorted(matched), 'newly_ticked': sorted(newly), 'unmatched_entries': unmatched,
+    if att_tick and state0.get('attachments') not in ('done', 'skipped'): newly.append('attachments')
+    res = {'ok': True, 'instance': iid, 'entries_seen': len(entries) if pw_read else None, 'matched_items': sorted(matched), 'newly_ticked': sorted(newly), 'unmatched_entries': unmatched,
            'discarded_keys': sorted(dropped), 'dry_run': dry_run}
+    if attachments is not None: res['attachments_count'] = attachments
     if dropped: res['warning'] = 'extra keys were supplied and discarded unread (never pass password values); call with only name and username'
     if dry_run: return res
     final = {}
@@ -2409,13 +2415,16 @@ def atera_data_apply_cmd(g, iid, found=None, fail=None, dry_run=False):
         ck = dict(o.get('checklist') or {})
         for it in matched:
             if ck.get(it) not in ('done', 'skipped'): ck[it] = 'done'
+        if att_tick and ck.get('attachments') not in ('done', 'skipped'): ck['attachments'] = 'done'
         o['checklist'] = ck
         dc = dict(o.get('data_check') or {}); dc.pop('last_error', None); dc.pop('last_error_at', None)
-        dc.update(checked_at=now(), by=WHO, source='Atera Passwords tab (names and usernames only)', passwords={'entries_seen': len(entries), 'matched': matched, 'unmatched': unmatched})
+        if pw_read: dc.update(passwords={'entries_seen': len(entries), 'matched': matched, 'unmatched': unmatched}, source='Atera Passwords tab (names and usernames only) and Attachments tab (count only)')
+        if attachments is not None: dc['attachments'] = {'count': attachments, 'checked_at': now()}
+        dc.update(checked_at=now(), by=WHO)
         o['data_check'] = dc; o.pop('check_request', None)
         p = {'BotQueue': 'completed', 'UpdatedByName': WHO, 'UpdatedAtIso': now()}
         new = data_apply_status(p, c, items, ck); final['status'] = new or (c.get('Status') or 'todo'); final['result'] = p.get('BotResult'); return p
-    _data_write(g, iid, mut, f"Atera data check: {len(entries)} Passwords entries seen, {len(newly)} item(s) ticked ({', '.join(sorted(newly)) or 'none'}); status {final.get('status')}")
+    _data_write(g, iid, mut, f"Atera data check: {str(len(entries)) + ' Passwords entries seen' if pw_read else 'Passwords tab not read'}{', Attachments tab ' + str(attachments) + ' file(s)' if attachments is not None else ''}, {len(newly)} item(s) ticked ({', '.join(sorted(newly)) or 'none'}); status {final.get('status')}")
     res.update(status=final.get('status'), result=final.get('result')); return res
 
 
@@ -2992,7 +3001,7 @@ def main():
     a = sp.add_parser('cynet-manual-sync'); a.add_argument('--instance', default=None); a.add_argument('--dry-run', action='store_true')
     a = sp.add_parser('discover-atera-endpoints'); a.add_argument('--force', action='store_true', help='run now even if the hourly interval has not passed'); a.add_argument('--dry-run', action='store_true')
     a = sp.add_parser('cynet-finish'); a.add_argument('instance'); a.add_argument('--apply', action='store_true', help='mark nc-3.1 done: Group #id; install script ready')
-    a = sp.add_parser('atera-data-apply'); a.add_argument('instance'); a.add_argument('--found', default=None, help='JSON list of {"name","username"} read from the Passwords tab (never passwords)'); a.add_argument('--found-file', default=None); a.add_argument('--fail', default=None, help='the browser check could not run (reason)'); a.add_argument('--dry-run', action='store_true')
+    a = sp.add_parser('atera-data-apply'); a.add_argument('instance'); a.add_argument('--found', default=None, help='JSON list of {"name","username"} read from the Passwords tab (never passwords)'); a.add_argument('--found-file', default=None); a.add_argument('--attachments', type=int, default=None, help='number of files on the customer Attachments tab (count only, never names); may be given with --found or alone'); a.add_argument('--fail', default=None, help='the browser check could not run (reason)'); a.add_argument('--dry-run', action='store_true')
     a = sp.add_parser('atera-data-sync'); a.add_argument('--instance', default=''); a.add_argument('--dry-run', action='store_true'); a.add_argument('--fresh', action='store_true', help='re-read Atera contacts now')
     a = sp.add_parser('atera-data-queue'); a.add_argument('--dry-run', action='store_true'); a.add_argument('--any-hour', action='store_true', help='ignore business hours')
     a = sp.add_parser('cynet-push-done'); a.add_argument('instance'); a.add_argument('--machine', action='append', help='machine(s) actually dispatched (default: the request\'s current targets)'); a.add_argument('--fail', help='the push could not run (reason, e.g. Atera browser signed out)')
@@ -3041,9 +3050,10 @@ def main():
                 row['checklist_open'] = ck['open']
             if s.get('StepId') == DATA_CHECK_STEP:
                 cid0 = atera_info(i)[0]; st0 = checklist_state_map(s)
-                row['atera_data_check'] = {'url': f'https://app.atera.com/new/customer/{cid0}', 'tab': 'Passwords', 'read_columns': ['Name', 'Username'], 'never_read': ['Password', 'any reveal / show / copy button'],
+                row['atera_data_check'] = {'url': f'https://app.atera.com/new/customer/{cid0}', 'tabs': ['Passwords', 'Attachments'], 'tab': 'Passwords', 'read_columns': ['Name', 'Username'], 'never_read': ['Password', 'any reveal / show / copy button', 'attachment file names or contents'],
+                    'read_attachments': 'Open the Attachments tab on the same customer page and count the files listed. Report the COUNT only.',
                     'open_items': [it['id'] for it in checklist_def(d, s, i) if it['id'] != 'contacts' and st0.get(it['id']) not in ('done', 'skipped')],
-                    'then': f'botctl atera-data-apply {i["OnbInstanceId"]} --found \'[{{"name":"...","username":"..."}}]\'   (or --fail "reason")'}
+                    'then': f'botctl atera-data-apply {i["OnbInstanceId"]} --found \'[{{"name":"...","username":"..."}}]\' --attachments <count>   (--attachments may be left out if the tab could not be read; or --fail "reason")'}
             if s.get('StepId') == CYNET_PUSH_STEP and cynet_push_request(s):
                 row['on_demand_push'] = {k: cynet_push_request(s).get(k) for k in ('id', 'scope', 'devices', 'by', 'at')}
                 row['on_demand_push']['how'] = 'ON-DEMAND (a person confirmed it in the guide; works with the toggle Off). Run: botctl cynet-targets <instance> (only the requested devices Atera still shows and Cynet does not), push ONLY those through Atera, then botctl cynet-push-done <instance> (or --fail "reason").'
@@ -3134,7 +3144,8 @@ def main():
         if A.fail is None:
             try: fnd = json.loads(pathlib.Path(A.found_file).read_text() if A.found_file else (A.found or '[]'))
             except Exception as e: raise SystemExit('--found is not valid JSON: ' + str(e)[:80])
-        out = atera_data_apply_cmd(g, A.instance, found=fnd, fail=A.fail, dry_run=A.dry_run)
+        if A.fail is None and A.found is None and not A.found_file and A.attachments is not None: fnd = None   # --attachments alone: the Passwords tab was not read
+        out = atera_data_apply_cmd(g, A.instance, found=fnd, fail=A.fail, dry_run=A.dry_run, attachments=A.attachments)
     elif A.cmd == 'atera-data-sync':
         out = {'ok': True, 'dry_run': A.dry_run, 'clients': atera_data_sync(g, iid=(A.instance or None), dry_run=A.dry_run, fresh=A.fresh)}
     elif A.cmd == 'atera-data-queue':

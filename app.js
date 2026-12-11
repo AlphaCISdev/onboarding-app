@@ -635,13 +635,14 @@ function ateraDataState(I) {
 function ateraDataPanelHtml(I, v) {
   const A = ateraDataState(I); if (!A.s) return '';
   const items = checklistItems(v), st = checklistState(A.s), done = items.filter(it => st[it.id] === 'done').length, na = items.filter(it => st[it.id] === 'skipped').length;
-  const c = A.check, pw = c.passwords || {}, ct = c.contacts || {};
+  const c = A.check, pw = c.passwords || {}, ct = c.contacts || {}, at = c.attachments || {};
   const when = c.checked_at ? `Passwords tab last read ${esc(fmtSeen(c.checked_at) || '')} (${esc(String(pw.entries_seen != null ? pw.entries_seen : 0))} entr${pw.entries_seen === 1 ? 'y' : 'ies'} seen, names and usernames only).` : 'The Passwords tab has not been read yet.';
+  const att = at.count != null ? ` Attachments tab: ${esc(String(at.count))} file${at.count === 1 ? '' : 's'} (count only).` : '';
   const cont = ct.total != null ? ` Atera lists ${esc(String(ct.total))} contact${ct.total === 1 ? '' : 's'}, ${esc(String(ct.primary || 0))} marked as the contact person.${ct.main_contact ? ' The main contact line was filled from ' + (ct.main_contact === 'primary' ? 'the one marked as the contact person' : 'the first contact listed (none is marked)') + '.' : ''}` : '';
   const err = A.s.botQueue === 'failed' ? `<div class="sm"><span class="pill p-warn">Last check did not run</span> ${esc(String((A.s.botResult || '').replace(/^Atera data check did not run:\s*/, '')).slice(0, 160))}</div>` : '';
   const q = A.s.botQueue === 'queued' ? '<div class="sm"><span class="pill p-blue">Check queued</span> Grokbot reads the Passwords tab on its next cycle.</div>' : A.s.botQueue === 'running' ? '<div class="sm"><span class="pill p-blue">Checking</span> Grokbot is reading the Passwords tab.</div>' : '';
-  return `<div class="cpush adata"><div><button type="button" class="pri" data-adata="check"${A.why ? ' disabled' : ''} title="${esc(A.why || 'Queue a check: Grokbot reads this customer\'s Passwords tab in the browser (names and usernames only, never the passwords) and ticks what it finds')}">Check Atera data now</button> <span class="sm"><b>${done + na} of ${items.length}</b> items ticked or N/A${na ? ` (${na} N/A)` : ''}</span></div>`
-    + `<div class="sm mute">${A.why ? esc(A.why) + ' ' : ''}${when}${cont} Grokbot never sees a password. Contacts are re-checked every hour; the Passwords tab is re-read automatically at most every 6 hours (business hours) until every item is ticked or N/A.</div>${q}${err}</div>`;
+  return `<div class="cpush adata"><div><button type="button" class="pri" data-adata="check"${A.why ? ' disabled' : ''} title="${esc(A.why || 'Queue a check: Grokbot reads this customer\'s Passwords tab (names and usernames only, never the passwords) and counts the Attachments tab in the browser, and ticks what it finds')}">Check Atera data now</button> <span class="sm"><b>${done + na} of ${items.length}</b> items ticked or N/A${na ? ` (${na} N/A)` : ''}</span></div>`
+    + `<div class="sm mute">${A.why ? esc(A.why) + ' ' : ''}${when}${att}${cont} Grokbot never sees a password. Contacts are re-checked every hour; the Passwords and Attachments tabs are re-read automatically at most every 6 hours (business hours) until every item is ticked or N/A.</div>${q}${err}</div>`;
 }
 async function requestAteraDataCheck(I) {
   await act(async () => {
@@ -2124,9 +2125,9 @@ async function seedMock() {
   if (shot === 'atera-data') {
     ['nc-1.1', 'nc-1.2', 'nc-4.access', 'nc-2.1', 'nc-1.3', 'nc-1.4', 'nc-3.handoff'].forEach(s => set(s, {status: 'done'}));
     set('nc-3.6', {status: 'in_progress'});
-    set('nc-3.data', {status: 'partial', botQueue: 'completed', botResult: 'Atera data 3/6 (1 N/A)', updatedBy: 'Grokbot',
-      detail: {checklist: {contacts: 'done', 'pw-m365': 'done', 'pw-firewall': 'done', 'pw-wifi': 'skipped'},
-        data_check: {checked_at: '2026-12-11T14:40:00Z', by: 'Grok Bot', passwords: {entries_seen: 4, matched: {'pw-m365': 1, 'pw-firewall': 1}, unmatched: 2}, contacts: {total: 3, primary: 1, main_contact: 'primary', checked_at: '2026-12-11T14:00:00Z'}}}});
+    set('nc-3.data', {status: 'partial', botQueue: 'completed', botResult: 'Atera data 5/7 (1 N/A)', updatedBy: 'Grokbot',
+      detail: {checklist: {contacts: 'done', attachments: 'done', 'pw-m365': 'done', 'pw-firewall': 'done', 'pw-wifi': 'skipped'},
+        data_check: {checked_at: '2026-12-11T14:40:00Z', by: 'Grok Bot', passwords: {entries_seen: 4, matched: {'pw-m365': 1, 'pw-firewall': 1}, unmatched: 2}, contacts: {total: 3, primary: 1, main_contact: 'primary', checked_at: '2026-12-11T14:00:00Z'}, attachments: {count: 2, checked_at: '2026-12-11T14:40:00Z'}}}});
     S.store.db.instances[0].notes = (S.store.db.instances[0].notes || '').split('\n').filter(l => !/^(Contact|Primary contact|Primary contact email):/.test(l)).join('\n') + '\n[2026-12-11T14:00:00Z Grok Bot] Main contact from Atera (hourly check; read-only, nothing was created in Atera)\nContact: Dana Whitfield <dana@brightwater.example>\nPicked from 3 Atera contact(s): marked as the contact person in Atera.';
     S.open['st-accounts'] = true; S.open['t-nc-3.data'] = true;
     history.replaceState(null, '', location.pathname + location.search + '#' + id);
