@@ -585,6 +585,63 @@ def cynet_push_flag(i):
     return last == 'on'
 
 
+# ---------- Cynet group-name override (Allen approved Cynet-safe names, Dec 11 2026) ----------
+# Cynet rejects & , and ' in group names. When Allen approves a Cynet-safe name for a client, it is stored as an instance note line
+# "Cynet group name: <name> (approved by <who>)" (latest wins), the same way as the per-client push toggle. An override is honoured only
+# when it is the Atera customer name with just those characters removed or '&' written as 'and' (cynet_safe_equivalent), so it can never
+# point a client at another client's group. Without an override the group name is the exact Atera customer name, as before.
+CYNET_GROUP_NAME_RE = re.compile(r'Cynet group name:\s*(.+?)\s*$', re.I | re.M)
+CYNET_BAD_CHARS = "&,'\u2019"
+
+
+def cynet_group_override(i):
+    last = ''
+    for m in CYNET_GROUP_NAME_RE.finditer((i or {}).get('Notes') or ''):
+        last = re.sub(r'\s*\(approved by .*\)\s*$', '', m.group(1)).strip()
+    return last
+
+
+def _cynet_name_key(n):
+    n = (n or '').replace('&', ' and ')
+    n = ''.join(ch for ch in n if ch not in CYNET_BAD_CHARS)
+    return ' '.join(n.lower().split())
+
+
+def cynet_safe_equivalent(override, atera_name):
+    o = (override or '').strip()
+    return bool(o) and not any(ch in o for ch in CYNET_BAD_CHARS) and _cynet_name_key(o) == _cynet_name_key(atera_name)
+
+
+def cynet_group_name(i, atera_name):
+    """The Cynet group name for this onboarding: the approved override when there is a valid one, else the exact Atera customer name."""
+    o = cynet_group_override(i)
+    return o if o and atera_name and cynet_safe_equivalent(o, atera_name) else atera_name
+
+
+def cynet_group_name_cmd(g, iid, set_name=None, approved_by=None):
+    i = instance(g, iid)
+    atera_name = None
+    aid = atera_info(i)[0]
+    if aid and str(aid).isdigit():
+        import atera_write as W
+        try: _, cur = W.http('GET', f'/customers/{int(aid)}'); atera_name = (cur.get('CustomerName') or '').strip() or None
+        except (Exception, SystemExit): pass
+    atera_name = atera_name or i.get('Title')
+    if set_name is not None:
+        set_name = set_name.strip()
+        if not cynet_safe_equivalent(set_name, atera_name):
+            raise SystemExit(f"refused: {set_name!r} is not a Cynet-safe form of the Atera customer name {atera_name!r} (only &, comma and apostrophes may be removed, and '&' may be written 'and'). Nothing was stored.")
+        line = f'Cynet group name: {set_name} (approved by {approved_by or "Allen"})'
+        def go():
+            cur = instance(g, iid)
+            g.update('instances', cur, {'Notes': ((cur.get('Notes') or '').rstrip() + '\n' + f'[{now()} {WHO}] {line}').strip(), 'UpdatedByName': WHO, 'UpdatedAtIso': now()})
+        with_retry(go); event(g, iid, 'nc-3.1', line)
+        i = instance(g, iid)
+    o = cynet_group_override(i)
+    return {'ok': True, 'instance': iid, 'atera_name': atera_name, 'override': o or None,
+            'override_valid': bool(o) and cynet_safe_equivalent(o, atera_name), 'group_name': cynet_group_name(i, atera_name)}
+
+
 def cynet_manual(i):
     '''True = Cynet install is MANUAL for this client: Grokbot never pushes; nc-3.3 is one checklist box per Atera machine for the team. That is the case unless the master
     switch is on AND this client's toggle is On. Group creation and the install script (nc-3.1) are unaffected.'''
@@ -1861,10 +1918,11 @@ def _atera_counts(g, i):
     except Exception:
         out.update(recommended='needs_input', reason='atera_error', result='Could not read Atera agents.')
         return out
-    cynet_rows, cynet_why = cynet_group_hosts(name) if name else (None, 'no_atera_name')
+    gname = cynet_group_name(i, name) if name else name
+    cynet_rows, cynet_why = cynet_group_hosts(gname) if name else (None, 'no_atera_name')
     # Fall back to the count-only hook when the host list helper is missing (tests stub this).
     if cynet_why in ('cynet_hosts_not_implemented', 'cynet_api_missing', 'cynet_error'):
-        cynet_n, count_why = cynet_endpoint_count(name) if name else (None, cynet_why)
+        cynet_n, count_why = cynet_endpoint_count(gname) if name else (None, cynet_why)
         cynet_why = count_why
         cynet_rows = []
         cynet_known = count_why == 'ok'
@@ -2448,8 +2506,10 @@ def cynet_finish_cmd(g, iid, apply=False):
     import cynet_api as C
     buf = io.StringIO()
     try:
-        name = C.atera_customer(atera_info(i)[0])
+        atera_name = C.atera_customer(atera_info(i)[0])
+        name = cynet_group_name(i, atera_name)
         out['group_name'] = name
+        if name != atera_name: out['atera_name'] = atera_name; out['group_name_override'] = True
         class _A: parent_guid = None; clients_guid = None
         with contextlib.redirect_stdout(buf):
             path, gid = C.ensure_install_script(_A(), name, iid)
@@ -2927,6 +2987,7 @@ def existing_record_cmd(g, A):
         if aid and str(aid).isdigit():
             try: _, cur = W.http('GET', f'/customers/{int(aid)}'); name = (cur.get('CustomerName') or name).strip() or name   # the Cynet group is named exactly like the Atera customer
             except (Exception, SystemExit): pass
+        name = cynet_group_name(i, name)   # approved Cynet-safe name, when there is one
         records = [{'id': x.get('DbId'), 'name': x.get('Name') or '', 'domain': ''} for x in C.list_groups(argparse.Namespace(parent_guid=None, clients_guid=None))]
     elif system == 'quickbooks':
         src = A.candidates_file and pathlib.Path(A.candidates_file).read_text() or A.candidates or '[]'
@@ -3000,6 +3061,8 @@ def main():
     a.add_argument('--status', required=True, choices=['done', 'skipped', 'todo'])
     a = sp.add_parser('note'); a.add_argument('instance'); a.add_argument('step'); a.add_argument('text')
     a = sp.add_parser('create-instance'); a.add_argument('--name', required=True); a.add_argument('--track', required=True); a.add_argument('--atera', default=''); a.add_argument('--brand', default='Alpha CIS', choices=['Alpha CIS', 'Best Fit IT'])
+    a = sp.add_parser('cynet-group-name', help='show (or --set) the approved Cynet-safe group name override for one client, stored as an instance note line')
+    a.add_argument('instance'); a.add_argument('--set', dest='set_name', default=None); a.add_argument('--approved-by', default='Allen')
     sp.add_parser('archive').add_argument('instance')
     sp.add_parser('policy-check').add_argument('email')
     a = sp.add_parser('ticket-sync'); a.add_argument('instance', nargs='?', default=''); a.add_argument('--dry-run', action='store_true')
@@ -3122,6 +3185,7 @@ def main():
         label = with_retry(go)
         event(g, A.instance, A.step, f'checklist {A.item} → {label}')
         out = {'ok': True, 'step': A.step, 'item': A.item, 'status': A.status}
+    elif A.cmd == 'cynet-group-name': out = cynet_group_name_cmd(g, A.instance, A.set_name, A.approved_by)
     elif A.cmd == 'note':
         stamp = f"[{now()} {WHO}] {A.text}"
 

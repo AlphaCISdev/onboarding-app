@@ -242,6 +242,23 @@ def onboarding(instance, step_id):
                 requester=req, policy=botctl.policy(req, g))
 
 
+
+def approved_group_name(instance, atera_name):
+    """The group name this onboarding may use: the approved Cynet-safe override stored on the instance (botctl cynet-group-name --set), else the exact Atera name."""
+    try:
+        sys.path.insert(0, str(HERE)); import botctl
+        i = botctl.instance(botctl.Graph(), instance)
+        return botctl.cynet_group_name(i, atera_name)
+    except (Exception, SystemExit):
+        return atera_name
+
+
+def instance_group_name(instance):
+    """Group name for an instance, from its Atera customer (read-only)."""
+    ob = onboarding(instance, STEP)
+    if not ob['customer_id']: raise Fail(2, {'error': 'no_atera_customer', 'instance': instance})
+    return approved_group_name(instance, atera_customer(ob['customer_id']))
+
 def audit(rec):
     rec = dict(rec, ts=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z'))
     AUDIT.parent.mkdir(parents=True, exist_ok=True)
@@ -264,7 +281,12 @@ def checks(A):
     if not ob['customer_id']: bad.append(f'the onboarding has no Atera customer yet (state: {ob["atera_state"]}); finish nc-1.3 first')
     else:
         an = atera_customer(ob['customer_id']); res['atera_customer_name'] = an
-        if A.name != an: bad.append(f'name {A.name!r} is not EXACTLY the Atera customer name {an!r}')
+        want = approved_group_name(A.instance, an)
+        res['expected_group_name'] = want
+        if want != an: res['group_name_override'] = want
+        if A.name != want:
+            bad.append(f'name {A.name!r} is not EXACTLY the Atera customer name {an!r}' if want == an else
+                       f'name {A.name!r} is not the approved Cynet group name {want!r} for this client (Atera customer {an!r})')
     src = 'tick' if ob['approved'] else ('auto-policy' if ob['policy'].get('ok') else None)
     res['approval_source'] = src
     if not src: bad.append('no approval: the step is not ticked in the app and the requester is not covered by the auto-approval policy (' + ob['policy'].get('why', '') + ')')
@@ -359,8 +381,13 @@ def ensure_install_script(A, group_name, instance):
 
 
 def cmd_script(A):
-    p, gid = ensure_install_script(A, A.group_name, A.instance)
-    print(json.dumps({'ok': True, 'stored': str(p), 'group': A.group_name, 'group_id': gid, 'group_argument_verified': True, 'printed': False}, indent=1)); return 0
+    want = instance_group_name(A.instance)   # the approved Cynet-safe override, else the exact Atera customer name
+    if A.group_name not in (want,):
+        # tolerate the caller passing the Atera name when an override exists; refuse any other name
+        if approved_group_name(A.instance, A.group_name) != want or want == A.group_name:
+            raise Fail(2, {'error': 'name_mismatch', 'expected_group_name': want})
+    p, gid = ensure_install_script(A, want, A.instance)
+    print(json.dumps({'ok': True, 'stored': str(p), 'group': want, 'group_id': gid, 'group_argument_verified': True, 'printed': False}, indent=1)); return 0
 
 
 def main(argv=None):
@@ -369,13 +396,19 @@ def main(argv=None):
     ap.add_argument('--parent-guid', default=None, help='tenant GUID'); ap.add_argument('--clients-guid', default=None, help='AlphaCIS Clients site GUID')
     sp = ap.add_subparsers(dest='cmd', required=True)
     sp.add_parser('auth-check'); sp.add_parser('list-sites'); sp.add_parser('list-groups')
-    a = sp.add_parser('find-group'); a.add_argument('--name', required=True)
-    a = sp.add_parser('group-endpoint-count'); a.add_argument('--name', required=True)
-    a = sp.add_parser('group-hosts'); a.add_argument('--name', required=True)
+    a = sp.add_parser('find-group'); a.add_argument('--name', default=None, help='group name (or give --instance to use the client\'s approved group name)'); a.add_argument('--instance', default=None)
+    a = sp.add_parser('group-endpoint-count'); a.add_argument('--name', default=None, help='group name (or give --instance to use the client\'s approved group name)'); a.add_argument('--instance', default=None)
+    a = sp.add_parser('group-hosts'); a.add_argument('--name', default=None, help='group name (or give --instance to use the client\'s approved group name)'); a.add_argument('--instance', default=None)
     a = sp.add_parser('create-group'); a.add_argument('--name', required=True); a.add_argument('--instance', required=True); a.add_argument('--step', required=True)
     a = sp.add_parser('get-site-token'); a.add_argument('--instance', required=True)
     a = sp.add_parser('get-install-script'); a.add_argument('--group-name', required=True); a.add_argument('--instance', required=True)
     A = ap.parse_args(argv)
+    if A.cmd in ('find-group', 'group-endpoint-count', 'group-hosts'):
+        if not A.name and not A.instance: ap.error('--name or --instance is required')
+        if A.instance:
+            gn = instance_group_name(A.instance)
+            if A.name and A.name != gn: print(json.dumps({'ok': False, 'error': 'name_mismatch', 'expected_group_name': gn})); return 2
+            A.name = gn
     if A.cmd == 'auth-check':
         print(json.dumps({'ok': True, 'token_valid_minutes': token_minutes(login()), 'api_base': base()})); return 0
     if A.cmd == 'list-sites':
