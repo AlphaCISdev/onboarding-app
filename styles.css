@@ -81,7 +81,7 @@ tr.row { cursor: pointer; } tr.row:hover td { background: var(--soft); }
 table.mini td, table.mini th { padding: 6px 8px; font-size: 14px; }
 table.mini .r { white-space: nowrap; font-variant-numeric: tabular-nums; }
 
-/* per-machine Atera checklist on the agent-check step */
+/* per-machine Atera / Cynet checklist on the agent-check steps */
 .mach { margin-top: 4px; }
 .mach-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 0 0 8px; }
 .mach-head .mach-sum { margin: 0; }
@@ -238,7 +238,7 @@ label.check.simopt input { width: 16px; height: 16px; margin: 2px 0 0; flex: non
 button.bad, .primary.bad { border-color: var(--bad); color: var(--bad); }
 .primary.bad:not(:disabled) { background: var(--bad); color: #fff; }
 
-/* on-demand action panels */
+/* NB-43: on-demand Cynet push */
 .cpush{margin:8px 0 10px;padding:8px 10px;border:1px solid var(--line,#d7dde5);border-radius:8px;background:rgba(0,120,212,.05)}
 .cpush button.pri{font-weight:600}
 .cpush button[disabled]{opacity:.55;cursor:not-allowed}

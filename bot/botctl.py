@@ -162,12 +162,7 @@ GRAPH = 'https://graph.microsoft.com/v1.0'
 WHO = 'Grok Bot'
 STATUSES = ['todo', 'in_progress', 'needs_input', 'partial', 'done', 'skipped']
 COMPLETE = ('done', 'skipped')  # N/A. A partial agent check (PARTIAL_OK_STEPS only) also counts as complete.
-PARTIAL_OK_STEPS = ('nc-4.2',)   # nc-3.agents was the Cynet check; Cynet was removed from the tool (Dec 16 2026)
-# Cynet removed from the tool (Allen, Dec 16 2026). Old Cynet step rows stay in SharePoint untouched, but every read used for
-# ordering, queueing, progress, ticket sync and display drops them. Must match RETIRED_STEPS in app.js.
-RETIRED_STEPS = ('nc-3.1', 'nc-3.2', 'nc-3.3', 'nc-3.agents', 'nc-6.2', 'ne-7')
-def drop_retired_list(rows): return [r for r in rows if r.get('StepId') not in RETIRED_STEPS]
-def drop_retired_map(rows): return {k: v for k, v in (rows or {}).items() if k not in RETIRED_STEPS}
+PARTIAL_OK_STEPS = ('nc-4.2', 'nc-3.agents')
 # NB-44 (Dec 11 2026): nc-3.data 'Confirm client data is in Atera (contacts and passwords)'. A checklist check like the agent checks: PARTIAL while some items are
 # ticked (counts as complete for ordering), DONE when every item is ticked or N/A. It runs in PARALLEL: it waits only for the Atera link, no later step or section waits on it.
 # Unlike the agent counts it is queued (button in the guide, or automatically at most every 6 h per unfinished active client in business hours) because the Passwords tab needs the box browser.
@@ -181,13 +176,41 @@ CYNET_AFTER = {'nc-3.3': ('nc-3.1',), 'nc-3.agents': ('nc-3.3',)}
 MAIN_AFTER_CYNET = {'nc-3.2': ('nc-3.1',)}
 CYNET_QUEUEABLE = ('nc-3.1', 'nc-3.3')   # nc-3.agents is a watcher-only check, never queued
 CYNET_PUSH_STEP = 'nc-3.3'
+
+
+# ---------- Cynet only for clients that are NOT Best Fit IT (Allen, Dec 16 2026, 3:36 PM ET) ----------
+# Best Fit IT = the instance note line 'Company / brand: Best Fit IT' (latest wins, brand_of(); no line = Alpha CIS = not Best Fit IT).
+# For Best Fit IT clients the Cynet step rows stay in SharePoint untouched but are ignored, exactly as after the Dec 16 removal (31eaa52).
+# Every other client, including ones added later, uses its Cynet rows and Cynet commands again. Must match cynetHiddenFor / CYNET_STEPS in app.js.
+CYNET_STEP_IDS = ('nc-3.1', 'nc-3.2', 'nc-3.3', 'nc-3.agents', 'nc-6.2', 'ne-7')
+_BRAND_RE_EARLY = re.compile(r'Company / brand:\s*(Alpha CIS|Best Fit IT)\b', re.I)
+def cynet_hidden(i):
+    last = 'Alpha CIS'
+    for m in _BRAND_RE_EARLY.finditer((i or {}).get('Notes') or ''):
+        last = 'Best Fit IT' if m.group(1).lower() == 'best fit it' else 'Alpha CIS'
+    return last == 'Best Fit IT'
+_INST_CACHE = {'g': None, 'map': None}
+def _inst_map(g):
+    if _INST_CACHE['g'] is not g or _INST_CACHE['map'] is None:
+        try: _INST_CACHE.update(g=g, map={x.get('OnbInstanceId'): x for x in g.items('instances')})
+        except Exception: return {}
+    return _INST_CACHE['map']
+def drop_cynet_rows(g, rows, insts=None):
+    """Drop Cynet step rows that belong to a Best Fit IT client (list of step rows, or {instance: {step: row}})."""
+    im = insts if insts is not None else _inst_map(g)
+    if isinstance(rows, dict):
+        return {k: ({sid: r for sid, r in (v or {}).items() if sid not in CYNET_STEP_IDS} if cynet_hidden(im.get(k)) else v) for k, v in rows.items()}
+    return [r for r in rows if not (r.get('StepId') in CYNET_STEP_IDS and cynet_hidden(im.get(r.get('OnbInstanceId'))))]
+def refuse_if_bestfit(g, iid, what):
+    if iid and cynet_hidden(instance(g, iid)):
+        raise SystemExit(f'refused: {what} is Cynet work, and Cynet is removed from the onboarding tool for Best Fit IT clients (Allen, Dec 16 2026). Nothing was changed.')
 CYNET_PUSH_RE = re.compile(r'Grokbot pushes Cynet:\s*(on|off)\b', re.I)
 CYNET_SETTINGS_ID = '_settings'   # steps-list row the guide reads to show the master switch (like '_name-directory'); instance loops ignore it
 ATERA_LINK_STEP = 'nc-1.3'
 # Waiting checks: poll external/manual input. Auto-queue never queues these; the customer watcher
 # runs them only while someone has the guide open (or after Refresh). The Grok runner must not
 # re-check them in the background. Agent partials still count as complete for gating.
-VIEW_GATED_STEPS = ('nc-4.2', 'nc-3.handoff')
+VIEW_GATED_STEPS = ('nc-4.2', 'nc-3.agents', 'nc-3.handoff')
 QSTATES = ['queued', 'running', 'completed', 'failed', 'paused']
 BOT_TAGS = ('BOT', 'BOT+CLIENT')
 LIVE_CATALOG = 'https://alphacisdev.github.io/onboarding-app/catalog.json'
@@ -342,7 +365,8 @@ def instance(g, iid):
     return r[0]
 
 
-def steps_of(g, iid): return drop_retired_list(sorted(g.items('steps', f'fields/OnbInstanceId eq {q(iid)}'), key=lambda s: (s.get('Sort') or 0, s.get('StepId') or '')))
+def steps_of_raw(g, iid): return sorted(g.items('steps', f'fields/OnbInstanceId eq {q(iid)}'), key=lambda s: (s.get('Sort') or 0, s.get('StepId') or ''))
+def steps_of(g, iid): return drop_cynet_rows(g, sorted(g.items('steps', f'fields/OnbInstanceId eq {q(iid)}'), key=lambda s: (s.get('Sort') or 0, s.get('StepId') or '')))
 
 
 def step(g, iid, sid):
@@ -492,6 +516,7 @@ NEW_CLIENT_GUIDE_ORDER = [
     'nc-2.1', 'nc-1.3', 'nc-1.4', 'nc-3.handoff', 'nc-3.6', 'nc-3.data',
     'nc-2.invoice', 'nc-2.5',
     'nc-4.1', 'nc-4.2', 'nc-4.robin', 'nc-4.12',
+    'nc-3.1', 'nc-3.2', 'nc-3.3', 'nc-3.agents',
     'nc-4.inventory', 'nc-4.network', 'nc-4.docs',
     'nc-5.1', 'nc-5.2', 'nc-5.3', 'nc-5.voip',
     'nc-6.reports',
@@ -503,6 +528,7 @@ NEW_CLIENT_STAGES = [
     ('accounts', ('nc-2.1', 'nc-1.3', 'nc-1.4', 'nc-3.handoff', 'nc-3.6', 'nc-3.data')),
     ('billing', ('nc-2.invoice', 'nc-2.5')),
     ('rollout', ('nc-4.1', 'nc-4.2', 'nc-4.robin', 'nc-4.12')),
+    ('cynet', ('nc-3.1', 'nc-3.2', 'nc-3.3', 'nc-3.agents')),
     ('assess', ('nc-4.inventory', 'nc-4.network', 'nc-4.docs')),
     ('migration', ('nc-5.1', 'nc-5.2', 'nc-5.3', 'nc-5.voip')),
     ('reports', ('nc-6.reports',)),
@@ -1204,7 +1230,7 @@ def ticket_rows(cat, leg, i, rows):
     for sid in ordered_step_ids(cat, leg, i.get('Track'), rows):
         s = rows[sid]; d = detail(cat, i.get('Track'), s, leg)
         man = (s.get('Tag') not in BOT_TAGS) if s.get('IsCustom') else is_manual(s, d)
-        out.append({'sid': sid, 'title': ((s.get('Title') or d.get('title') or sid) if s.get('IsCustom') else (d.get('title') or s.get('Title') or sid)), 'code': _ticket_mod().code_of(s.get('Status')),
+        out.append({'sid': sid, 'title': (s.get('Title') or d.get('title') or sid), 'code': _ticket_mod().code_of(s.get('Status')),
                     'who': (s.get('StatusBy') or s.get('UpdatedByName') or WHO), 'result': s.get('BotResult') or '', 'owner': 'Team' if man else 'Grokbot'})
     return out
 
@@ -1220,7 +1246,8 @@ def ticket_sync_all(g, iid=None, dry_run=False, insts=None, allrows=None, reques
             return {'ok': True, 'dry_run': dry_run, 'results': [{'instance': iid, 'action': 'skipped', 'reason': 'instance not in the tool (removed); ticket left as is'}]}
         if allrows is None:
             allrows = {}
-            for r in drop_retired_list(g.items('steps')): allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
+            for r in g.items('steps'): allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
+            allrows = drop_cynet_rows(g, allrows)
         at = ticket_client(dry_run=dry_run, request=request)
         for k, i in insts.items():
             if iid and k != iid: continue
@@ -1387,9 +1414,12 @@ def auto_queue_steps(g, dry_run=False):
     cat, leg = catalog(), legacy_catalog()
     insts = {i['OnbInstanceId']: i for i in g.items('instances')}
     allrows = {}
-    for r in drop_retired_list(g.items('steps')):
+    for r in g.items('steps'):
         allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
+    allrows = drop_cynet_rows(g, allrows)
     queued, held, skipped, brand_all, manual_sync = [], [], [], [], []
+    try: cs = publish_cynet_settings(g, dry_run=dry_run)
+    except (Exception, SystemExit) as e: cs = {'error': str(e)[:120]}
     for iid, i in insts.items():
         if i.get('Archived'):
             continue
@@ -1416,6 +1446,20 @@ def auto_queue_steps(g, dry_run=False):
                 skipped.append({'instance': iid, 'step': sid, 'outcome': 'skipped: waiting for the Cynet group (nc-3.1)'})
             else:
                 _maybe_queue_bot_step(g, cat, leg, i, rows[sid], sid, who, dry_run, queued, held)
+        try: cynet_publish_script_flag(g, iid=iid, dry_run=dry_run)
+        except (Exception, SystemExit) as e: skipped.append({'instance': iid, 'step': CYNET_PUSH_STEP, 'outcome': 'script-flag error: ' + str(e)[:100]})
+        # Cynet track: runs anytime, in parallel with the main track (its own single next step).
+        if cynet_manual(i):
+            try:
+                ms = cynet_manual_sync(g, iid=iid, dry_run=dry_run)
+                manual_sync.extend(ms['manual_clients'])
+            except (Exception, SystemExit) as e:
+                manual_sync.append({'instance': iid, 'outcome': 'error: ' + str(e)[:160]})
+        csid, why = cynet_next_step(i, rows)
+        if why:
+            skipped.append({'instance': iid, 'step': csid, 'outcome': 'cynet track: ' + why})
+        if csid and not why:
+            _maybe_queue_bot_step(g, cat, leg, i, rows[csid], csid, who, dry_run, queued, held)
     ad = {}
     try: ad['synced'] = atera_data_sync(g, dry_run=dry_run, fetch=False)
     except (Exception, SystemExit) as e: ad['sync_error'] = str(e)[:120]
@@ -1423,6 +1467,8 @@ def auto_queue_steps(g, dry_run=False):
     except (Exception, SystemExit) as e: ad['queue_error'] = str(e)[:120]
     res = {'ok': True, 'dry_run': dry_run, 'queued': queued, 'needs_input': held, 'skipped_instances': skipped, 'atera_data': ad}
     if brand_all: res['brand_na'] = brand_all
+    if manual_sync: res['cynet_manual_sync'] = manual_sync
+    res['cynet_push'] = dict(cs, per_client_default='off', clients_on=[iid for iid, x in insts.items() if not x.get('Archived') and cynet_push_flag(x)])
     ts = ticket_sync_all(g, dry_run=dry_run, insts=insts, allrows=allrows)   # Atera onboarding ticket: never breaks queueing
     if ts.get('results'): res['ticket_sync'] = ts['results']
     return res
@@ -1460,14 +1506,15 @@ def apply_agent_status(g, i, sid, recommended, result, s):
 
 
 def check_viewed_agents(g, iid=None, dry_run=False):
-    """Recount Atera agents for open agent-check steps on onboardings currently being viewed (or Refresh).
+    """Recount Atera/Cynet for open agent-check steps on onboardings currently being viewed (or Refresh).
     Writes the machine list and applies recommended status. Never raises out to the watcher."""
     insts = {x['OnbInstanceId']: x for x in g.items('instances')}
     if iid and iid not in insts:
         raise SystemExit(f'no instance {iid}')
     allrows = {}
-    for r in drop_retired_list(g.items('steps')):
+    for r in g.items('steps'):
         allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
+    allrows = drop_cynet_rows(g, allrows)
     checked, skipped, updated, errors = [], [], [], []
     changed_ids = []
     for k, i in insts.items():
@@ -1485,7 +1532,7 @@ def check_viewed_agents(g, iid=None, dry_run=False):
             continue
         try:
             out = agent_rollout_cmd(g, k, which=None, write_detail=True, apply_status=True)
-            rec.update(atera_count=out.get('atera_count'),
+            rec.update(atera_count=out.get('atera_count'), cynet_count=out.get('cynet_count'),
                        expected=out.get('expected'), checked_at=out.get('checked_at'),
                        status_updates=out.get('status_updates') or [])
             if rec['status_updates']:
@@ -1512,8 +1559,9 @@ def check_viewed_handoff(g, iid=None, dry_run=False):
     if iid and iid not in insts:
         raise SystemExit(f'no instance {iid}')
     allrows = {}
-    for r in drop_retired_list(g.items('steps')):
+    for r in g.items('steps'):
         allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
+    allrows = drop_cynet_rows(g, allrows)
     checked, queued, skipped, errors = [], [], [], []
     for k, i in insts.items():
         if iid and k != iid:
@@ -1849,9 +1897,6 @@ def sanitize_machines(machines):
                 row[flag] = bool(row[flag])
         if row.get('missing') not in ('atera', 'cynet', ''):
             row['missing'] = ''
-        row.pop('cynet', None)   # Cynet removed from the tool
-        if row.get('missing') == 'cynet':
-            row['missing'] = ''
         for k in ('last_seen', 'os', 'status'):
             if k in row and isinstance(row[k], (dict, list)):
                 row.pop(k, None)
@@ -1872,7 +1917,7 @@ def apply_machine_detail(s, machines, checked_at):
 
 
 def write_machine_detail(g, i, machines, checked_at, steps=None):
-    """Write the machine list onto nc-4.2. Does not change Status, queue, or BotResult."""
+    """Write the machine list onto nc-4.2 and nc-3.agents. Does not change Status, queue, or BotResult."""
     written = []
     want = tuple(steps) if steps else PARTIAL_OK_STEPS
     have = {s.get('StepId'): s for s in steps_of(g, i.get('OnbInstanceId'))}
@@ -1906,8 +1951,29 @@ def _atera_counts(g, i):
     except Exception:
         out.update(recommended='needs_input', reason='atera_error', result='Could not read Atera agents.')
         return out
-    cynet_rows = []   # Cynet removed from the tool: the machine list is Atera only
-    out['machines'] = merge_machine_list(atera_rows, cynet_rows, cynet_known=False)
+    if cynet_hidden(i):   # Best Fit IT: Cynet removed from the tool, machine list is Atera only, Cynet is not read
+        out['machines'] = merge_machine_list(atera_rows, [], cynet_known=False)
+        out['checked_at'] = now()
+        if expected is None:
+            out.update(recommended='needs_input', reason='no_expected',
+                       result='Add Machines supported in Client & agreement so the agent count can be compared.')
+            return out
+        return out
+    gname = cynet_group_name(i, name) if name else name
+    cynet_rows, cynet_why = cynet_group_hosts(gname) if name else (None, 'no_atera_name')
+    # Fall back to the count-only hook when the host list helper is missing (tests stub this).
+    if cynet_why in ('cynet_hosts_not_implemented', 'cynet_api_missing', 'cynet_error'):
+        cynet_n, count_why = cynet_endpoint_count(gname) if name else (None, cynet_why)
+        cynet_why = count_why
+        cynet_rows = []
+        cynet_known = count_why == 'ok'
+    else:
+        cynet_n = None if cynet_rows is None else len(cynet_rows)
+        cynet_known = cynet_why == 'ok'
+        cynet_rows = slim_cynet_hosts(cynet_rows or [])
+    out['cynet_count'] = cynet_n
+    out['cynet_reason'] = cynet_why
+    out['machines'] = merge_machine_list(atera_rows, cynet_rows, cynet_known=cynet_known)
     out['checked_at'] = now()
     if expected is None:
         out.update(recommended='needs_input', reason='no_expected',
@@ -1995,7 +2061,8 @@ def cynet_manual_sync(g, iid=None, dry_run=False, fresh=False):
     out = []
     insts = {x['OnbInstanceId']: x for x in g.items('instances')}
     allrows = {}
-    for r in drop_retired_list(g.items('steps')): allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
+    for r in g.items('steps'): allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
+    allrows = drop_cynet_rows(g, allrows)
     for k, i in insts.items():
         if (iid and k != iid) or i.get('Archived') or not cynet_manual(i): continue
         rows = allrows.get(k, {}); s3 = rows.get(CYNET_PUSH_STEP)
@@ -2102,7 +2169,8 @@ def cynet_publish_script_flag(g, iid=None, dry_run=False):
     out = []
     insts = {x['OnbInstanceId']: x for x in g.items('instances')}
     allrows = {}
-    for r in drop_retired_list(g.items('steps')): allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
+    for r in g.items('steps'): allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
+    allrows = drop_cynet_rows(g, allrows)
     for k, i in insts.items():
         if (iid and k != iid) or i.get('Archived'): continue
         s3 = allrows.get(k, {}).get(CYNET_PUSH_STEP)
@@ -2312,7 +2380,8 @@ def atera_data_sync(g, iid=None, dry_run=False, fresh=False, fetch=True):
     out = []
     insts = {x['OnbInstanceId']: x for x in g.items('instances')}
     allrows = {}
-    for r in drop_retired_list(g.items('steps')): allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
+    for r in g.items('steps'): allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
+    allrows = drop_cynet_rows(g, allrows)
     cby = None; err = None
     todo = [(k, i) for k, i in insts.items() if not ((iid and k != iid) or not k or k.startswith('_') or i.get('Archived') or i.get('Track') != 'new-client')]
     def _needs(k, i):
@@ -2385,7 +2454,8 @@ def atera_data_auto_queue(g, dry_run=False, force_hours=False):
     if not (force_hours or _data_in_business_hours()): return out
     insts = {x['OnbInstanceId']: x for x in g.items('instances')}
     allrows = {}
-    for r in drop_retired_list(g.items('steps')): allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
+    for r in g.items('steps'): allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
+    allrows = drop_cynet_rows(g, allrows)
     cand = []
     for k, i in insts.items():
         if i.get('Archived') or i.get('Track') != 'new-client' or not auto_run_enabled(i) or not atera_linked(i): continue
@@ -2580,9 +2650,9 @@ def set_machines_supported(notes, n, why_line):
 
 def discover_atera_endpoints(g, force=False, dry_run=False):
     """Hourly, for every active non-archived onboarding with an Atera customer link, whether or not the guide is open: pull this customer's Atera agents
-    (fresh), refresh the machines table + counts on nc-4.2, raise 'Machines supported' when it is blank or below the Atera count, record
-    newly seen machines as an event. It only updates the tool's machine info (Cynet was removed from the tool, Dec 16 2026).
-    Cost: one Atera agents call per client per hour (Atera only). Returns {'ran': False} when not due."""
+    (fresh), refresh the machines table + counts on nc-4.2 / nc-3.agents, raise 'Machines supported' when it is blank or below the Atera count, record
+    newly seen machines as an event, then run cynet-manual-sync (manual / toggle-Off clients: new unticked boxes) and cynet-retrigger (push-On clients).
+    Cost: one Atera agents call per client per hour (Atera only); Cynet reads only when a client has Atera agents. Returns {'ran': False} when not due."""
     st = _disc_load()
     last = parse_iso_dt(st.get('last_run'))
     if not force and last and now_dt() - last < DISCOVERY_EVERY:
@@ -2624,9 +2694,16 @@ def discover_atera_endpoints(g, force=False, dry_run=False):
             if not dry_run:
                 try:
                     ar = agent_rollout_cmd(g, k, which=None, write_detail=True, apply_status=False)
+                    rec['cynet_count'] = ar.get('cynet_count')
                     rec['table'] = 'updated'
                 except (Exception, SystemExit) as e:
                     rec['table'] = 'error: ' + str(e)[:120]
+            if cynet_manual(i):
+                ms = cynet_manual_sync(g, iid=k, dry_run=dry_run)
+                rec['cynet_manual_sync'] = ms['manual_clients']
+            else:
+                rt = cynet_retrigger(g, iid=k, dry_run=dry_run, fresh=False)
+                rec['cynet_retrigger'] = rt['reopened']
             out['clients'].append(rec)
         except (Exception, SystemExit) as e:
             rec['outcome'] = 'error: ' + str(e)[:200]; out['errors'].append(rec)
@@ -2646,7 +2723,8 @@ def cynet_retrigger(g, iid=None, dry_run=False, fresh=True):
     out = []
     insts = {x['OnbInstanceId']: x for x in g.items('instances')}
     allrows = {}
-    for r in drop_retired_list(g.items('steps')): allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
+    for r in g.items('steps'): allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
+    allrows = drop_cynet_rows(g, allrows)
     for k, i in insts.items():
         if (iid and k != iid) or i.get('Archived') or not auto_run_enabled(i): continue
         rows = allrows.get(k, {})
@@ -2678,10 +2756,10 @@ def _norm_name(x):
 
 
 def agent_rollout_cmd(g, iid, which=None, write_detail=False, apply_status=False):
-    """Agent check: Atera (nc-4.2) vs Machines supported, plus a per-machine list.
+    """Agent check: Atera (nc-4.2) and/or Cynet (nc-3.agents) vs Machines supported, plus a per-machine list.
     --write-detail updates Detail.machines / checked_at. --apply-status also sets Status/BotResult
     (a partial step becomes done when the count reaches expected). Without those flags, nothing is written."""
-    step_aliases = {'atera': 'nc-4.2', 'nc-4.2': 'nc-4.2'}
+    step_aliases = {'atera': 'nc-4.2', 'cynet': 'nc-3.agents', 'nc-4.2': 'nc-4.2', 'nc-3.agents': 'nc-3.agents'}
     which = step_aliases.get(which or '') or None
     i = instance(g, iid)
     out = _atera_counts(g, i)
@@ -2697,12 +2775,15 @@ def agent_rollout_cmd(g, iid, which=None, write_detail=False, apply_status=False
             out['detail_written'] = write_machine_detail(g, i, out.get('machines') or [], out.get('checked_at'))
             out['writes'] = bool(out['detail_written'])
         return out
-    atera_n, cynet_n = out.get('atera_count'), None
+    atera_n, cynet_n = out.get('atera_count'), out.get('cynet_count')
     a_rec, a_why = agent_verdict(atera_n, expected)
     c_rec, c_why = agent_verdict(cynet_n, expected)
     steps = {
         'nc-4.2': {'recommended': a_rec, 'reason': a_why, 'waiting': a_why == 'waiting',
                    'result': agent_result_text('Atera', atera_n, expected), 'count': atera_n},
+        'nc-3.agents': {'recommended': c_rec, 'reason': c_why, 'waiting': c_why == 'waiting',
+                        'result': agent_result_text('Cynet', cynet_n, expected), 'count': cynet_n,
+                        'cynet_reason': out.get('cynet_reason')},
     }
     out['steps'] = steps
     if which:
@@ -2747,7 +2828,7 @@ def sync_catalog_steps(g, iid=None, dry_run=False):
         if not t.get('steps'):
             skipped.append({'instance': inst, 'reason': 'unknown_track'})
             continue
-        rows = {s.get('StepId'): s for s in steps_of(g, inst)}
+        rows = {s.get('StepId'): s for s in steps_of_raw(g, inst)}   # raw: hidden Best Fit IT Cynet rows still count as present (never re-created)
         new_ids = [s['id'] for s in t.get('steps', [])]
         old_ids = [s['id'] for s in ((leg or {}).get('tracks', {}).get(track) or {}).get('steps', [])]
         if set(rows) & (set(old_ids) - set(new_ids)):
@@ -3026,7 +3107,7 @@ def main():
     a.add_argument('--status', required=True, choices=['done', 'skipped', 'todo'])
     a = sp.add_parser('note'); a.add_argument('instance'); a.add_argument('step'); a.add_argument('text')
     a = sp.add_parser('create-instance'); a.add_argument('--name', required=True); a.add_argument('--track', required=True); a.add_argument('--atera', default=''); a.add_argument('--brand', default='Alpha CIS', choices=['Alpha CIS', 'Best Fit IT'])
-    a = sp.add_parser('cynet-group-name', help='removed (Dec 16 2026): refuses')
+    a = sp.add_parser('cynet-group-name', help='show (or --set) the approved Cynet-safe group name override for one client, stored as an instance note line')
     a.add_argument('instance'); a.add_argument('--set', dest='set_name', default=None); a.add_argument('--approved-by', default='Allen')
     sp.add_parser('archive').add_argument('instance')
     sp.add_parser('policy-check').add_argument('email')
@@ -3052,7 +3133,7 @@ def main():
     a = sp.add_parser('cynet-push-done'); a.add_argument('instance'); a.add_argument('--machine', action='append', help='machine(s) actually dispatched (default: the request\'s current targets)'); a.add_argument('--fail', help='the push could not run (reason, e.g. Atera browser signed out)')
     a = sp.add_parser('cynet-push'); a.add_argument('instance'); a.add_argument('mode', choices=['on', 'off'])
     a = sp.add_parser('cynet-retrigger'); a.add_argument('--instance', default=None); a.add_argument('--dry-run', action='store_true')
-    a = sp.add_parser('agent-rollout'); a.add_argument('instance'); a.add_argument('--step', default=None, choices=['nc-4.2', 'atera'])
+    a = sp.add_parser('agent-rollout'); a.add_argument('instance'); a.add_argument('--step', default=None, choices=['nc-4.2', 'nc-3.agents', 'atera', 'cynet'])
     a.add_argument('--write-detail', action='store_true', help='save the machine list to Detail of nc-4.2 and nc-3.agents; does not change Status unless --apply-status')
     a.add_argument('--apply-status', action='store_true', help='also set Status/BotResult from the verdict (watcher: partial becomes done at N)')
     a = sp.add_parser('check-agents'); a.add_argument('--instance', default=''); a.add_argument('--dry-run', action='store_true')
@@ -3074,12 +3155,12 @@ def main():
         flt = ' or '.join(f'fields/BotQueue eq {q(x)}' for x in sts)
         insts = {i['OnbInstanceId']: i for i in g.items('instances')}
         allrows = {}
-        for r in drop_retired_list(g.items('steps')): allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
+        for r in g.items('steps'): allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
+        allrows = drop_cynet_rows(g, allrows)
         out = []
-        for s in g.items('steps', flt):
+        for s in drop_cynet_rows(g, g.items('steps', flt), insts):
             i = insts.get(s.get('OnbInstanceId'))
             if not i or i.get('Archived'): continue
-            if s.get('StepId') in RETIRED_STEPS: continue   # removed Cynet step: never handed to the runner
             d = detail(cat, i.get('Track'), s, leg); man = step_is_manual(i, s, d)
             if man:   # never hand a manual step (client email, physical work) to the bot, whatever the old row says
                 print(f"skipped manual step {s.get('StepId')} in {i['OnbInstanceId']}: a person does this one. Unqueue it in the app.", file=sys.stderr); continue
@@ -3100,10 +3181,14 @@ def main():
                     'read_attachments': 'Open the Attachments tab on the same customer page and count the files listed. Report the COUNT only.',
                     'open_items': [it['id'] for it in checklist_def(d, s, i) if it['id'] != 'contacts' and st0.get(it['id']) not in ('done', 'skipped')],
                     'then': f'botctl atera-data-apply {i["OnbInstanceId"]} --found \'[{{"name":"...","username":"..."}}]\' --attachments <count>   (--attachments may be left out if the tab could not be read; or --fail "reason")'}
+            if s.get('StepId') == CYNET_PUSH_STEP and cynet_push_request(s):
+                row['on_demand_push'] = {k: cynet_push_request(s).get(k) for k in ('id', 'scope', 'devices', 'by', 'at')}
+                row['on_demand_push']['how'] = 'ON-DEMAND (a person confirmed it in the guide; works with the toggle Off). Run: botctl cynet-targets <instance> (only the requested devices Atera still shows and Cynet does not), push ONLY those through Atera, then botctl cynet-push-done <instance> (or --fail "reason").'
             out.append(row)
         out.sort(key=lambda x: (x['instance'], x.get('UpdatedAtIso') or ''))
     elif A.cmd == 'list-instances':
-        st = drop_retired_list(g.items('steps')); out = []
+        st = g.items('steps'); out = []
+        st = drop_cynet_rows(g, st)
         for i in g.items('instances'):
             if i.get('Archived') and not A.archived: continue
             mine = [s for s in st if s.get('OnbInstanceId') == i['OnbInstanceId']]
@@ -3131,7 +3216,6 @@ def main():
         out = {'id': i['OnbInstanceId'], 'name': i.get('Title'), 'track': i.get('Track'), 'atera_customer_id': atera_info(i)[0], 'atera_status': atera_info(i)[1], 'notes': i.get('Notes'),
                'archived': bool(i.get('Archived')), 'auto_run': auto_run_enabled(i), 'progress': progress(st), 'steps': steps}
     elif A.cmd == 'set-status':
-        if A.step in RETIRED_STEPS: raise SystemExit(f'refused: {A.step} was removed from the onboarding tool (Cynet removed, Dec 16 2026). Nothing was changed.')
         out = set_status_cmd(g, A)
     elif A.cmd == 'checklist':
         def go():
@@ -3150,7 +3234,7 @@ def main():
         event(g, A.instance, A.step, f'checklist {A.item} → {label}')
         out = {'ok': True, 'step': A.step, 'item': A.item, 'status': A.status}
     elif A.cmd == 'cynet-group-name':
-        raise SystemExit('refused: the Cynet portion was removed from the onboarding tool (Allen, Dec 16 2026). Nothing was changed.')
+        refuse_if_bestfit(g, A.instance, 'cynet-group-name'); out = cynet_group_name_cmd(g, A.instance, A.set_name, A.approved_by)
     elif A.cmd == 'note':
         stamp = f"[{now()} {WHO}] {A.text}"
 
@@ -3171,7 +3255,7 @@ def main():
     elif A.cmd == 'directory-refresh':
         out = refresh_directory(g, force=A.force, dry_run=A.dry_run)
     elif A.cmd == 'existing-record':
-        if A.system == 'cynet': raise SystemExit('refused: the Cynet portion was removed from the onboarding tool (Allen, Dec 16 2026). Nothing was changed.')
+        if A.system == 'cynet': refuse_if_bestfit(g, A.instance, 'existing-record --system cynet')
         out = existing_record_cmd(g, A)
     elif A.cmd == 'process-customer-requests':
         out = process_customer_requests(g, dry_run=A.dry_run, max_creates=A.max)
@@ -3181,9 +3265,11 @@ def main():
         apply = bool(getattr(A, 'apply_status', False))
         out = agent_rollout_cmd(g, A.instance, which=A.step, write_detail=bool(getattr(A, 'write_detail', False)) or apply, apply_status=apply)
     elif A.cmd == 'cynet-targets':
-        raise SystemExit('refused: the Cynet portion was removed from the onboarding tool (Allen, Dec 16 2026). Nothing was changed.')
+        refuse_if_bestfit(g, A.instance, 'cynet-targets')
+        out = cynet_targets_cmd(g, A.instance, mark_pushed=bool(getattr(A, 'mark_pushed', False)))
     elif A.cmd == 'cynet-manual-sync':
-        raise SystemExit('refused: the Cynet portion was removed from the onboarding tool (Allen, Dec 16 2026). Nothing was changed.')
+        if A.instance: refuse_if_bestfit(g, A.instance, 'cynet-manual-sync')
+        out = cynet_manual_sync(g, iid=(A.instance or None), dry_run=A.dry_run, fresh=True)
     elif A.cmd == 'discover-atera-endpoints':
         out = discover_atera_endpoints(g, force=bool(A.force), dry_run=A.dry_run)
     elif A.cmd == 'atera-data-apply':
@@ -3198,13 +3284,17 @@ def main():
     elif A.cmd == 'atera-data-queue':
         out = {'ok': True, 'dry_run': A.dry_run, 'queued': atera_data_auto_queue(g, dry_run=A.dry_run, force_hours=A.any_hour)}
     elif A.cmd == 'cynet-push-done':
-        raise SystemExit('refused: the Cynet portion was removed from the onboarding tool (Allen, Dec 16 2026). Nothing was changed.')
+        refuse_if_bestfit(g, A.instance, 'cynet-push-done')
+        out = cynet_push_done_cmd(g, A.instance, machines=A.machine, fail=A.fail)
     elif A.cmd == 'cynet-finish':
-        raise SystemExit('refused: the Cynet portion was removed from the onboarding tool (Allen, Dec 16 2026). Nothing was changed.')
+        refuse_if_bestfit(g, A.instance, 'cynet-finish')
+        out = cynet_finish_cmd(g, A.instance, apply=bool(A.apply))
     elif A.cmd == 'cynet-push':
-        raise SystemExit('refused: the Cynet portion was removed from the onboarding tool (Allen, Dec 16 2026). Nothing was changed.')
+        refuse_if_bestfit(g, A.instance, 'cynet-push')
+        out = cynet_push_cmd(g, A.instance, A.mode)
     elif A.cmd == 'cynet-retrigger':
-        raise SystemExit('refused: the Cynet portion was removed from the onboarding tool (Allen, Dec 16 2026). Nothing was changed.')
+        if A.instance: refuse_if_bestfit(g, A.instance, 'cynet-retrigger')
+        out = cynet_retrigger(g, iid=(A.instance or None), dry_run=A.dry_run)
     elif A.cmd == 'check-agents':
         out = check_viewed_agents(g, iid=(A.instance or None), dry_run=A.dry_run)
     elif A.cmd == 'backfill-auto-run':
