@@ -133,6 +133,9 @@ Commands:
   atera-data-apply INSTANCE [--found '[{"name":..,"username":..}]'] [--attachments N] | --fail REASON   NB-44 nc-3.data: after the runner read the customer's Atera Passwords tab (Name + Username only, never
                                             the password column), tick the matching password items (keyword map), set partial/done, write counts only. --dry-run shows the match.
   atera-data-sync [--instance ID] [--dry-run] [--fresh]   tick Contacts from the Atera API (at least one contact) and fill a blank main-contact line from it and keep nc-3.data's status in line with its checklist (the watcher does this each round)
+  atera-verify [--instance ID] [--apply] [--browser-file F]   check every step / checklist item that Atera can verify (customer, contacts, agents, and
+                                            Passwords/Attachments from a browser-pass file) and, with --apply, mark verified ones complete. Dry run by default.
+                                            One Atera read per place (customers, contacts, agents, tickets) per run. Never waits on nc-3.handoff, never unticks, never touches Cynet.
   atera-data-queue [--dry-run] [--any-hour]   queue the browser check: every 6 h (business hours) per active unfinished client, max 2 per round (auto-queue does this too)
   cynet-push-done INSTANCE [--machine M ...] [--fail REASON]   after an ON-DEMAND push (Detail.push_request written by the guide's Push Cynet now button): record the dispatched machines as pushed,
                                             clear the request, queue 'completed' (or 'failed' with --fail). Checklist boxes tick later, after the Cynet check-in.
@@ -2534,6 +2537,216 @@ def atera_data_apply_cmd(g, iid, found=None, fail=None, dry_run=False, attachmen
     res.update(status=final.get('status'), result=final.get('result')); return res
 
 
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# atera-verify (Allen, Dec 16 2026 5:10 PM ET: "we need this onboarding tool to answer it's own questions. Look in the tool go to atera and
+# verify if that information is there"; 5:11 PM: every checklist item and step in every section that can be verified in Atera; 5:12 PM: be
+# efficient, group checks that are in the same place in Atera).
+# Reads each Atera place ONCE per run and reuses it for every client and every item:
+#   customers list (1 paged read)  -> nc-1.3 customer exists
+#   contacts list (1 paged read)  -> nc-3.data / contacts
+#   agents list (1 paged read)    -> nc-4.2 agent check-in, nc-4.1 deploy-atera
+#   tickets list (1 paged read)   -> nc-3.handoff hint only (IT Information Document tickets); never marks
+#   browser file (optional)       -> nc-3.data attachments + pw-* from ONE visit per client page reading both the Passwords and Attachments tabs
+# Never waits on nc-3.handoff. Only ticks / marks; never unticks, never reopens, never changes N/A, needs_input or in_progress steps.
+# Never touches Cynet. Read-only in Atera. No e-mail. Does not use or write the contacts cache.
+# ---------------------------------------------------------------------------------------------------------------------------------------
+VERIFY_NOTE = 'Verified in Atera by Grokbot'
+VERIFY_BROWSER_MAX_AGE_H = 48
+
+def _atera_paged_all(path):
+    a = atera(); out = []; pg = 1
+    while True:
+        d = a.get(f'{path}{"&" if "?" in path else "?"}page={pg}&itemsInPage=50')
+        if isinstance(d, list): return d
+        out += d.get('items') or []
+        if pg >= int(d.get('totalPages') or 1): return out
+        pg += 1
+
+def atera_verify_snapshot(fetch=None):
+    """One read per Atera place. Returns grouped lookups; a failed read is recorded and its checks are skipped (never guessed)."""
+    fetch = fetch or _atera_paged_all
+    snap = {'reads': {}, 'errors': {}}
+    for key, path in (('customers', '/customers'), ('contacts', '/contacts'), ('agents', '/agents'), ('tickets', '/tickets')):
+        try:
+            rows = fetch(path); snap['reads'][key] = len(rows)
+        except (Exception, SystemExit) as e:
+            rows = None; snap['errors'][key] = str(e)[:120]
+        snap[key] = rows
+    snap['cust'] = None if snap['customers'] is None else {str(c.get('CustomerID')): c for c in snap['customers']}
+    def group(rows, keep=lambda x: True):
+        if rows is None: return None
+        by = {}
+        for x in rows:
+            if keep(x): by.setdefault(str(x.get('CustomerID')), []).append(x)
+        return by
+    snap['contacts_by'] = group(snap['contacts'], lambda x: not x.get('Archived'))
+    snap['agents_by'] = group(snap['agents'])
+    snap['tickets_by'] = group(snap['tickets'])
+    return snap
+
+def atera_verify_browser(path):
+    """{customer_id: {'passwords': [{'name','username'}], 'attachments': n|None}} from a browser pass file (one visit per client page, both tabs).
+    Only Name + Username of password entries are kept; any other key is discarded unread. Returns (by, info)."""
+    if not path: return {}, {'browser_file': None}
+    p = pathlib.Path(path)
+    if not p.exists(): return {}, {'browser_file': str(p), 'error': 'not found'}
+    raw = json.loads(p.read_text() or 'null')
+    if isinstance(raw, dict): raw = raw.get('clients') or raw.get('results') or []
+    by = {}; dropped = set()
+    for x in raw if isinstance(raw, list) else []:
+        if not isinstance(x, dict) or x.get('signed_out'): continue
+        cid = str(x.get('atera_customer_id') or x.get('cid') or '')
+        if not cid: continue
+        pw = x.get('passwords', x.get('found'))
+        entries = None
+        if isinstance(pw, list):
+            entries = []
+            for e in pw:
+                if not isinstance(e, dict): continue
+                dropped |= {str(k)[:20] for k in e if k not in ('name', 'title', 'username', 'user', 'login')}
+                entries.append((str(e.get('name') or e.get('title') or '')[:200], str(e.get('username') or e.get('user') or e.get('login') or '')[:200]))
+        att = x.get('attachments')
+        att = att if isinstance(att, int) and not isinstance(att, bool) and att >= 0 else None
+        by[cid] = {'passwords': entries, 'attachments': att}
+    age_h = (time.time() - p.stat().st_mtime) / 3600
+    return by, {'browser_file': str(p), 'clients': len(by), 'age_hours': round(age_h, 1), 'stale': age_h > VERIFY_BROWSER_MAX_AGE_H, 'discarded_keys': sorted(dropped)}
+
+def _v_stamp():
+    return datetime.datetime.now().strftime('%b %-d %Y')
+
+def atera_verify(g, iid=None, apply=False, browser_file=None, fetch=None, include_archived=False):
+    snap = atera_verify_snapshot(fetch)
+    bby, binfo = atera_verify_browser(browser_file)
+    insts = [x for x in g.items('instances') if x.get('OnbInstanceId') and not str(x.get('OnbInstanceId')).startswith('_')]
+    allrows = {}
+    for r in g.items('steps'): allrows.setdefault(r.get('OnbInstanceId'), {})[r.get('StepId')] = r
+    out = {'ok': not snap['errors'], 'apply': apply, 'atera_reads': snap['reads'], 'atera_errors': snap['errors'], 'browser': binfo, 'clients': [], 'marked': []}
+    stamp = _v_stamp()
+    for i in sorted(insts, key=lambda x: str(x.get('Title') or '')):
+        k = i['OnbInstanceId']
+        if iid and k != iid: continue
+        if (i.get('Archived') and not include_archived) or i.get('Track') != 'new-client': continue
+        rows = allrows.get(k, {})
+        cid, st = atera_info(i)
+        rec = {'instance': k, 'name': i.get('Title'), 'atera_customer_id': cid, 'brand': brand_of(i), 'atera': {}, 'checks': []}
+        out['clients'].append(rec)
+        if st != 'ready' or not str(cid or '').isdigit():
+            rec['skipped'] = 'no Atera customer linked'; continue
+        cid = str(cid)
+        cust = None if snap['cust'] is None else snap['cust'].get(cid)
+        contacts = None if snap['contacts_by'] is None else len(snap['contacts_by'].get(cid, []))
+        agents = None if snap['agents_by'] is None else len(snap['agents_by'].get(cid, []))
+        expected = expected_machines(i.get('Notes'))
+        tks = [] if snap['tickets_by'] is None else snap['tickets_by'].get(cid, [])
+        itd = [t.get('TicketID') for t in tks if 'information document' in str(t.get('TicketTitle') or '').lower()]
+        br = bby.get(cid)
+        rec['atera'] = {'customer_found': None if snap['cust'] is None else bool(cust), 'customer_name': (cust or {}).get('CustomerName'),
+                        'contacts': contacts, 'agents': agents, 'machines_supported': expected, 'it_document_tickets': itd,
+                        'browser_passwords_entries': (len(br['passwords']) if br and br['passwords'] is not None else None),
+                        'browser_attachments': (br['attachments'] if br else None)}
+        def add(step_id, item, verified, evidence, action=None):
+            rec['checks'].append({'step': step_id, 'item': item, 'verified': verified, 'evidence': evidence, 'action': action})
+
+        # nc-1.3 customer exists in Atera
+        s = rows.get('nc-1.3')
+        if s is not None and cust is not None:
+            cur = (s.get('Status') or 'todo').strip()
+            act = None
+            if cur in ('todo', 'queued', 'in_progress', 'blocked', 'failed', ''):
+                act = 'mark done'
+                if apply:
+                    txt = f'{VERIFY_NOTE} ({stamp}): Atera customer #{cid} "{cust.get("CustomerName")}" exists.'
+                    def go(sid='nc-1.3', txt=txt):
+                        c = step(g, k, sid)
+                        if (c.get('Status') or 'todo').strip() in ('done', 'skipped', 'needs_input'): return
+                        g.update('steps', c, {'Status': 'done', 'StatusBy': WHO, 'StatusAtIso': now(), 'BotResult': txt[:60000],
+                                              'Notes': ((c.get('Notes') or '') + '\n' + f'[{now()} {WHO}] {txt}').strip(), 'UpdatedByName': WHO, 'UpdatedAtIso': now()})
+                    with_retry(go); event(g, k, 'nc-1.3', f'status → done ({VERIFY_NOTE}: customer #{cid} exists)')
+                out['marked'].append({'instance': k, 'step': 'nc-1.3', 'item': None, 'to': 'done'})
+            add('nc-1.3', None, True, f'Atera customer #{cid} exists', act or f'already {cur}')
+        elif s is not None:
+            add('nc-1.3', None, False, 'customer not found in the Atera customers list' if snap['cust'] is not None else 'Atera customers could not be read')
+
+        # nc-3.data checklist: contacts (API), attachments + pw-* (browser file)
+        s = rows.get(DATA_CHECK_STEP)
+        if s is not None and (s.get('Status') or 'todo') != 'skipped':
+            items = atera_data_def(g, i, s); ids = {it['id'] for it in items}
+            state = checklist_state_map(s)
+            want = {}
+            if contacts is not None and 'contacts' in ids:
+                ok = contacts >= 1
+                if ok and state.get('contacts') not in ('done', 'skipped'): want['contacts'] = f'Atera has {contacts} contact(s)'
+                add(DATA_CHECK_STEP, 'contacts', ok, f'{contacts} Atera contact(s)', 'tick' if 'contacts' in want else ('already ' + state.get('contacts') if ok else None))
+            if br and br['attachments'] is not None and 'attachments' in ids:
+                ok = br['attachments'] >= 1
+                if ok and state.get('attachments') not in ('done', 'skipped'): want['attachments'] = f'{br["attachments"]} file(s) on the Attachments tab'
+                add(DATA_CHECK_STEP, 'attachments', ok, f'{br["attachments"]} file(s) on the Attachments tab', 'tick' if 'attachments' in want else ('already ' + state.get('attachments') if ok else None))
+            matched = set()
+            if br and br['passwords'] is not None:
+                for nm, un in br['passwords']:
+                    matched |= {m for m in data_match_entry(nm, un) if m in ids}
+                for it in sorted(x for x in ids if x.startswith('pw-')):
+                    ok = it in matched
+                    if ok and state.get(it) not in ('done', 'skipped'): want[it] = 'matching entry on the Passwords tab (name/username only)'
+                    add(DATA_CHECK_STEP, it, ok, 'matching Passwords entry' if ok else 'no Passwords entry matched by name', 'tick' if it in want else ('already ' + state.get(it) if ok else None))
+            if not br:
+                for it in sorted(x for x in ids if x == 'attachments' or x.startswith('pw-')):
+                    if state.get(it) not in ('done', 'skipped'):
+                        add(DATA_CHECK_STEP, it, None, 'needs the browser (Passwords / Attachments tabs); no browser file given for this client')
+            for it in want: out['marked'].append({'instance': k, 'step': DATA_CHECK_STEP, 'item': it, 'to': 'done'})
+            if want and apply:
+                def mut(o, c, want=dict(want)):
+                    ck = dict(o.get('checklist') or {})
+                    for it in want:
+                        if ck.get(it) not in ('done', 'skipped'): ck[it] = 'done'
+                    o['checklist'] = ck
+                    av = dict(o.get('atera_verify') or {}); av.update(checked_at=now(), ticked=sorted(set(av.get('ticked') or []) | set(want)))
+                    o['atera_verify'] = av
+                    p = {'UpdatedByName': WHO, 'UpdatedAtIso': now()}
+                    data_apply_status(p, c, items, ck); return p
+                _data_write(g, k, mut, f'{VERIFY_NOTE} ({stamp}): ticked ' + ', '.join(sorted(want)))
+            elif not want and apply:
+                # keep the step status in line with its checklist (partial / done), never reopening
+                patch = {}; data_apply_status(patch, s, items, state)
+                if patch.get('Status') and patch['Status'] != (s.get('Status') or 'todo'):
+                    def mut2(o, c, items=items):
+                        p = {'UpdatedByName': WHO, 'UpdatedAtIso': now()}; data_apply_status(p, c, items, dict(o.get('checklist') or {})); return p
+                    _data_write(g, k, mut2, 'Atera data: status follows the checklist')
+
+        # nc-4.2 Atera agents checked in
+        s = rows.get('nc-4.2')
+        if s is not None and agents is not None:
+            cur = (s.get('Status') or 'todo').strip()
+            if agents >= 1:
+                if expected and agents >= expected: new, res = 'done', f'Atera {agents}/{expected}'
+                elif expected: new, res = 'partial', f'Atera {agents}/{expected}'
+                else: new, res = 'partial', f'Atera {agents} (Machines supported not set)'
+                act = None
+                if cur in ('todo', '') or (cur == 'partial' and new == 'done'):
+                    act = f'mark {new}'
+                    if apply:
+                        txt = f'{res}. {VERIFY_NOTE} ({stamp}).'
+                        def go(new=new, txt=txt):
+                            c = step(g, k, 'nc-4.2'); cc = (c.get('Status') or 'todo').strip()
+                            if cc in ('done', 'skipped', 'needs_input') or (cc == 'partial' and new != 'done'): return
+                            g.update('steps', c, {'Status': new, 'StatusBy': WHO, 'StatusAtIso': now(), 'BotQueue': 'completed', 'BotResult': txt[:60000],
+                                                  'Notes': ((c.get('Notes') or '') + '\n' + f'[{now()} {WHO}] {txt}').strip(), 'UpdatedByName': WHO, 'UpdatedAtIso': now()})
+                        with_retry(go); event(g, k, 'nc-4.2', f'status → {new} ({res}; {VERIFY_NOTE})')
+                    out['marked'].append({'instance': k, 'step': 'nc-4.2', 'item': None, 'to': new})
+                add('nc-4.2', None, True, res, act or f'already {cur}')
+            else:
+                add('nc-4.2', None, False, 'Atera shows 0 agents', f'left {cur}')
+
+        # nc-4.1: agents prove the install happened, but the step also needs the instructions to have been sent by hand
+        s41 = rows.get('nc-4.1')
+        if s41 is not None and agents is not None and agents >= 1 and 'nc-4.1' in rows:
+            stt = checklist_state_map(s41)
+            if stt.get('deploy-atera') not in ('done', 'skipped'):
+                add('nc-4.1', 'deploy-atera', None, f'Atera shows {agents} agent(s), but this item records which deployment path a person used; not ticked automatically')
+    return out
+
+
 def cynet_script_ready(iid):
     base = pathlib.Path(os.environ.get('CYNET_SECRETS_DIR') or '/workspace/onboarding/state/secrets')
     try: return (base / f'{iid}-cynet-install').stat().st_size > 0
@@ -3130,6 +3343,8 @@ def main():
     a = sp.add_parser('atera-data-apply'); a.add_argument('instance'); a.add_argument('--found', default=None, help='JSON list of {"name","username"} read from the Passwords tab (never passwords)'); a.add_argument('--found-file', default=None); a.add_argument('--attachments', type=int, default=None, help='number of files on the customer Attachments tab (count only, never names); may be given with --found or alone'); a.add_argument('--fail', default=None, help='the browser check could not run (reason)'); a.add_argument('--dry-run', action='store_true')
     a = sp.add_parser('atera-data-sync'); a.add_argument('--instance', default=''); a.add_argument('--dry-run', action='store_true'); a.add_argument('--fresh', action='store_true', help='re-read Atera contacts now')
     a = sp.add_parser('atera-data-queue'); a.add_argument('--dry-run', action='store_true'); a.add_argument('--any-hour', action='store_true', help='ignore business hours')
+    a = sp.add_parser('atera-verify', help='answer the checklist from Atera: check every step / item verifiable in Atera and (with --apply) mark verified ones complete; dry run by default')
+    a.add_argument('--instance', default=''); a.add_argument('--apply', action='store_true'); a.add_argument('--browser-file', default='', help='JSON from the browser pass: [{atera_customer_id, passwords:[{name,username}], attachments:N}] (names/usernames only)'); a.add_argument('--archived', action='store_true', help='include archived clients')
     a = sp.add_parser('cynet-push-done'); a.add_argument('instance'); a.add_argument('--machine', action='append', help='machine(s) actually dispatched (default: the request\'s current targets)'); a.add_argument('--fail', help='the push could not run (reason, e.g. Atera browser signed out)')
     a = sp.add_parser('cynet-push'); a.add_argument('instance'); a.add_argument('mode', choices=['on', 'off'])
     a = sp.add_parser('cynet-retrigger'); a.add_argument('--instance', default=None); a.add_argument('--dry-run', action='store_true')
@@ -3281,6 +3496,8 @@ def main():
         out = atera_data_apply_cmd(g, A.instance, found=fnd, fail=A.fail, dry_run=A.dry_run, attachments=A.attachments)
     elif A.cmd == 'atera-data-sync':
         out = {'ok': True, 'dry_run': A.dry_run, 'clients': atera_data_sync(g, iid=(A.instance or None), dry_run=A.dry_run, fresh=A.fresh)}
+    elif A.cmd == 'atera-verify':
+        out = atera_verify(g, iid=A.instance or None, apply=A.apply, browser_file=A.browser_file or None, include_archived=A.archived)
     elif A.cmd == 'atera-data-queue':
         out = {'ok': True, 'dry_run': A.dry_run, 'queued': atera_data_auto_queue(g, dry_run=A.dry_run, force_hours=A.any_hour)}
     elif A.cmd == 'cynet-push-done':
