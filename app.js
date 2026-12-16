@@ -863,11 +863,13 @@ async function loadDirectory() {
   } finally { S_DIR.busy = false; }
 }
 let S_SIM = {cchoice: '', kchoice: '', userC: false};   // the user's picks in the + New client dialog: 'existing:<id>' | 'new'
-// Company / brand (Alpha CIS or Best Fit IT): a note line 'Company / brand: <name>' on the instance (latest wins, default Alpha CIS).
+// Company / brand (Alpha CIS or Best Fit IT): the 'Company / brand' selector at the top of the client page saves its value as a note line
+// 'Company / brand: <name>' on the instance (latest wins, default Alpha CIS). The selector shows exactly brandOf(I), so it decides the checklist.
 // Best Fit IT clients are not billed through Alpha CIS QuickBooks: Grokbot marks their QuickBooks and billing steps N/A, and files the Atera ticket under Best Fit IT.
 const BRANDS = ['Alpha CIS', 'Best Fit IT'];
 function brandOf(I) {
-  let last = BRANDS[0]; const re = /Company \/ brand:\s*(Alpha CIS|Best Fit IT)\b/gi; let m; const notes = String((I && I.notes) || '');
+  let last = BRANDS[0]; const re = /^[ \t]*(?:\[\d{4}-\d{2}-\d{2}T[^\]\n]*Z [^\]\n]*\][ \t]*)?Company \/ brand:[ \t]*(Alpha CIS|Best Fit IT)[ \t]*\r?$/gim;   // only a whole selector line (stamped or the import's unstamped first line), never the words inside a typed note
+  let m; const notes = String((I && I.notes) || '');
   while ((m = re.exec(notes))) last = BRANDS.find(b => b.toLowerCase() === m[1].toLowerCase()) || last;
   return last;
 }
@@ -2320,9 +2322,9 @@ function wireAdmin() {
   };
 }
 async function boot() {
-  try { S.catalog = await (await fetch('catalog.json?v=20261216b', {cache: 'no-store'})).json(); }
+  try { S.catalog = await (await fetch('catalog.json?v=20261216c', {cache: 'no-store'})).json(); }
   catch (e) { screen('<h2>Could not load catalog.json</h2><p>' + esc(e.message) + '</p>'); return; }
-  try { const r = await fetch('catalog-legacy.json?v=20261216b', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
+  try { const r = await fetch('catalog-legacy.json?v=20261216c', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
   wireAdmin(); wireEvents(); wireRemoveDialog(); wireCynetPushDialog(); wireWelcomeDialog();
   if (MOCK) {
     $('#mode').textContent = 'TEST MODE · in memory · nothing is saved'; $('#mode').classList.remove('hide');

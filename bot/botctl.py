@@ -183,7 +183,7 @@ CYNET_PUSH_STEP = 'nc-3.3'
 # For Best Fit IT clients the Cynet step rows stay in SharePoint untouched but are ignored, exactly as after the Dec 16 removal (31eaa52).
 # Every other client, including ones added later, uses its Cynet rows and Cynet commands again. Must match cynetHiddenFor / CYNET_STEPS in app.js.
 CYNET_STEP_IDS = ('nc-3.1', 'nc-3.2', 'nc-3.3', 'nc-3.agents', 'nc-6.2', 'ne-7')
-_BRAND_RE_EARLY = re.compile(r'Company / brand:\s*(Alpha CIS|Best Fit IT)\b', re.I)
+_BRAND_RE_EARLY = re.compile(r'^[ \t]*(?:\[\d{4}-\d{2}-\d{2}T[^\]\n]*Z [^\]\n]*\][ \t]*)?Company / brand:[ \t]*(Alpha CIS|Best Fit IT)[ \t]*\r?$', re.I | re.M)   # whole selector line only
 def cynet_hidden(i):
     last = 'Alpha CIS'
     for m in _BRAND_RE_EARLY.finditer((i or {}).get('Notes') or ''):
@@ -1165,7 +1165,7 @@ def handoff_check_reason(i, rows, now=None):
 
 # ---------- Company / brand (Alpha CIS or Best Fit IT) ----------
 # Stored on the instance as a note line 'Company / brand: <name>' (latest wins, default Alpha CIS): no SharePoint schema change needed.
-BRAND_RE = re.compile(r'Company / brand:\s*(Alpha CIS|Best Fit IT)\b', re.I)
+BRAND_RE = re.compile(r'^[ \t]*(?:\[\d{4}-\d{2}-\d{2}T[^\]\n]*Z [^\]\n]*\][ \t]*)?Company / brand:[ \t]*(Alpha CIS|Best Fit IT)[ \t]*\r?$', re.I | re.M)   # whole selector line only
 BRAND_NA_STEPS = {'Best Fit IT': ('nc-2.1', 'nc-2.invoice', 'nc-2.5')}   # QuickBooks customer, first invoice, recurring invoicing
 BRAND_NA_MARK = '[auto] Best Fit IT'
 

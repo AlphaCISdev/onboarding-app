@@ -43,7 +43,7 @@ BRANDS = {   # company -> (Atera customer the ticket is filed under, staff conta
     'Best Fit IT': (263, 'daniel@bestfitit.com'),
 }
 DEFAULT_BRAND = 'Alpha CIS'
-BRAND_RE = re.compile(r'Company / brand:\s*(Alpha CIS|Best Fit IT)\b', re.I)
+BRAND_RE = re.compile(r'^[ \t]*(?:\[\d{4}-\d{2}-\d{2}T[^\]\n]*Z [^\]\n]*\][ \t]*)?Company / brand:[ \t]*(Alpha CIS|Best Fit IT)[ \t]*\r?$', re.I | re.M)   # whole selector line only
 DEFAULT_TECH_ID = 2
 WRITE_PATHS = (re.compile(r'^/tickets$'), re.compile(r'^/tickets/\d+$'), re.compile(r'^/tickets/\d+/comments$'))
 TICKET_FIELDS = {'TicketPriority': 'Medium', 'TicketImpact': 'NoImpact', 'TicketType': 'Request', 'TicketStatus': 'Open'}
