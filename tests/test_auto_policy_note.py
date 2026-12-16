@@ -30,38 +30,38 @@ class FakeG:
         rows = {'instances': self.inst, 'steps': self.steps, 'events': self.events}[kind]
         rows.append(dict(f, _id=f'{kind}{len(rows)}'))
 
-def fresh(sid='nc-3.1', status='needs_input', notes='[2026-12-08T18:00:00Z Grok Bot] Cynet refused the name'):
+def fresh(sid='nc-1.3', status='needs_input', notes='[2026-12-08T18:00:00Z Grok Bot] Atera refused the name'):
     g = FakeG(); g.steps.append({'_id': 's1', 'OnbInstanceId': 'c1', 'StepId': sid, 'Status': status, 'Notes': notes, 'Approved': False, 'BotQueue': 'queued', 'Tag': 'BOT'})
     return g
 
 def run(g, **kw):
-    A = type('A', (), dict(instance='c1', step='nc-3.1', status=None, queue=None, result=None, result_file=None))()
+    A = type('A', (), dict(instance='c1', step='nc-1.3', status=None, queue=None, result=None, result_file=None))()
     for k, v in kw.items(): setattr(A, k, v)
     B.ticket_sync_all = lambda *a, **k: {'results': []}
     with contextlib.redirect_stdout(io.StringIO()): return B.set_status_cmd(g, A)
 
 B.policy = lambda req, g=None: {'ok': True, 'why': 'domain @alphacis.com'}
 
-# 1. nc-3.1: starting it (queue running) records the auto-policy line in the activity log, not in the notes, and does not change the status
+# 1. nc-1.3: starting it (queue running) records the auto-policy line in the activity log, not in the notes, and does not change the status
 g = fresh(status='todo')
 run(g, queue='running')
 s = g.steps[0]
-check('nc-3.1: auto-policy line NOT written to step notes', 'auto-policy' not in (s.get('Notes') or ''), s.get('Notes'))
-check('nc-3.1: auto-policy line written to the activity log', any('auto-policy: no approval needed for nc-3.1' in (e.get('Title') or '') for e in g.events))
-check('nc-3.1: queue running leaves status todo', s.get('Status') == 'todo', s.get('Status'))
+check('nc-1.3: auto-policy line NOT written to step notes', 'auto-policy' not in (s.get('Notes') or ''), s.get('Notes'))
+check('nc-1.3: auto-policy line written to the activity log', any('auto-policy: no approval needed for nc-1.3' in (e.get('Title') or '') for e in g.events))
+check('nc-1.3: queue running leaves status todo', s.get('Status') == 'todo', s.get('Status'))
 # 2. a later needs_input keeps its status and notes; no second policy event
-run(g, status='needs_input', queue='none', result='Cynet refused the name')
+run(g, status='needs_input', queue='none', result='Atera refused the name')
 s = g.steps[0]
-check('nc-3.1: needs_input stays needs_input (set by the caller), notes untouched by the policy', s['Status'] == 'needs_input' and 'auto-policy' not in s['Notes'])
+check('nc-1.3: needs_input stays needs_input (set by the caller), notes untouched by the policy', s['Status'] == 'needs_input' and 'auto-policy' not in s['Notes'])
 n_pol = sum('auto-policy: no approval needed' in (e.get('Title') or '') for e in g.events)
 run(g, queue='completed')
 check('policy event logged once per step', sum('auto-policy: no approval needed' in (e.get('Title') or '') for e in g.events) == n_pol == 1)
 # 3. older rows that already carry the note are not logged again
-g = fresh(status='todo', notes='[2026-12-08T18:58:48Z Grok Bot] auto-policy: no approval needed for nc-3.1; requester allen@alphacis.com (domain @alphacis.com).')
+g = fresh(status='todo', notes='[2026-12-08T18:58:48Z Grok Bot] auto-policy: no approval needed for nc-1.3; requester allen@alphacis.com (domain @alphacis.com).')
 run(g, queue='running')
 check('older row with the note: no duplicate policy event', not any('auto-policy' in (e.get('Title') or '') for e in g.events))
 # 4. other gated steps share the same code path
-for sid in ('nc-1.3', 'nc-2.1', 'nc-3.3'):
+for sid in ('nc-1.3', 'nc-2.1', 'nc-4.network'):
     g = fresh(sid=sid, status='todo')
     A_step = sid
     A = type('A', (), dict(instance='c1', step=sid, status='done', queue='completed', result=None, result_file=None))()
@@ -79,16 +79,16 @@ def grab(name):
     for j in range(js.index('{', i), len(js)):
         depth += js[j] == '{'; depth -= js[j] == '}'
         if depth == 0: return js[i:j + 1]
-consts = '\n'.join(l for l in js.splitlines() if l.startswith(('const NOTE_HEAD', 'const PRESENCE_LINE', 'const INFO_NOTE')))
-src = consts + "\n" + '\n'.join(grab(n) for n in ('stripPresence', 'parseNotes', 'needsReason'))
-notes = "[2026-12-08T18:42:12Z Grok Bot] Auto-queued for Grokbot. Requester: allen@alphacis.com (instance creator).\n[2026-12-08T18:58:48Z Grok Bot] auto-policy: no approval needed for nc-3.1; requester allen@alphacis.com (domain @alphacis.com). Duplicate checks and the other safety rules still apply."
+consts = '\n'.join(l for l in js.splitlines() if l.startswith(('const NOTE_HEAD', 'const PRESENCE_LINE', 'const INFO_NOTE', 'const RETIRED_TEXT', 'const shownResult')))
+src = consts + "\n" + '\n'.join(grab(n) for n in ('stripPresence', 'parseNotes', 'visibleNoteEntries', 'needsReason'))
+notes = "[2026-12-08T18:42:12Z Grok Bot] Auto-queued for Grokbot. Requester: allen@alphacis.com (instance creator).\n[2026-12-08T18:58:48Z Grok Bot] auto-policy: no approval needed for nc-1.3; requester allen@alphacis.com (domain @alphacis.com). Duplicate checks and the other safety rules still apply."
 cases = [
-  {'notes': notes, 'botResult': "Cynet refused to create the group (HTTP 400): Cynet group names cannot contain '&'."},
+  {'notes': notes, 'botResult': "Atera refused to create the customer (HTTP 400): the name cannot contain '&'."},
   {'notes': notes, 'botResult': ''},
-  {'notes': notes + "\n[2026-12-11T16:00:00Z Grok Bot] Waiting on Allen's approval of the Cynet-safe name.", 'botResult': ''},
+  {'notes': notes + "\n[2026-12-11T16:00:00Z Grok Bot] Waiting on Allen's answer about the customer name.", 'botResult': ''},
 ]
 out = json.loads(subprocess.run(['node', '-e', src + '\nconsole.log(JSON.stringify(' + json.dumps(cases) + '.map(needsReason)))'], capture_output=True, text=True, check=True).stdout)
-check('guide: needs-input reason = bot result when present', out[0].startswith('Cynet refused'), out)
+check('guide: needs-input reason = bot result when present', out[0].startswith('Atera refused'), out)
 check('guide: without a result, the auto-policy / auto-queue notes are not shown as the reason', 'auto-policy' not in out[1] and 'Auto-queued' not in out[1], out)
 check('guide: a real later note is shown', out[2].startswith("Waiting on Allen"), out)
 check('guide: needs row uses needsReason', "v.state === 'needs' ? 'Needs input' + (needsReason(v)" in js)

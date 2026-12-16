@@ -601,78 +601,6 @@
      "merged_into": "nc-2.5"
     },
     {
-     "id": "nc-3.1",
-     "section": "Technical Client Setup Checklist",
-     "group": "Configure Cynet Cybersecurity",
-     "title": "Setup New Client In Cynet (new Group)",
-     "tag": "BOT",
-     "auto": "signin",
-     "approval": false,
-     "method": [
-      "Computer-use in the Cynet console (user signs in once on the box) following Atera KB 158: create a new Group (company) named after the client."
-     ],
-     "inputs": [],
-     "done": "Cynet group exists.",
-     "human": "Sign in to Cynet on the box once (MFA).",
-     "guide": [
-      "Open https://app.atera.com/new/kb/article/158.",
-      "Cynet console > Settings > Groups > Add group > client name > Save."
-     ],
-     "sort": 22,
-     "template_note": "Follow the steps in this KB to create a new Group (aka company) inside Cynet\nhttps://app.atera.com/new/kb/article/158",
-     "legacy": true,
-     "merged_into": "nc-3.1"
-    },
-    {
-     "id": "nc-3.2",
-     "section": "Technical Client Setup Checklist",
-     "group": "Configure Cynet Cybersecurity",
-     "title": "Setup Cynet Microsoft 365 Integration (M365, Entra ID, SharePoint, Teams)",
-     "tag": "BOT+CLIENT",
-     "auto": "signin",
-     "approval": false,
-     "method": [
-      "Computer-use in Cynet per Atera KB 152: start the M365 / Entra ID / SharePoint / Teams integrations. The admin-consent prompt must be approved by the tenant global admin (or our GDAP admin)."
-     ],
-     "inputs": [],
-     "done": "All four integrations show Connected.",
-     "human": "Tenant global admin approves consent.",
-     "guide": [
-      "Open https://app.atera.com/new/kb/article/152.",
-      "Cynet > Integrations > Microsoft 365 > Connect.",
-      "Global admin approves the consent screen.",
-      "Repeat for Entra ID, SharePoint, Teams."
-     ],
-     "sort": 23,
-     "template_note": "Follow this KB article: https://app.atera.com/new/kb/article/152\nTo setup integration for Cynet into the following platforms:\n Microsoft 365\n Entra ID\n SharePoint\n Microsoft Teams",
-     "legacy": true,
-     "merged_into": "nc-3.2"
-    },
-    {
-     "id": "nc-3.3",
-     "section": "Technical Client Setup Checklist",
-     "group": "Configure Cynet Cybersecurity",
-     "title": "Push Cynet in Atera to all devices",
-     "tag": "BOT",
-     "auto": "browser",
-     "approval": false,
-     "method": [
-      "Computer-use in Atera per KB 148: deploy the Cynet agent to all of the customer's devices (IT Automation / software deployment).",
-      "Verify coverage: every agent shows Cynet in software inventory or in the Cynet console."
-     ],
-     "inputs": [],
-     "done": "Every agent shows Cynet installed.",
-     "human": null,
-     "guide": [
-      "Open https://app.atera.com/new/kb/article/148.",
-      "Atera > IT Automation > deploy Cynet to the customer's devices."
-     ],
-     "sort": 24,
-     "template_note": "Follow this KB article to push Cynet through Atera: https://app.atera.com/new/kb/article/148",
-     "legacy": true,
-     "merged_into": "nc-3.3"
-    },
-    {
      "id": "nc-3.4",
      "section": "Technical Client Setup Checklist",
      "group": "Input Tech Info & Passwords from Returned IT Information Document",
@@ -977,28 +905,6 @@
      "template_note": "Configure the following Reports in Atera to go out automatically every 1st of the month to Primary contact/boss on-site\n System at a Glance\n Customer Health\n Agent Health",
      "legacy": true,
      "merged_into": "nc-6.reports"
-    },
-    {
-     "id": "nc-6.2",
-     "section": "Report Configuration",
-     "group": null,
-     "title": "Configure Cynet Reports",
-     "tag": "BOT",
-     "auto": "signin",
-     "approval": true,
-     "method": [
-      "Computer-use in the Cynet console: schedule the standard executive/security reports for the client group (recipient approval-gated)."
-     ],
-     "inputs": [],
-     "done": "Cynet reports scheduled.",
-     "human": "Approve recipients; Cynet sign-in on the box.",
-     "guide": [
-      "Cynet > Reports > Scheduled > New > client group > monthly."
-     ],
-     "sort": 38,
-     "template_note": "",
-     "legacy": true,
-     "merged_into": "nc-6.reports"
     }
    ]
   },
@@ -1138,26 +1044,6 @@
       "Atera > device > Run script / Software deployment."
      ],
      "sort": 5,
-     "template_note": ""
-    },
-    {
-     "id": "ne-7",
-     "section": "Device",
-     "group": null,
-     "title": "Verify Cynet on the device",
-     "tag": "BOT",
-     "auto": "browser",
-     "approval": false,
-     "method": [
-      "Check Atera device software list or the Cynet console for the host."
-     ],
-     "inputs": [],
-     "done": "Cynet reporting for the device.",
-     "human": null,
-     "guide": [
-      "Atera > device > Software > search Cynet."
-     ],
-     "sort": 6,
      "template_note": ""
     },
     {

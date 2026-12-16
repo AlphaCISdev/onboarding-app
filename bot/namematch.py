@@ -161,7 +161,7 @@ def decide_contact(choice, email, same_customer_matches, linked_customer):
 
 
 def decide_record(system, linked_id, records, name, domain=''):
-    """For the step runner (Atera nc-1.3, QuickBooks nc-2.1, Cynet nc-3.1). records: [{'id','name','domain'?}] from that system.
+    """For the step runner (Atera nc-1.3, QuickBooks nc-2.1). records: [{'id','name','domain'?}] from that system.
     -> {'decision': 'link'|'ambiguous'|'create', 'id', 'name', 'why', 'candidates'}.
     link  = record exists (linked id still there, or exactly one exact normalised-name / same-domain match): link it, mark the step done.
     ambiguous = only similar (or several exact) records: ask a person.   create = nothing similar: the step may create."""

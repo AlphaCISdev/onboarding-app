@@ -8,12 +8,12 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&display=swap" rel="stylesheet">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22%3E%3Crect width=%2216%22 height=%2216%22 rx=%223%22 fill=%22%231f5fbf%22/%3E%3C/svg%3E">
-<link rel="stylesheet" href="styles.css?v=20261211e">
+<link rel="stylesheet" href="styles.css?v=20261216a">
 <!-- MSAL for Microsoft 365 sign-in (SPA + PKCE), pinned exact version with SRI -->
 <script src="https://cdn.jsdelivr.net/npm/@azure/msal-browser@4.30.0/lib/msal-browser.min.js"
         integrity="sha384-RGxxfG5yRS8DLU7ZJ8OoLhbV/BsJFHyPuMVHrTLbpj3t5Z15LnviJmaznKY/a7LZ"
         crossorigin="anonymous"></script>
-<script src="config.js?v=20261211e"></script>
+<script src="config.js?v=20261216a"></script>
 </head>
 <body>
 <header class="top">
@@ -53,7 +53,7 @@
       <label class="span2">Notes<textarea name="notes" rows="3" maxlength="1000"></textarea></label>
     </div>
     <p class="muted small">Name and email are required. Grokbot adds this person to the new Atera customer as the contact person, and Atera may send them its own email.</p>
-    <label class="check"><input type="checkbox" name="start" checked> <span>Start the onboarding now (26 steps in 8 stages).</span></label>
+    <label class="check"><input type="checkbox" name="start" checked> <span>Start the onboarding now (23 steps in 7 stages).</span></label>
     <p id="custErr" class="small err-text" role="alert"></p>
     <div class="actions">
       <button type="button" class="ghost" id="custCancel">Cancel</button>
@@ -61,18 +61,6 @@
     </div>
   </form>
 </dialog>
-
-<dialog id="cpDialog">
-  <form id="cpForm" method="dialog" novalidate>
-    <h2>Push Cynet now</h2>
-    <p>This will run the <b>Cynet installer</b> on the devices below for <b id="cpClient"></b>, through Atera (Grokbot runs this client's saved install command in Atera's Command Prompt on each device). <b>Nothing runs until you confirm.</b></p>
-    <div id="cpList" class="cp-list"></div>
-    <p class="sm mute">Offline devices install when they next check in. This is a one-off push: the "Grokbot pushes Cynet" toggle is not changed. The request is recorded with your name and the time.</p>
-    <p id="cpErr" class="small err-text" role="alert"></p>
-    <div class="actions"><button type="button" class="ghost" id="cpCancel">Cancel</button><button type="submit" class="primary" id="cpGo">Run Cynet installer</button></div>
-  </form>
-</dialog>
-
 <dialog id="weDialog">
   <form id="weForm" method="dialog" novalidate>
     <h2>Send welcome email</h2>
@@ -86,7 +74,7 @@
 <dialog id="rmDialog">
   <form id="rmForm" method="dialog" novalidate>
     <h2>Remove from tool</h2>
-    <p><b>This removes the onboarding from this tool only.</b> Atera, QuickBooks and Cynet records are not touched, and any Atera ticket stays as it is. The steps and activity of <b id="rmName"></b> are deleted from this tool and cannot be brought back.</p>
+    <p><b>This removes the onboarding from this tool only.</b> Atera and QuickBooks records are not touched, and any Atera ticket stays as it is. The steps and activity of <b id="rmName"></b> are deleted from this tool and cannot be brought back.</p>
     <label>Type the client name to confirm<input id="rmType" autocomplete="off" aria-describedby="rmErr"></label>
     <p id="rmErr" class="small err-text" role="alert"></p>
     <div class="actions"><button type="button" class="ghost" id="rmCancel">Cancel</button><button type="submit" class="primary bad" id="rmGo" disabled>Remove from tool</button></div>
@@ -109,7 +97,7 @@
   </form>
 </dialog>
 <div id="toast" class="toast" hidden></div>
-<script src="namematch.js?v=20261211e"></script>
-<script src="app.js?v=20261211e"></script>
+<script src="namematch.js?v=20261216a"></script>
+<script src="app.js?v=20261216a"></script>
 </body>
 </html>

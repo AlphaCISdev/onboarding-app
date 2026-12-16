@@ -20,10 +20,6 @@
     "nc-4.2",
     "nc-4.robin",
     "nc-4.12",
-    "nc-3.1",
-    "nc-3.2",
-    "nc-3.3",
-    "nc-3.agents",
     "nc-4.inventory",
     "nc-4.network",
     "nc-4.docs",
@@ -35,9 +31,9 @@
    ],
    "section_notes": {
     "Client communication (manual: Team sends, Grokbot never emails)": "Team sends these emails by hand from their own mailbox. Grokbot never drafts, queues or sends email. Use Copy text or Open in mail app on each step.",
-    "Accounts & tenants": "Grokbot starts here, after the manual emails are ticked. Customer and Cynet steps need no approval when the requester is on @alphacis.com or a guest; duplicates always stop the write.",
+    "Accounts & tenants": "Grokbot starts here, after the manual emails are ticked. Customer steps need no approval when the requester is on @alphacis.com or a guest; duplicates always stop the write.",
     "Billing setup": "Grokbot saves the first invoice as a draft and never sends it. The draft and recurring invoicing need no approval for @alphacis.com or guest requesters; the recurring template bills monthly on the 20th and auto-sends like the other clients.",
-    "Deployment & assessment": "Agents are installed by the client or a tech. Grokbot confirms, inventories and documents. The Cynet push and Network Discovery need no approval for @alphacis.com or guest requesters. The Cynet group, token, push and check-in steps run anytime, in parallel with these. The Atera data check (contacts and password entries) runs in parallel and never blocks a later step.",
+    "Deployment & assessment": "Agents are installed by the client or a tech. Grokbot confirms, inventories and documents. Network Discovery needs no approval for @alphacis.com or guest requesters. The Atera data check (contacts and password entries) runs in parallel and never blocks a later step.",
     "Migration of services": "Mostly vendor and client actions. Each can be marked N/A.",
     "Report configuration": "Held: saving the schedules sends reports to the client contact, so the approval tick is still needed."
    },
@@ -503,7 +499,7 @@
       "Grokbot does not install or push agents on its own."
      ],
      "section": "Deployment & assessment",
-     "group": "Agents & Cynet",
+     "group": "Agents",
      "sort": 10,
      "checklist": [
       {
@@ -529,13 +525,13 @@
     {
      "id": "nc-4.2",
      "section": "Deployment & assessment",
-     "group": "Agents & Cynet",
+     "group": "Agents",
      "title": "Confirm Atera agents checked in and count endpoints",
      "tag": "BOT",
      "auto": "api",
      "approval": false,
      "method": [
-      "python3 bot/botctl.py agent-rollout <instance> --step nc-4.2 --write-detail (uses atera_check.py customer <atera_customer_id> for the verified Atera agent count and the per-machine list). Never write to Atera or Cynet. --write-detail only updates the step Detail.",
+      "python3 bot/botctl.py agent-rollout <instance> --step nc-4.2 --write-detail (uses atera_check.py customer <atera_customer_id> for the verified Atera agent count and the per-machine list). Never write to Atera. --write-detail only updates the step Detail.",
       "Expected count is 'Machines supported' from the onboarding's Client & agreement notes.",
       "Zero Atera agents: leave the step as todo. The customer watcher re-checks while someone has the guide open, or when they click Refresh. Do not set needs_input and do not message anyone.",
       "At least one verified Atera agent is enough to continue: set status partial with result 'Atera x/N'. Later steps may start.",
@@ -562,7 +558,7 @@
     {
      "id": "nc-4.robin",
      "section": "Deployment & assessment",
-     "group": "Agents & Cynet",
+     "group": "Agents",
      "title": "Enable Robin AI for this customer",
      "tag": "MANUAL",
      "auto": "human",
@@ -608,139 +604,6 @@
      "depends": [],
      "merged_from": [],
      "sort": 12
-    },
-    {
-     "id": "nc-3.1",
-     "section": "Accounts & tenants",
-     "group": null,
-     "title": "Create the Cynet group, using the exact Atera customer name",
-     "tag": "BOT",
-     "auto": "api",
-     "approval": true,
-     "method": [
-      "Runs anytime (Dec 8 2026 rule): this Cynet step does not wait for earlier steps or sections, and no other step waits for it (nc-3.2 still needs nc-3.1). It needs only the Atera customer link (the exact Atera name comes from it). Order inside the Cynet track: group + install script (nc-3.1), then the push (nc-3.3), then the check-in count (nc-3.agents).",
-      "Uses the Cynet API, not the browser: python3 /workspace/onboarding-site/bot/cynet_api.py (API user credentials are read from /home/box/.config/cynet and are never printed). Existing clients are GROUPS (Windows) inside the Cynet site \"AlphaCIS Clients\"; a new client is set up the same way. Never create a Cynet site.",
-      "Look up the official customer name in Atera (the onboarding's Atera customer ID from nc-1.3, python3 /workspace/onboarding/atera_check.py customer <id>). The group name must be identical to that Atera customer name. Never invent, shorten or otherwise change it.",
-      "Search first: botctl existing-record --system cynet (and cynet_api.py find-group --name \"<Atera name>\"). An existing group is linked ('Existing Cynet record #id linked') and the step continues; only a similar-but-not-exact name asks a person. Never create a duplicate (create-group repeats the exact, case-insensitive duplicate check and refuses).",
-      "Create: run cynet_api.py create-group --name \"<exact Atera name>\" --instance <instance> --step nc-3.1 as a dry run, read its checks and problems, then repeat with --execute (global flag: cynet_api.py --execute create-group ...). It refuses unless the name equals the Atera name exactly, the requester is covered by the auto-approval policy (or the step is ticked), and no group has that name. Every write is logged in state/cynet-write-audit.jsonl. After creating it, it compares the new group's settings with MEM and lists any differences. Cynet group names cannot contain & , or ' (the API answers HTTP 400; existing clients with those characters were created without them). If the Atera name has any of them, do not guess a name: set needs_input saying which characters block it and ask for the Cynet group name to use.",
-      "Install script (always, whatever the push mode; nothing is stored in Atera): once the group exists or is linked, run python3 /workspace/onboarding-site/bot/botctl.py cynet-finish <instance> --apply. It confirms the group (exact Atera name), generates that group's Windows install command (it carries the Cynet site token and -group64 = the group) into a box-only file (chmod 600, never printed, never in the app, notes, chat or an Atera field), and marks this step done with 'Group #<id>; install script ready'. There is NO Atera 'Cynet Token' field. Atera later pushes that saved command through its backend command prompt (nc-3.3), only for clients whose 'Grokbot pushes Cynet' toggle is On.",
-      "If the API cannot create the group (error, 400/403/404), do not guess and never create a site: set needs_input with the exact console steps: Cynet console > site AlphaCIS Clients > Settings > Groups > Add, name = the Atera name, OS Windows, EPP Best Practice = Yes."
-     ],
-     "inputs": [],
-     "done": "Cynet group exists in the AlphaCIS Clients site with a name identical to the Atera customer name (Windows, same settings as the other clients), and its install script has been generated and saved (box-only).",
-     "human": "Only if the API cannot create the group: add it in the Cynet console (steps in this guide).",
-     "guide": [
-      "API (preferred): cynet_api.py find-group, then create-group (dry run, then --execute), then botctl cynet-finish --apply (generates the install script).",
-      "Console fallback: open https://app.atera.com/new/kb/article/158.",
-      "Cynet console > site AlphaCIS Clients > Settings > Groups > Add: name = the Atera customer name (no & , ' characters), OS Windows, EPP Best Practice = Yes > Save. Then run botctl cynet-finish."
-     ],
-     "template_note": "Follow the steps in this KB to create a new Group (aka company) inside Cynet\nhttps://app.atera.com/new/kb/article/158",
-     "gate_label": "Runs without approval when the requester is on @alphacis.com or is a guest. Any other requester must tick here first. The Cynet site name must still equal the Atera customer name exactly (cynet_api.py reads it from Atera and refuses otherwise).",
-     "depends": [
-      "nc-1.3"
-     ],
-     "merged_from": [],
-     "sort": 13,
-     "anytime": true
-    },
-    {
-     "id": "nc-3.2",
-     "section": "Accounts & tenants",
-     "group": null,
-     "title": "Set up the Cynet Microsoft 365 integration (M365, Entra ID, SharePoint, Teams)",
-     "tag": "BOT+CLIENT",
-     "auto": "browser",
-     "approval": false,
-     "method": [
-      "Computer-use in Cynet per Atera KB 152: start the M365 / Entra ID / SharePoint / Teams integrations. The admin-consent prompt must be approved by the tenant global admin (or our GDAP admin)."
-     ],
-     "inputs": [],
-     "done": "All four integrations show Connected.",
-     "human": "Tenant global admin approves consent.",
-     "guide": [
-      "Open https://app.atera.com/new/kb/article/152.",
-      "Cynet > Integrations > Microsoft 365 > Connect.",
-      "Global admin approves the consent screen.",
-      "Repeat for Entra ID, SharePoint, Teams."
-     ],
-     "template_note": "Follow this KB article: https://app.atera.com/new/kb/article/152\nTo setup integration for Cynet into the following platforms:\n Microsoft 365\n Entra ID\n SharePoint\n Microsoft Teams",
-     "depends": [
-      "nc-3.1",
-      "nc-3.handoff"
-     ],
-     "merged_from": [],
-     "sort": 14
-    },
-    {
-     "id": "nc-3.3",
-     "section": "Deployment & assessment",
-     "group": "Agents & Cynet",
-     "title": "Push Cynet to all devices through Atera",
-     "tag": "BOT",
-     "auto": "browser",
-     "approval": true,
-     "method": [
-      "Runs anytime (Dec 8 2026 rule): this Cynet step does not wait for earlier steps or sections, and no other step waits for it (nc-3.2 still needs nc-3.1). It needs only the Atera customer link (the exact Atera name comes from it). Order inside the Cynet track: group + install script (nc-3.1), then the push (nc-3.3), then the check-in count (nc-3.agents).",
-      "Auto-queue queues this step only when nc-3.1 is done, the Atera customer link exists, and Atera shows at least one agent under that customer id. With 0 agents it simply waits (no needs_input, no message).",
-      "Targets: run python3 bot/botctl.py cynet-targets <instance> (read-only). Deploy ONLY to targets[]: the machines Atera currently shows under this onboarding's Atera customer id that are not yet in the client's Cynet group. If it returns ok=false (for example name_mismatch: the Atera customer under that id is not named like this onboarding), do not deploy: set needs_input with the reason. If targets is empty because every Atera machine is already in the group, mark the step done ('Already in Cynet').",
-      "Deploy (only when the client's toggle is On and the master switch is on; otherwise it is the manual checklist below): Atera pushes the install script saved by nc-3.1 (box-only file <instance>-cynet-install; cynet-targets refuses if it is missing) to each target through the Atera backend command prompt (per KB 148, computer-use in the signed-in Atera session). Its -group64 argument puts each agent into this client's group. Scope strictly to the targets; never another customer's machines. Never print the command. No Atera 'Cynet Token' field is used. If the Atera browser session is signed out, set needs_input 'Atera browser sign-in needed' and carry on with other work.",
-      "Done when the script has been dispatched to every target and Atera shows it ran or queued (offline machines install when they check in). Write 'Pushed to N machine(s)' in the result. The Cynet check-in count is nc-3.agents (watcher only).",
-      "Manual install (client toggle 'Grokbot pushes Cynet' Off, the default, or master switch ONB_CYNET_PUSH=off): this step is a checklist with one box per machine Atera shows for this client. Grokbot never pushes. The team installs by hand and ticks each machine Done (or N/A); the step completes when every box is Done or N/A. New Atera machines appear as new unticked boxes (hourly discovery).",
-      "ON-DEMAND push (the guide's 'Push Cynet now' button, per-device 'Push', or 'Push to all not-yet-in-Cynet machines'): a signed-in @alphacis.com user or tenant guest confirmed, in a dialog naming the client and listing the exact devices, and the guide wrote Detail.push_request on this step and queued it. list-queue shows it as on_demand_push. It works even when the client's 'Grokbot pushes Cynet' toggle is Off and it does NOT change the toggle (one-off). The master switch ONB_CYNET_PUSH=off still blocks it. Run `botctl cynet-targets <instance>`: with a request it returns ONLY the requested devices that Atera still shows and that are not in the client's Cynet group (requested_not_in_atera lists any that vanished). If ok=false, do not push: run `botctl cynet-push-done <instance> --fail \"<reason>\"` so the request clears and the person can retry.",
-      "How to push (Atera has no API for this; computer-use in the signed-in Atera browser session; read from Atera's own docs, not yet exercised live): Devices (sidebar) > filter Customer = the client's exact Atera name > on each target device row click Manage > Command Prompt > choose 'Run as system' > paste the Windows install command saved by nc-3.1 (box-only file /workspace/onboarding/state/secrets/<instance>-cynet-install; one PowerShell line: it downloads the Cynet MSI and runs msiexec with -group64 = this client's group) > Enter > wait for the command to return. The Command Prompt opens a PowerShell terminal, so the line runs as-is. An offline device is not confirmed to run it later: the live Command Prompt needs the device online (Atera queues scripts in IT Automation profiles and Run script for offline devices, but that is not verified for the live Command Prompt). Alternative for many devices: save that line once as a PowerShell script in Atera (Admin > Scripts, named 'Cynet install <client>'), tick only the target devices on Devices or the customer's page, Manage > Run script > My scripts > Run, and look for 'Exit code: 0' in the Script execution summary (also in Recent Processes). Only ever touch the devices in targets[]. Read the saved file only to type it into Atera; never copy it into a result, note, event, log, screenshot description or chat.",
-      "After dispatching: `botctl cynet-push-done <instance> --machine <name> ...` (the machines you actually ran it on; default = the current targets). It records them as pushed, clears the request and sets the queue to completed; it does not tick checklist boxes. A manual client's box for a pushed machine ticks itself only after the Cynet agent check (nc-3.agents machines list) sees that machine in the client's Cynet group; until then the guide shows 'Pushed, waiting for check-in'. If the Atera browser is signed out: `cynet-push-done --fail \"Atera browser sign-in needed\"` and set nothing else. Never push a second time to a device that is already in Cynet."
-     ],
-     "inputs": [],
-     "done": "Cynet install was pushed to every machine Atera shows for this client (the Cynet check-in count follows in nc-3.agents).",
-     "human": "",
-     "guide": [
-      "Open https://app.atera.com/new/kb/article/148.",
-      "Atera > IT Automation > deploy Cynet to the customer's devices.",
-      "On-demand: use the 'Push Cynet now' button on this step (or next to the toggle in the client header). Atera > Devices > Manage > Command Prompt (Run as system) on the device, then paste the client's install command (Grokbot keeps it on the box; ask for it if you need to do this by hand)."
-     ],
-     "template_note": "Follow this KB article to push Cynet through Atera: https://app.atera.com/new/kb/article/148",
-     "gate_label": "Runs without approval when the requester is on @alphacis.com or is a guest. Any other requester must tick here first.",
-     "depends": [
-      "nc-3.1"
-     ],
-     "merged_from": [],
-     "sort": 15,
-     "anytime": true
-    },
-    {
-     "id": "nc-3.agents",
-     "section": "Deployment & assessment",
-     "group": "Agents & Cynet",
-     "title": "Confirm Cynet agents checked in",
-     "tag": "BOT",
-     "auto": "api",
-     "approval": false,
-     "method": [
-      "Runs anytime (Dec 8 2026 rule): this Cynet step does not wait for earlier steps or sections, and no other step waits for it (nc-3.2 still needs nc-3.1). It needs only the Atera customer link (the exact Atera name comes from it). Order inside the Cynet track: group + install script (nc-3.1), then the push (nc-3.3), then the check-in count (nc-3.agents).",
-      "python3 bot/botctl.py agent-rollout <instance> --step nc-3.agents --write-detail (counts endpoints and lists hosts in the client's Cynet group, named exactly the Atera customer name, inside the 'AlphaCIS Clients' site, via cynet_api.py group_hosts / group_endpoint_count). Never write to Atera or Cynet. --write-detail only updates the step Detail.",
-      "Expected count is 'Machines supported' from the onboarding's Client & agreement notes.",
-      "Zero Cynet agents: leave the step as todo. The customer watcher re-checks while someone has the guide open, or when they click Refresh. Do not set needs_input and do not message anyone.",
-      "At least one Cynet agent is enough to continue: set status partial with result 'Cynet x/N' (Cynet is 'unknown' if the count helper is missing). Later steps may start. Partial does not block later steps.",
-      "Do not re-queue or re-run this step on a Grok runner cycle. The customer watcher recounts Cynet while someone has the guide open (or after Refresh) and writes the machine list with --write-detail --apply-status; a partial step becomes done when the Cynet count reaches N. Mention done in the run summary only if you see that status change. Do not message anyone on a recount that stays partial."
-     ],
-     "inputs": [
-      "atera_customer_id",
-      "Machines supported (expected device count)"
-     ],
-     "done": "At least one Cynet agent has checked in (enough to continue). The step stays partially complete until every expected endpoint is in the client's Cynet group; then it is marked done.",
-     "human": "The Team can set Partially complete or Complete on this step. One Cynet agent is enough to continue; the step stays Partially complete until every expected endpoint is in the Cynet group. Grokbot does this with no approval needed.",
-     "guide": [
-      "One Cynet agent checked in is enough to continue to the next step.",
-      "The step stays Partially complete until the Cynet count meets the contract machine count.",
-      "Cynet console > the 'AlphaCIS Clients' site > group named exactly like the Atera customer; compare with Machines supported in Client & agreement."
-     ],
-     "template_note": "One Cynet agent is enough to continue. Keep the step partially complete and re-count each cycle until the client's Cynet group has at least the expected number of endpoints (Machines supported).",
-     "depends": [
-      "nc-3.3"
-     ],
-     "merged_from": [],
-     "sort": 16,
-     "anytime": true
     },
     {
      "id": "nc-4.inventory",
@@ -1024,14 +887,13 @@
     },
     {
      "id": "nc-6.reports",
-     "title": "Schedule monthly reports: Atera (System at a Glance, Customer Health, Agent Health) and Cynet",
+     "title": "Schedule monthly reports: Atera (System at a Glance, Customer Health, Agent Health)",
      "tag": "BOT",
      "auto": "browser",
      "approval": true,
      "gate_label": "Held, not covered by auto-approval (the schedules send reports to the client contact by e-mail). Tick here before Grokbot does this.",
      "depends": [
-      "nc-4.2",
-      "nc-3.3"
+      "nc-4.2"
      ],
      "merged_from": [
       "nc-6.1",
@@ -1039,18 +901,16 @@
      ],
      "method": [
       "Computer-use: Atera > Reports > schedule the three reports monthly on the 1st for the customer. The recipient (primary contact/boss) is an outgoing-mail setting: HELD (not covered by auto-approval): the bot prepares it and the user ticks Approved before saving the schedule.",
-      "Computer-use in the Cynet console: schedule the standard executive/security reports for the client group (recipient held, needs the approval tick).",
-      "Prepare both schedules and set needs_input with the recipient; save only after the approval tick."
+      "Prepare the schedules and set needs_input with the recipient; save only after the approval tick."
      ],
      "inputs": [
       "primary contact email"
      ],
-     "done": "3 Atera reports and the Cynet reports are scheduled for the 1st of every month.",
+     "done": "3 Atera reports are scheduled for the 1st of every month.",
      "human": "Approve the report recipient.",
      "guide": [
       "Atera > Reports > System at a Glance > Schedule > Monthly, day 1 > recipient = primary contact.",
-      "Repeat for Customer Health and Agent Health.",
-      "Cynet > Reports > Scheduled > New > client group > monthly."
+      "Repeat for Customer Health and Agent Health."
      ],
      "template_note": "Configure the following Reports in Atera to go out automatically every 1st of the month to Primary contact/boss on-site\n System at a Glance\n Customer Health\n Agent Health",
      "section": "Report configuration",
@@ -1277,26 +1137,6 @@
       "Atera > device > Run script / Software deployment."
      ],
      "sort": 5,
-     "template_note": ""
-    },
-    {
-     "id": "ne-7",
-     "section": "Device",
-     "group": null,
-     "title": "Verify Cynet on the device",
-     "tag": "BOT",
-     "auto": "browser",
-     "approval": false,
-     "method": [
-      "Check Atera device software list or the Cynet console for the host."
-     ],
-     "inputs": [],
-     "done": "Cynet reporting for the device.",
-     "human": null,
-     "guide": [
-      "Atera > device > Software > search Cynet."
-     ],
-     "sort": 6,
      "template_note": ""
     },
     {
