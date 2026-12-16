@@ -1035,8 +1035,27 @@ function progress(steps) {
   const c = {}; STATUSES.forEach(x => c[x] = 0); const q = {}; QSTATES.forEach(x => q[x] = 0);
   steps.forEach(s => { c[s.status] = (c[s.status] || 0) + 1; if (s.botQueue) q[s.botQueue] = (q[s.botQueue] || 0) + 1; });
   const total = steps.length, applicable = total - (c.skipped || 0), done = c.done || 0, partial = c.partial || 0;
-  // A partial step counts as half: the bar should not read 100% while endpoints are still outstanding.
-  return {total, applicable, done, partial, na: c.skipped || 0, percent: applicable ? Math.round(100 * (done + 0.5 * partial) / applicable) : 0, c, q};
+  // Per accomplishment (Allen, Dec 16 2026, 5:19 PM ET): every checklist line is one accomplishment, a step without a checklist is one,
+  // and N/A is left out (an N/A step, and an N/A checklist line). A partial step counts by its ticked lines, not as half a step.
+  // A done step counts all its lines as done (the guide and botctl refuse 'done' while a line is open). A partial step with no checklist
+  // (an agent check) is not done yet, so it counts 0 of 1. total/applicable/done/partial/na above stay step counts (client status uses them).
+  const A = accomplishments(steps);
+  return {total, applicable, done, partial, na: c.skipped || 0, percent: A.applicable ? Math.round(100 * A.done / A.applicable) : 0, c, q, acc: A};
+}
+function accomplishments(steps) {
+  let total = 0, na = 0, done = 0;
+  for (const s of steps) {
+    const st = s.status || 'todo', items = checklistItems(s);
+    if (!items.length) { if (st === 'skipped') { na++; continue; } total++; if (st === 'done') done++; continue; }
+    if (st === 'skipped') { na += items.length; continue; }   // N/A step: its lines are out too
+    const cs = checklistState(s);
+    for (const it of items) {
+      if (cs[it.id] === 'skipped') { na++; continue; }
+      total++;
+      if (st === 'done' || cs[it.id] === 'done') done++;
+    }
+  }
+  return {total: total + na, applicable: total, done, na};
 }
 function custStatus(P, steps) {
   if (P.applicable && P.done === P.applicable) return 'Complete';
@@ -2322,9 +2341,9 @@ function wireAdmin() {
   };
 }
 async function boot() {
-  try { S.catalog = await (await fetch('catalog.json?v=20261216d', {cache: 'no-store'})).json(); }
+  try { S.catalog = await (await fetch('catalog.json?v=20261216e', {cache: 'no-store'})).json(); }
   catch (e) { screen('<h2>Could not load catalog.json</h2><p>' + esc(e.message) + '</p>'); return; }
-  try { const r = await fetch('catalog-legacy.json?v=20261216d', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
+  try { const r = await fetch('catalog-legacy.json?v=20261216e', {cache: 'no-store'}); S.legacy = r.ok ? await r.json() : null; } catch { S.legacy = null; }   // old 39-step definitions, for existing onboardings
   wireAdmin(); wireEvents(); wireRemoveDialog(); wireCynetPushDialog(); wireWelcomeDialog();
   if (MOCK) {
     $('#mode').textContent = 'TEST MODE · in memory · nothing is saved'; $('#mode').classList.remove('hide');

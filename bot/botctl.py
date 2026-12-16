@@ -390,14 +390,44 @@ def with_retry(fn, tries=3):
             time.sleep(1)
 
 
-def progress(st):   # N/A (skipped) left out of the percentage. A partial step counts as half (clearer than 100% while still partial).
+def progress(st, inst=None):   # N/A (skipped) left out of the percentage. A partial step counts as half (clearer than 100% while still partial).
     tot = len(st); na = sum(1 for s in st if s.get('Status') == 'skipped')
     done = sum(1 for s in st if s.get('Status') == 'done')
     partial = sum(1 for s in st if s.get('Status') == 'partial')
     app = tot - na
     units = done + 0.5 * partial
-    return {'total': tot, 'applicable': app, 'done': done, 'partial': partial, 'na': na,
+    out = {'total': tot, 'applicable': app, 'done': done, 'partial': partial, 'na': na,
             'complete': done + na + partial, 'percent': round(100 * units / app) if app else 0}
+    if inst is not None:   # per accomplishment (Allen, Dec 16 2026, 5:19 PM ET); same rule as accomplishments() in app.js
+        a = accomplishments(st, inst)
+        out['steps'] = {'total': tot, 'applicable': app, 'done': done, 'partial': partial, 'na': na}
+        out.update(a)
+        out['percent'] = int(100 * a['done'] / a['applicable'] + 0.5) if a['applicable'] else 0   # half up, like Math.round
+    return out
+
+
+def accomplishments(st, inst):
+    """Count per accomplishment: every checklist line is one, a step without a checklist is one, N/A is left out (an N/A step and its lines,
+    and an N/A line). A done step counts all its lines as done; a partial step counts by its ticked lines; a partial step with no checklist counts 0 of 1.
+    Cynet rows of Best Fit IT clients are already dropped by drop_cynet_rows before this is called."""
+    cat, leg = catalog(), legacy_catalog()
+    total = na = done = 0
+    for s in st:
+        status = s.get('Status') or 'todo'
+        items = checklist_def(detail(cat, inst.get('Track'), s, leg), s, inst)
+        if not items:
+            if status == 'skipped': na += 1; continue
+            total += 1
+            if status == 'done': done += 1
+            continue
+        if status == 'skipped':
+            na += len(items); continue
+        cs = checklist_state_map(s)
+        for it in items:
+            if cs.get(it['id']) == 'skipped': na += 1; continue
+            total += 1
+            if status == 'done' or cs.get(it['id']) == 'done': done += 1
+    return {'total': total + na, 'applicable': total, 'done': done, 'na': na}
 
 
 def detail(cat, track, s, leg=None):
@@ -3408,7 +3438,7 @@ def main():
             if i.get('Archived') and not A.archived: continue
             mine = [s for s in st if s.get('OnbInstanceId') == i['OnbInstanceId']]
             out.append({'id': i['OnbInstanceId'], 'name': i.get('Title'), 'track': i.get('Track'), 'atera_customer_id': atera_info(i)[0], 'atera_status': atera_info(i)[1],
-                        'archived': bool(i.get('Archived')), 'auto_run': auto_run_enabled(i), 'progress': progress(mine), 'queued': sum(1 for s in mine if s.get('BotQueue') == 'queued')})
+                        'archived': bool(i.get('Archived')), 'auto_run': auto_run_enabled(i), 'progress': progress(mine, i), 'queued': sum(1 for s in mine if s.get('BotQueue') == 'queued')})
     elif A.cmd == 'show':
         i = instance(g, A.instance); st = steps_of(g, A.instance); cat = catalog(); leg = legacy_catalog(); rows = {s.get('StepId'): s for s in st}
         legmap = {x['id']: x.get('merged_into') for x in leg.get('tracks', {}).get(i.get('Track'), {}).get('steps', [])}
@@ -3429,7 +3459,7 @@ def main():
                 rec['checked_at'] = det.get('checked_at')
             steps.append(rec)
         out = {'id': i['OnbInstanceId'], 'name': i.get('Title'), 'track': i.get('Track'), 'atera_customer_id': atera_info(i)[0], 'atera_status': atera_info(i)[1], 'notes': i.get('Notes'),
-               'archived': bool(i.get('Archived')), 'auto_run': auto_run_enabled(i), 'progress': progress(st), 'steps': steps}
+               'archived': bool(i.get('Archived')), 'auto_run': auto_run_enabled(i), 'progress': progress(st, i), 'steps': steps}
     elif A.cmd == 'set-status':
         out = set_status_cmd(g, A)
     elif A.cmd == 'checklist':
