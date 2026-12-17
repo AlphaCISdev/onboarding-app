@@ -36,7 +36,7 @@ def mk(iid, name, cid, brand='Best Fit IT', notes_extra='', archived=False):
 def st(iid, sid, status='todo', detail=None, notes=None):
     return {'OnbInstanceId': iid, 'StepId': sid, 'Status': status, 'Detail': json.dumps(detail) if detail is not None else None, 'Notes': notes, 'Title': sid}
 
-STEPS = ['nc-1.1', 'nc-1.3', 'nc-3.handoff', 'nc-3.data', 'nc-4.1', 'nc-4.2']
+STEPS = ['nc-1.1', 'nc-1.3', 'nc-3.handoff', 'nc-3.data', 'nc-4.1', 'nc-4.2', 'nc-4.access', 'nc-4.network', 'nc-4.inventory', 'nc-4.12', 'nc-4.docs']
 def rows_for(iid, **over):
     out = []
     for s in STEPS:
@@ -61,6 +61,41 @@ ATERA = {
     '/contacts': [{'CustomerID': 901, 'Archived': False}, {'CustomerID': 902, 'Archived': True}, {'CustomerID': 904, 'Archived': False}],
     '/agents': [{'CustomerID': 901}, {'CustomerID': 901}, {'CustomerID': 902}, {'CustomerID': 902}, {'CustomerID': 904}],
     '/tickets': [{'CustomerID': 903, 'TicketID': 5, 'TicketTitle': 'IT Information Document - Client C'}],
+    '/knowledgebases': [
+        # Client A: rich KB articles across categories
+        {'KBID': 1001, 'CategoryName': 'Client A', 'SectionName': 'Documentation - Client A',
+         'KBProduct': 'Client A – Client Overview',
+         'KBContext': '# Client A – Client Overview\nInternal client overview compiled 2026-11-25 from Lexful export.\n| Field | Value |\n| Business type | CPA Firm |\n| Address | 100 Main St, Atlanta, GA |\n| Remote control preferences | Just Remote in |\n## Who’s Who summary\nTwo offices with 12 managed users and two MVP Lite seats.'},
+        {'KBID': 1002, 'CategoryName': 'Client A', 'SectionName': 'Documentation - Client A',
+         'KBProduct': 'Client A – Environment and contacts',
+         'KBContext': '| Item | Detail |\n| Firewall | Meraki MX68 |\n| Security and backup | Duo, Todyl, Axcient |\n| Phones | TeamsTel direct routing |\n| Server location | AT&T Fiber with static IPs |'},
+        {'KBID': 1003, 'CategoryName': 'Client A', 'SectionName': 'Documentation - Client A',
+         'KBProduct': 'Client A – Backup, security, remote access, and vendors',
+         'KBContext': '## Backup\n| Platform | Axcient |\n## Security (policy summary, no secrets)\n| Anti-virus | Todyl |\n## Vendors\n* Thomson Reuters'},
+        {'KBID': 1004, 'CategoryName': 'Client A', 'SectionName': 'Documentation - Client A',
+         'KBProduct': 'Client A – Applications, SharePoint, and file sharing',
+         'KBContext': '## Applications\n* QuickBooks'},
+        {'KBID': 1005, 'CategoryName': 'Client A', 'SectionName': 'Documentation - Client A',
+         'KBProduct': 'Client A – Device inventory summary',
+         'KBContext': '## Counts by type\n* WINDOWS_LAPTOP: 10'},
+        {'KBID': 1006, 'CategoryName': 'Client A', 'SectionName': 'Documentation - Client A',
+         'KBProduct': 'Client A – Documents and file index',
+         'KBContext': 'Server Rack photo.jpg\nPatch Panel photo.jpg\nUPS battery backup.jpg'},
+        {'KBID': 1007, 'CategoryName': 'Client A', 'SectionName': 'Documentation - Client A',
+         'KBProduct': 'Client A – Tickets still open in Halo',
+         'KBContext': 'These need a decision: verify backups and Avanan rollout. Also Server 2012 EOL replacement.'},
+        # Client B: placeholders / TBD / empty article -> must NOT tick intake-business, readout-backup, etc.
+        {'KBID': 2001, 'CategoryName': 'Client B', 'SectionName': 'Documentation - Client B',
+         'KBProduct': 'Client B – Client Overview',
+         'KBContext': 'Internal client overview compiled 2026-11-25 from Lexful export.\n| Business type | To confirm |\n| Address | TBD |\n| Remote control preferences | To confirm |\n## Who’s Who summary\nTo confirm'},
+        {'KBID': 2002, 'CategoryName': 'Client B', 'SectionName': 'Documentation - Client B',
+         'KBProduct': 'Client B – Empty Article',
+         'KBContext': '   '},
+        # Client C (Alpha CIS): stored under CLIENTS / Client C section
+        {'KBID': 3001, 'CategoryName': 'CLIENTS', 'SectionName': 'Client C',
+         'KBProduct': 'Client C – Client Overview',
+         'KBContext': 'Business type: Law Firm\nAddress: 500 Oak Ave\nRemote control preferences: Splashtop'},
+    ],
 }
 calls = []
 def fetch(path):
@@ -81,14 +116,14 @@ g = FakeG([dict(x) for x in insts], [dict(x) for x in steps])
 before = json.dumps(g.d, sort_keys=True)
 out = B.atera_verify(g, apply=False, browser_file=str(browser), fetch=fetch)
 check('dry run writes nothing', json.dumps(g.d, sort_keys=True) == before)
-check('one read per Atera place', sorted(calls) == ['/agents', '/contacts', '/customers', '/tickets'], calls)
+check('one read per Atera place', sorted(calls) == ['/agents', '/contacts', '/customers', '/knowledgebases', '/tickets'], calls)
 check('dry run lists what would be marked', len(out['marked']) > 0)
 check('password-like keys in the browser file are discarded', out['browser']['discarded_keys'] == ['password'])
 
 # apply
 calls.clear()
 out = B.atera_verify(g, apply=True, browser_file=str(browser), fetch=fetch)
-check('apply: still one read per Atera place', len(calls) == 4, calls)
+check('apply: still one read per Atera place', len(calls) == 5, calls)
 check('A: nc-1.3 marked done (customer exists)', status(g, 'bf-a', 'nc-1.3') == 'done')
 check('A: verify note written', 'Verified in Atera by Grokbot' in (next(r for r in g.d['steps'] if r['OnbInstanceId'] == 'bf-a' and r['StepId'] == 'nc-1.3').get('Notes') or ''))
 check('A: contacts ticked', ck(g, 'bf-a').get('contacts') == 'done')
@@ -112,6 +147,18 @@ check('D: person-ticked pw-wifi stays done', ck(g, 'bf-d').get('pw-wifi') == 'do
 check('E: customer missing in Atera -> nc-1.3 not marked', status(g, 'bf-e', 'nc-1.3') == 'todo')
 check('nc-4.1 deploy path never ticked automatically', all(ck(g, x, 'nc-4.1') == {} for x in ('bf-a', 'bf-b', 'bf-d')))
 check('manual email steps untouched', all(status(g, x, 'nc-1.1') == 'todo' for x in ('bf-a', 'bf-b', 'ac-c', 'bf-d', 'bf-e')))
+
+
+# KB verification assertions
+check('A: KB ticked nc-4.access readout + intake items', all(ck(g, 'bf-a', 'nc-4.access').get(x) == 'done' for x in ('readout-firewall', 'readout-mfa', 'readout-licenses', 'readout-backup', 'intake-business', 'intake-locations', 'intake-it', 'intake-vendors', 'intake-faxvideo', 'intake-remote', 'intake-ticketing')))
+check('A: nc-4.access stays partial (never auto-done on manual email step)', status(g, 'bf-a', 'nc-4.access') == 'partial')
+check('A: nc-4.network isp-bill-confirm ticked, step stays partial', ck(g, 'bf-a', 'nc-4.network').get('isp-bill-confirm') == 'done' and status(g, 'bf-a', 'nc-4.network') == 'partial')
+check('A: nc-4.inventory marked done (all 4 pillars documented)', status(g, 'bf-a', 'nc-4.inventory') == 'done')
+check('A: nc-4.12 marked done (rack + patch panel + UPS)', status(g, 'bf-a', 'nc-4.12') == 'done')
+check('A: nc-4.docs concerns-gaps/eol/next ticked, step stays partial (human tech review open)', ck(g, 'bf-a', 'nc-4.docs').get('concerns-gaps') == 'done' and ck(g, 'bf-a', 'nc-4.docs').get('concerns-eol') == 'done' and ck(g, 'bf-a', 'nc-4.docs').get('concerns-next') == 'done' and status(g, 'bf-a', 'nc-4.docs') == 'partial')
+check('B: placeholders (To confirm/TBD) and empty KB article tick nothing', ck(g, 'bf-b', 'nc-4.access') == {} and status(g, 'bf-b', 'nc-4.access') == 'todo' and status(g, 'bf-b', 'nc-4.inventory') == 'todo' and status(g, 'bf-b', 'nc-4.12') == 'todo')
+check('C (Alpha CIS): CLIENTS/Client C section matched for intake-business and intake-remote', ck(g, 'ac-c', 'nc-4.access').get('intake-business') == 'done' and ck(g, 'ac-c', 'nc-4.access').get('intake-remote') == 'done')
+check('D: pre-existing skipped/done checklist items never unticked', ck(g, 'bf-d', 'nc-3.data').get('contacts') == 'skipped' and ck(g, 'bf-d', 'nc-3.data').get('pw-wifi') == 'done')
 
 # idempotent
 snap = json.dumps([s for s in g.d['steps']], sort_keys=True)

@@ -2577,6 +2577,7 @@ def atera_data_apply_cmd(g, iid, found=None, fail=None, dry_run=False, attachmen
 #   contacts list (1 paged read)  -> nc-3.data / contacts
 #   agents list (1 paged read)    -> nc-4.2 agent check-in, nc-4.1 deploy-atera
 #   tickets list (1 paged read)   -> nc-3.handoff hint only (IT Information Document tickets); never marks
+#   knowledgebases (1 paged read) -> nc-4.access, nc-4.network/isp-bill-confirm, nc-4.docs/concerns-*, nc-4.inventory, nc-4.12 (never marks nc-4.access or nc-4.docs done)
 #   browser file (optional)       -> nc-3.data attachments + pw-* from ONE visit per client page reading both the Passwords and Attachments tabs
 # Never waits on nc-3.handoff. Only ticks / marks; never unticks, never reopens, never changes N/A, needs_input or in_progress steps.
 # Never touches Cynet. Read-only in Atera. No e-mail. Does not use or write the contacts cache.
@@ -2587,17 +2588,461 @@ VERIFY_BROWSER_MAX_AGE_H = 48
 def _atera_paged_all(path):
     a = atera(); out = []; pg = 1
     while True:
-        d = a.get(f'{path}{"&" if "?" in path else "?"}page={pg}&itemsInPage=50')
+        d = _atera_get_retry(a, f'{path}{"&" if "?" in path else "?"}page={pg}&itemsInPage=50')
         if isinstance(d, list): return d
         out += d.get('items') or []
         if pg >= int(d.get('totalPages') or 1): return out
         pg += 1
 
+
+# --- Atera Knowledge Base helpers (read-only, non-secret evidence extraction) ---
+_KB_PLACEHOLDER_RE = re.compile(
+    r'^(?:to confirm|tbd|unknown|none|n/?a|not recorded|pending|missing|\(not in [^)]*\)|-+|\?+)$',
+    re.I,
+)
+_KB_BOILERPLATE_RE = re.compile(
+    r'(?i)(?:'
+    r'^internal client overview compiled\b|'
+    r'do not paste password or pin values|'
+    r'passwords,\s*wi-?fi keys,\s*pins,?\s*and otp seeds are stored in the customer passwords tab|'
+    r'copy account numbers or ips from the lexful source during entry|'
+    r'^(?:operational|network|identity and email) documentation from lexful\.|'
+    r'^credentials stay in the passwords tab\.|'
+    r'^wi-?fi pre-shared keys are in the passwords tab|'
+    r'^from halo tickets,\s*\w+\s+\d+,\s*\d{4}|'
+    r'^numbers in brackets are halo ticket numbers\.|'
+    r'do not hand-key these as atera agents'
+    r')'
+)
+_KB_CRED_LINE_RE = re.compile(r'(?i)\b(?:password|passwd|passcode|pin|otp\s*seed|recovery\s*key|secret)\s*[:=]')
+
+def _kb_norm(s):
+    s = (s or '').lower().replace('&', ' and ').replace('\u2019', "'").replace('\u2018', "'")
+    return re.sub(r'[^a-z0-9]+', ' ', s).strip()
+
+def _kb_is_placeholder(val):
+    v = re.sub(r'\s+', ' ', (val or '')).strip()
+    return not v or bool(_KB_PLACEHOLDER_RE.match(v))
+
+def _kb_plain_lines(ctx):
+    import html as _html
+    t = re.sub(r'<(?:br|p|div|li|tr|h[1-6])\b[^>]*>', '\n', ctx or '', flags=re.I)
+    t = re.sub(r'<t[hd]\b[^>]*>', ' | ', t, flags=re.I)
+    t = _html.unescape(re.sub(r'<[^>]+>', '', t))
+    out = []
+    for raw in t.splitlines():
+        ln = re.sub(r'\s+', ' ', raw).strip()
+        if not ln: continue
+        if _KB_CRED_LINE_RE.search(ln): continue
+        if _KB_BOILERPLATE_RE.search(ln): continue
+        out.append(ln)
+    return out
+
+def _kb_strip_prefix(title):
+    t = re.sub(r'^.*?\s[\u2013\u2014-]\s+', '', title or '').strip()
+    return t or (title or '').strip()
+
+def _kb_parse_article(kb):
+    title = str(kb.get('KBProduct') or '').strip()
+    suffix = _kb_strip_prefix(title)
+    lines = _kb_plain_lines(kb.get('KBContext') or '')
+    kv = {}
+    sections = {'': []}
+    cur_sec = ''
+    known_heads = {
+        "who's who summary", "who\u2019s who summary", "directory note",
+        "locations (from lexful)", "people and pcs", "who to contact",
+        "counts by type", "backup", "remote access", "virtualization",
+        "voice / pbx", "vendors", "internet / wan", "lan",
+        "wireless (names only)", "printing", "active directory / entra",
+        "email", "device encryption", "applications", "sharepoint / libraries",
+        "file shares", "domains", "documents", "microsoft tenant",
+        "security (policy summary, no secrets)", "open item", "licenses",
+    }
+    for ln in lines:
+        hm = re.match(r'^#{1,4}\s+(.+)$', ln)
+        if hm:
+            cur_sec = hm.group(1).strip().lower()
+            sections.setdefault(cur_sec, [])
+            continue
+        if ln.lower().rstrip(':') in known_heads:
+            cur_sec = ln.lower().rstrip(':')
+            sections.setdefault(cur_sec, [])
+            continue
+        sections.setdefault(cur_sec, []).append(ln)
+        if ln.startswith('|') and ln.count('|') >= 2:
+            parts = [p.strip() for p in ln.strip('|').split('|')]
+            if len(parts) >= 2:
+                k0, v0 = parts[0].strip(), parts[1].strip()
+                if k0.lower() not in ('field', 'item', 'person', 'ticket', '') and not (k0.lower() == 'address' and v0.lower() == 'purpose') and not set(k0) <= set(':- '):
+                    if not _kb_is_placeholder(v0):
+                        kv.setdefault(k0.lower(), v0)
+        elif ':' in ln and not ln.startswith('*') and not ln.startswith('-'):
+            k0, v0 = ln.split(':', 1)
+            k0, v0 = k0.strip(), v0.strip()
+            if 1 <= len(k0) <= 65 and not _kb_is_placeholder(v0):
+                kv.setdefault(k0.lower(), v0)
+    return {
+        'id': kb.get('KBID'),
+        'title': title,
+        'suffix': suffix,
+        'suffix_low': suffix.lower(),
+        'lines': lines,
+        'text': '\n'.join(lines),
+        'low': '\n'.join(lines).lower(),
+        'kv': kv,
+        'sections': sections,
+    }
+
+def _kb_group_by_client(kbs):
+    if kbs is None: return None
+    by = {}
+    for kb in kbs:
+        if not isinstance(kb, dict): continue
+        lines = _kb_plain_lines(kb.get('KBContext') or '')
+        if not lines: continue
+        cat = _kb_norm(kb.get('CategoryName'))
+        sec = _kb_norm(kb.get('SectionName'))
+        keys = set()
+        if cat: keys.add(cat)
+        if cat == 'clients' and sec: keys.add(sec)
+        if sec.startswith('documentation '):
+            tail = sec[len('documentation '):].strip()
+            if tail: keys.add(tail)
+        for key in keys:
+            by.setdefault(key, []).append(kb)
+    return by
+
+def _kb_articles_for_client(kb_by, inst_title, cust_name=None):
+    if kb_by is None: return None
+    seen = set(); out = []
+    for nm in (inst_title, cust_name):
+        nk = _kb_norm(nm)
+        if not nk: continue
+        for kb in kb_by.get(nk, []):
+            kid = kb.get('KBID') or kb.get('KBProduct')
+            if kid in seen: continue
+            seen.add(kid)
+            out.append(_kb_parse_article(kb))
+    return out
+
+def _kb_kv_get(art, *prefixes):
+    for p in prefixes:
+        p = p.lower()
+        for k, v in art['kv'].items():
+            if k == p or k.startswith(p):
+                if not _kb_is_placeholder(v):
+                    return v
+    return None
+
+def _kb_sec_lines(art, *names):
+    for n in names:
+        n = n.lower()
+        for k, arr in art['sections'].items():
+            if k == n or n in k:
+                clean = [x for x in arr if not _kb_is_placeholder(x) and not re.match(r'^\|?\s*:?-{2,}', x)]
+                if clean: return clean
+    return []
+
+def _kb_eval_client(articles, agents=None):
+    """Evaluate checklist items and steps verifiable from Atera KB articles.
+    Returns dict: {'nc-4.access': {item: evidence}, 'nc-4.network': {item: evidence},
+                   'nc-4.docs': {item: evidence}, 'steps': {'nc-4.inventory': (ok, ev), 'nc-4.12': (ok, ev)}}."""
+    res = {'nc-4.access': {}, 'nc-4.network': {}, 'nc-4.docs': {}, 'steps': {}}
+    if not articles:
+        return res
+
+    by_role = {k: [] for k in ('overview', 'env', 'network', 'backup_sec', 'identity', 'apps', 'inventory', 'docs_index', 'halo_open', 'domains')}
+    for a in articles:
+        sl = a['suffix_low']
+        if 'client overview' in sl: by_role['overview'].append(a)
+        elif 'environment' in sl: by_role['env'].append(a)
+        elif sl.startswith('network') or 'network (wan' in sl: by_role['network'].append(a)
+        elif 'backup, security' in sl: by_role['backup_sec'].append(a)
+        elif 'identity, microsoft' in sl: by_role['identity'].append(a)
+        elif 'applications, sharepoint' in sl: by_role['apps'].append(a)
+        elif 'device inventory' in sl: by_role['inventory'].append(a)
+        elif 'documents and file index' in sl: by_role['docs_index'].append(a)
+        elif 'tickets still open' in sl: by_role['halo_open'].append(a)
+        elif sl == 'domains': by_role['domains'].append(a)
+
+    ov = by_role['overview'][0] if by_role['overview'] else None
+    env = by_role['env'][0] if by_role['env'] else None
+    net = by_role['network'][0] if by_role['network'] else None
+    bsec = by_role['backup_sec'][0] if by_role['backup_sec'] else None
+    ident = by_role['identity'][0] if by_role['identity'] else None
+    apps = by_role['apps'][0] if by_role['apps'] else None
+    inv = by_role['inventory'][0] if by_role['inventory'] else None
+    didx = by_role['docs_index'][0] if by_role['docs_index'] else None
+    halo = by_role['halo_open'][0] if by_role['halo_open'] else None
+
+    ac = res['nc-4.access']
+
+    # --- nc-4.access: Post-access readout ---
+    # 1. readout-firewall: specific firewall platform/vendor documented in env/backup_sec/network
+    FW_VENDORS = r'\b(meraki|sonicwall|fortigate|fortinet|unifi|ubiquiti|watchguard|pfsense|sophos|cato|palo alto|cisco asa|firepower|udm|usg)\b'
+    for src in [x for x in (env, bsec, net) if x]:
+        fw_val = _kb_kv_get(src, 'firewall', 'web filter', 'platform', 'network')
+        if fw_val and re.search(FW_VENDORS, fw_val, re.I):
+            m = re.search(FW_VENDORS, fw_val, re.I)
+            ac['readout-firewall'] = f'KB "{src["suffix"]}": {m.group(1)} firewall/network security documented'
+            break
+
+    # 2. readout-mfa: MFA/2FA platform or status explicitly documented
+    MFA_PAT = r'\b(duo|mfa|2fa|multi[- ]factor|two[- ]factor|authenticator)\b'
+    for src in articles:
+        if src in by_role['halo_open']: continue
+        if 'duo' in src['suffix_low'] or 'mfa' in src['suffix_low'] or '2fa' in src['suffix_low']:
+            ac['readout-mfa'] = f'KB "{src["suffix"]}": MFA/2FA configuration documented'
+            break
+        if src in (env, bsec, ident):
+            sec_val = _kb_kv_get(src, 'security', 'mfa', '2fa')
+            if sec_val and re.search(MFA_PAT, sec_val, re.I):
+                ac['readout-mfa'] = f'KB "{src["suffix"]}": MFA/2FA documented'
+                break
+
+    # 3. readout-licenses: explicit license counts/plans documented
+    LIC_PAT = r'(?:\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:mvp lite\s+)?(?:seats?|licenses?)\b|\bmvp lite\b)'
+    for src in articles:
+        if src in by_role['halo_open']: continue
+        if 'licens' in src['suffix_low']:
+            ac['readout-licenses'] = f'KB "{src["suffix"]}": licensing details documented'
+            break
+        if re.search(LIC_PAT, src['low']):
+            ac['readout-licenses'] = f'KB "{src["suffix"]}": seat/license count documented'
+            break
+
+    # 4. readout-backup: substantive backup platform documented (never an open "Confirm backup" question)
+    BK_VENDORS = r'\b(axcient|dropsuite|datto|veeam|acronis|backblaze|carbonite|bdr|cove|skykick|spanning)\b'
+    if bsec:
+        bk_lines = _kb_sec_lines(bsec, 'backup')
+        if bk_lines and any(re.search(BK_VENDORS, ln, re.I) for ln in bk_lines):
+            ac['readout-backup'] = f'KB "{bsec["suffix"]}": backup platform documented'
+    if 'readout-backup' not in ac and env:
+        bk_val = _kb_kv_get(env, 'backup', 'security and backup')
+        if bk_val and re.search(BK_VENDORS, bk_val, re.I):
+            ac['readout-backup'] = f'KB "{env["suffix"]}": backup platform documented'
+
+    # --- nc-4.access: Intake questionnaire ---
+    # 5. intake-business: non-placeholder Business type + at least one other business detail
+    if ov:
+        btype = _kb_kv_get(ov, 'business type')
+        other = any(_kb_kv_get(ov, f) for f in ('address', 'phone', 'main contact', 'key contacts', 'billing email'))
+        if btype and other:
+            ac['intake-business'] = f'KB "{ov["suffix"]}": business type ({btype[:40]}) and contact/address documented'
+
+    # 6. intake-locations: location/office + headcount/user count or staff list
+    loc_src = None; hc_src = None
+    if ov and (_kb_kv_get(ov, 'address') or _kb_sec_lines(ov, 'locations')):
+        loc_src = ov['suffix']
+    elif env and _kb_kv_get(env, 'offices', 'office', 'server location'):
+        loc_src = env['suffix']
+    if ov:
+        ww = ' '.join(_kb_sec_lines(ov, "who's who", "who\u2019s who"))
+        if re.search(r'\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|dozen)\s+(?:managed\s+)?(?:users?|seats?|employees?|staff|workstations?|laptops?|pcs?|people)\b', ww, re.I):
+            hc_src = ov['suffix']
+    if not hc_src and env and (_kb_sec_lines(env, 'people and pcs', 'who to contact') or re.search(r'\b(?:\d+|two|three|four|five)\s+(?:users?|staff|employees?)\b', env['low'])):
+        hc_src = env['suffix']
+    if not hc_src and inv and _kb_sec_lines(inv, 'counts by type'):
+        hc_src = inv['suffix']
+    if loc_src and hc_src:
+        cites = loc_src if loc_src == hc_src else f'{loc_src}, {hc_src}'
+        ac['intake-locations'] = f'KB "{cites}": location and user/device headcount documented'
+
+    # 7. intake-hipaa: explicit compliance requirements/status documented
+    for src in articles:
+        if re.search(r'\b(hipaa|pci[- ]dss|\bpci\b|finra|ferpa|soc\s*2)\b', src['low']):
+            m = re.search(r'\b(hipaa|pci[- ]dss|\bpci\b|finra|ferpa|soc\s*2)\b', src['text'], re.I)
+            ac['intake-hipaa'] = f'KB "{src["suffix"]}": {m.group(1)} compliance noted'
+            break
+
+    # 8. intake-it: current IT arrangement (substantive Who's Who summary or Environment IT arrangement)
+    if ov:
+        ww = ' '.join(_kb_sec_lines(ov, "who's who", "who\u2019s who"))
+        if len(ww) >= 25 and not _kb_is_placeholder(ww):
+            ac['intake-it'] = f'KB "{ov["suffix"]}": current IT/support arrangement documented in Who\'s Who summary'
+    if 'intake-it' not in ac and env:
+        if any(_kb_kv_get(env, f) for f in ('billing to alpha cis', 'virtual employee', 'service', 'tenant', 'identity and devices')):
+            ac['intake-it'] = f'KB "{env["suffix"]}": current IT environment documented'
+
+    # 9. intake-vendors: LOB vendor contacts / software vendors
+    if bsec and _kb_sec_lines(bsec, 'vendors'):
+        ac['intake-vendors'] = f'KB "{bsec["suffix"]}": Vendors section documented'
+    elif env and any(_kb_kv_get(env, f) for f in ('practice software', 'tax and client software', 'job software', 'estimating', 'carrier support', 'website and domain', 'copier')):
+        ac['intake-vendors'] = f'KB "{env["suffix"]}": line-of-business software/vendors documented'
+    elif apps and _kb_sec_lines(apps, 'applications'):
+        ac['intake-vendors'] = f'KB "{apps["suffix"]}": line-of-business applications documented'
+
+    # 10. intake-faxvideo: VoIP / phones / fax / video conferencing
+    VOIP_PAT = r'\b(teamstel|teams phone|direct routing|cytracom|ringcentral|8x8|nextiva|vonage|voip|pbx|zoom|dial[- ]in|fax)\b'
+    if env:
+        pv = _kb_kv_get(env, 'phones', 'voip', 'voice', 'video', 'fax')
+        if pv and not _kb_is_placeholder(pv):
+            ac['intake-faxvideo'] = f'KB "{env["suffix"]}": phone/VoIP setup documented'
+    if 'intake-faxvideo' not in ac and bsec:
+        vl = _kb_sec_lines(bsec, 'voice / pbx')
+        if vl and any(re.search(VOIP_PAT, ln, re.I) for ln in vl):
+            ac['intake-faxvideo'] = f'KB "{bsec["suffix"]}": Voice/PBX documented'
+    if 'intake-faxvideo' not in ac:
+        for src in articles:
+            if src in by_role['halo_open']: continue
+            if re.search(r'\b(cytracom|teamstel|teams phone|voip|ringcentral|8x8|nextiva|dial-in number for teams)\b', src['suffix_low']):
+                ac['intake-faxvideo'] = f'KB "{src["suffix"]}": phone/video conferencing documented'
+                break
+
+    # 11. intake-bills: ISP or phone bills explicitly on file
+    for src in articles:
+        if re.search(r'\b(?:isp|internet|phone|telecom|comcast|at&t|spectrum|verizon)\s+(?:bill|invoice|statement)\b', src['low']):
+            ac['intake-bills'] = f'KB "{src["suffix"]}": ISP/phone bill referenced'
+            break
+
+    # 12. intake-remote: non-placeholder Remote control preferences or documented VPN/RDS/remote access method
+    if ov and _kb_kv_get(ov, 'remote control preferences'):
+        ac['intake-remote'] = f'KB "{ov["suffix"]}": remote control preferences documented'
+    elif env:
+        if any(_kb_kv_get(env, f) for f in ('old firm access', 'web filter and vpn', 'svr-rds', 'remote access', 'vpn')) or re.search(r'\b(remote desktop|netextender|vpn|splashtop|screenconnect|teamviewer|citrix|cato)\b', env['low']):
+            ac['intake-remote'] = f'KB "{env["suffix"]}": remote access method documented'
+
+    # 13. intake-byod: explicit BYOD / device policy documented
+    for src in articles:
+        if re.search(r'\b(byod|bring your own device|personal device policy|mobile device policy|acceptable use policy)\b', src['low']):
+            ac['intake-byod'] = f'KB "{src["suffix"]}": BYOD/device policy documented'
+            break
+
+    # 14. intake-ticketing: existing documentation index or Halo ticketing summary in KB
+    if didx or halo:
+        cites = ', '.join(x['suffix'] for x in (didx, halo) if x)
+        ac['intake-ticketing'] = f'KB "{cites}": existing documentation/ticketing records in Atera KB'
+
+    # --- nc-4.network: isp-bill-confirm ---
+    # Requires BOTH ISP connection type (Fiber/Cable/Ethernet/DSL) AND static IP / CIDR confirmation (not Lexful boilerplate)
+    ISP_CONN_RE = r'\b(fiber|cable|ethernet|dsl|coax|broadband)\b'
+    STATIC_IP_RE = r'\b(?:static\s+ips?|/\d{2}\s+block|ip\s+block)\b'
+    has_conn = None; has_static = None
+    for src in [x for x in (net, env) if x]:
+        if not has_conn and re.search(ISP_CONN_RE, src['low']): has_conn = src['suffix']
+        if not has_static and re.search(STATIC_IP_RE, src['low']): has_static = src['suffix']
+    if has_conn and has_static:
+        cites = has_conn if has_conn == has_static else f'{has_conn}, {has_static}'
+        res['nc-4.network']['isp-bill-confirm'] = f'KB "{cites}": ISP connection type and static IP details documented'
+
+    # --- nc-4.inventory (step without checklist): all 3 pillars required ---
+    has_inv = bool(inv and _kb_sec_lines(inv, 'counts by type')) or bool(env and (agents or 0) >= 1 and (_kb_sec_lines(env, 'people and pcs') or re.search(r'\b(svr-|server|workstation|laptop|pc)\b', env['low'])))
+    has_apps = bool(apps) or bool(env and any(_kb_kv_get(env, f) for f in ('sharepoint', 'files', 'email and files', 'practice software', 'job software', 'estimating', 'tax and client')))
+    has_bk = 'readout-backup' in ac
+    has_sec = bool(bsec and _kb_sec_lines(bsec, 'security')) or bool(env and any(_kb_kv_get(env, f) for f in ('security', 'email filter', 'email filters', 'security and backup')))
+    if has_inv and has_apps and has_bk and has_sec:
+        cites = ', '.join(dict.fromkeys(x['suffix'] for x in (inv, apps, bsec, env) if x))
+        res['steps']['nc-4.inventory'] = (True, f'KB ({cites}): inventory, apps/storage, backup and security documented')
+    else:
+        missing = [nm for nm, ok in (('inventory', has_inv), ('apps/storage', has_apps), ('backup', has_bk), ('security', has_sec)) if not ok]
+        res['steps']['nc-4.inventory'] = (False, 'KB missing: ' + ', '.join(missing))
+
+    # --- nc-4.12 Physical layer (step without checklist): >= 2 physical categories documented ---
+    phys_cats = set(); phys_cites = []
+    for src in articles:
+        hits = set()
+        if re.search(r'\b(server rack|back of rack|hyland rack|server room|network closet|server closet|\bmdf\b|\bidf\b)\b', src['low']):
+            hits.add('rack/closet')
+        if re.search(r'\b(patch panel|cabling|cable label)\b', src['low']):
+            hits.add('patch-panel/cabling')
+        if re.search(r'\b(battery backup|\bups\b)\b', src['low']):
+            hits.add('UPS/battery-backup')
+        if hits:
+            phys_cats |= hits
+            if src['suffix'] not in phys_cites: phys_cites.append(src['suffix'])
+    if len(phys_cats) >= 2:
+        res['steps']['nc-4.12'] = (True, f'KB "{", ".join(phys_cites[:2])}": physical layer documented ({", ".join(sorted(phys_cats))})')
+    else:
+        res['steps']['nc-4.12'] = (False, 'physical layer (closet/rack, cabling, UPS) not sufficiently documented in KB')
+
+    # --- nc-4.docs: Immediate Concerns & Recommendations checklist (NEVER marks nc-4.docs step done; human tech review required) ---
+    dc = res['nc-4.docs']
+    # concerns-gaps: documented open security/infrastructure gaps
+    gap_cites = []
+    for src in articles:
+        if re.search(r'^(?:confirm\s+|phishing\s+with\s+)', src['suffix_low']):
+            gap_cites.append(src['suffix'])
+        elif src in by_role['halo_open'] and re.search(r'\b(backup|security|global administrator|break-glass|site visit|avanan|offline|drops|phishing)\b', src['low']):
+            gap_cites.append(src['suffix'])
+        elif src in by_role['identity'] and 'no recovery key' in src['low']:
+            gap_cites.append(src['suffix'])
+        elif src in by_role['env'] and re.search(r'\b(confirm this|confirm who holds)\b', src['low']):
+            gap_cites.append(src['suffix'])
+    if gap_cites:
+        dc['concerns-gaps'] = f'KB "{", ".join(list(dict.fromkeys(gap_cites))[:2])}": open security/infrastructure gap(s) documented'
+
+    # concerns-performance: documented performance/slowness/freeze issues
+    for src in articles:
+        if re.search(r'\b(pc is slow|programs freeze|performance|high cpu|latency|jitter|bottleneck|sluggish)\b', src['suffix_low']) or (src in by_role['halo_open'] and re.search(r'\b(slow|freeze|latency|jitter|performance)\b', src['low'])):
+            dc['concerns-performance'] = f'KB "{src["suffix"]}": performance issue documented'
+            break
+
+    # concerns-eol: documented EOL / outdated / replacement hardware or OS
+    for src in articles:
+        if re.search(r'\b(end of life|end-of-life|\beol\b|windows 7|server 2012|server 2016|unsupported hardware)\b', src['low']):
+            dc['concerns-eol'] = f'KB "{src["suffix"]}": EOL/aging hardware or OS documented'
+            break
+
+    # concerns-next: documented next steps / items needing decision or follow-up
+    next_cites = []
+    if halo and re.search(r'\b(need a decision|needs action|should be confirmed|ones that matter|check these before closing|needs scheduling|needs onsite|follow up|waiting on)\b', halo['low']):
+        next_cites.append(halo['suffix'])
+    for src in articles:
+        if src is not halo and (re.search(r'^confirm\s+', src['suffix_low']) or _kb_sec_lines(src, 'open item')):
+            next_cites.append(src['suffix'])
+    if next_cites:
+        dc['concerns-next'] = f'KB "{", ".join(list(dict.fromkeys(next_cites))[:2])}": open next steps / follow-up items documented'
+
+    return res
+
+
+def _verify_step_write(g, iid, sid, want, note_lines, allow_done=False, what=None):
+    """Merge-safe checklist tick for any step (nc-4.access, nc-4.network, nc-4.docs).
+    Only ticks items not already done/skipped. Moves todo -> partial (or done only if allow_done and all satisfied).
+    Never unticks, never reopens done, never changes skipped / needs_input / in_progress status."""
+    def go():
+        c = step(g, iid, sid)
+        cur = (c.get('Status') or 'todo').strip()
+        if cur == 'skipped': return c
+        obj = parse_detail_obj(c)
+        ck = dict(obj.get('checklist') or {})
+        added = []
+        for it in want:
+            if ck.get(it) not in ('done', 'skipped'):
+                ck[it] = 'done'; added.append(it)
+        if not added: return c
+        obj['checklist'] = ck
+        av = dict(obj.get('atera_verify') or {})
+        av['checked_at'] = now()
+        av['ticked'] = sorted(set(av.get('ticked') or []) | set(added))
+        ev_map = dict(av.get('kb_evidence') or {})
+        for it in added: ev_map[it] = want[it]
+        av['kb_evidence'] = ev_map
+        obj['atera_verify'] = av
+        patch = {'Detail': json.dumps(obj, ensure_ascii=False), 'UpdatedByName': WHO, 'UpdatedAtIso': now()}
+        if cur in ('todo', ''):
+            new_st = 'partial'
+            if allow_done:
+                inst = next((x for x in g.items('instances', f"OnbInstanceId eq '{iid}'") if x.get('OnbInstanceId') == iid), None)
+                items = checklist_def(detail(catalog(), (inst or {}).get('Track') or 'new-client', c, legacy_catalog()), c, inst)
+                if items and all(ck.get(x['id']) in ('done', 'skipped') for x in items):
+                    new_st = 'done'
+            patch.update(Status=new_st, StatusBy=WHO, StatusAtIso=now())
+        if note_lines:
+            note_txt = '\n'.join(note_lines)
+            patch['Notes'] = ((c.get('Notes') or '') + '\n' + f'[{now()} {WHO}] {note_txt}').strip()
+        g.update('steps', c, patch); return c
+    r = with_retry(go)
+    if what: event(g, iid, sid, what)
+    return r
+
+
 def atera_verify_snapshot(fetch=None):
     """One read per Atera place. Returns grouped lookups; a failed read is recorded and its checks are skipped (never guessed)."""
     fetch = fetch or _atera_paged_all
     snap = {'reads': {}, 'errors': {}}
-    for key, path in (('customers', '/customers'), ('contacts', '/contacts'), ('agents', '/agents'), ('tickets', '/tickets')):
+    for key, path in (('customers', '/customers'), ('contacts', '/contacts'), ('agents', '/agents'), ('tickets', '/tickets'), ('knowledgebases', '/knowledgebases')):
         try:
             rows = fetch(path); snap['reads'][key] = len(rows)
         except (Exception, SystemExit) as e:
@@ -2613,6 +3058,7 @@ def atera_verify_snapshot(fetch=None):
     snap['contacts_by'] = group(snap['contacts'], lambda x: not x.get('Archived'))
     snap['agents_by'] = group(snap['agents'])
     snap['tickets_by'] = group(snap['tickets'])
+    snap['kb_by'] = _kb_group_by_client(snap['knowledgebases'])
     return snap
 
 def atera_verify_browser(path):
@@ -2670,9 +3116,11 @@ def atera_verify(g, iid=None, apply=False, browser_file=None, fetch=None, includ
         expected = expected_machines(i.get('Notes'))
         tks = [] if snap['tickets_by'] is None else snap['tickets_by'].get(cid, [])
         itd = [t.get('TicketID') for t in tks if 'information document' in str(t.get('TicketTitle') or '').lower()]
+        kb_arts = _kb_articles_for_client(snap['kb_by'], i.get('Title'), (cust or {}).get('CustomerName'))
         br = bby.get(cid)
         rec['atera'] = {'customer_found': None if snap['cust'] is None else bool(cust), 'customer_name': (cust or {}).get('CustomerName'),
                         'contacts': contacts, 'agents': agents, 'machines_supported': expected, 'it_document_tickets': itd,
+                        'kb_articles': (len(kb_arts) if kb_arts is not None else None),
                         'browser_passwords_entries': (len(br['passwords']) if br and br['passwords'] is not None else None),
                         'browser_attachments': (br['attachments'] if br else None)}
         def add(step_id, item, verified, evidence, action=None):
@@ -2774,8 +3222,55 @@ def atera_verify(g, iid=None, apply=False, browser_file=None, fetch=None, includ
             stt = checklist_state_map(s41)
             if stt.get('deploy-atera') not in ('done', 'skipped'):
                 add('nc-4.1', 'deploy-atera', None, f'Atera shows {agents} agent(s), but this item records which deployment path a person used; not ticked automatically')
-    return out
 
+        # --- Knowledge Base verification (from the single paged /knowledgebases read) ---
+        if kb_arts is not None:
+            kbev = _kb_eval_client(kb_arts, agents=agents)
+            # Checklist-based steps: nc-4.access (manual email step -> partial max), nc-4.network (discovery/survey -> partial max), nc-4.docs (tech review -> partial max)
+            for sid in ('nc-4.access', 'nc-4.network', 'nc-4.docs'):
+                s = rows.get(sid)
+                if s is None or (s.get('Status') or 'todo') == 'skipped': continue
+                items = checklist_def(detail(catalog(), i.get('Track'), s, legacy_catalog()), s, i)
+                ids = {it['id'] for it in items}
+                state = checklist_state_map(s)
+                found = kbev.get(sid) or {}
+                want = {}
+                for it in items:
+                    iid_item = it['id']
+                    if iid_item in found:
+                        ev = found[iid_item]
+                        if state.get(iid_item) not in ('done', 'skipped'):
+                            want[iid_item] = ev
+                        add(sid, iid_item, True, ev, 'tick' if iid_item in want else f'already {state.get(iid_item)}')
+                for it in want:
+                    out['marked'].append({'instance': k, 'step': sid, 'item': it, 'to': 'done', 'evidence': want[it]})
+                if want and apply:
+                    notes = [f'{VERIFY_NOTE} ({stamp}, Atera KB): ticked ' + ', '.join(sorted(want))] + [f'  - {it}: {want[it]}' for it in sorted(want)]
+                    _verify_step_write(g, k, sid, want, notes, allow_done=False, what=f'{VERIFY_NOTE} ({stamp}, Atera KB): ticked ' + ', '.join(sorted(want)))
+
+            # Whole-step KB checks: nc-4.inventory, nc-4.12
+            for sid in ('nc-4.inventory', 'nc-4.12'):
+                s = rows.get(sid)
+                if s is None or sid not in kbev['steps']: continue
+                ok, ev = kbev['steps'][sid]
+                cur = (s.get('Status') or 'todo').strip()
+                if ok:
+                    act = None
+                    if cur in ('todo', 'partial', ''):
+                        act = 'mark done'
+                        if apply:
+                            txt = f'{VERIFY_NOTE} ({stamp}, Atera KB): {ev}.'
+                            def go(sid=sid, txt=txt):
+                                c = step(g, k, sid); cc = (c.get('Status') or 'todo').strip()
+                                if cc in ('done', 'skipped', 'needs_input', 'in_progress'): return
+                                g.update('steps', c, {'Status': 'done', 'StatusBy': WHO, 'StatusAtIso': now(), 'BotResult': txt[:60000],
+                                                      'Notes': ((c.get('Notes') or '') + '\n' + f'[{now()} {WHO}] {txt}').strip(), 'UpdatedByName': WHO, 'UpdatedAtIso': now()})
+                            with_retry(go); event(g, k, sid, f'status → done ({VERIFY_NOTE}, Atera KB)')
+                        out['marked'].append({'instance': k, 'step': sid, 'item': None, 'to': 'done', 'evidence': ev})
+                    add(sid, None, True, ev, act or f'already {cur}')
+                else:
+                    add(sid, None, False, ev, f'left {cur}')
+    return out
 
 def cynet_script_ready(iid):
     base = pathlib.Path(os.environ.get('CYNET_SECRETS_DIR') or '/workspace/onboarding/state/secrets')
